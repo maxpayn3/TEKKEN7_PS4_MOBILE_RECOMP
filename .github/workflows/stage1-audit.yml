@@ -57,7 +57,13 @@ jobs:
         if: steps.build.outcome == 'success'
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/ps4-recomp" analyze game 2>&1 | tee analyze.txt
+          if [ ! -f game/eboot.bin ]; then echo "game/eboot.bin not uploaded yet" | tee analyze.txt; exit 0; fi
+          "$RUNNER_TEMP/ps4-recomp" analyze game/eboot.bin 2>&1 | tee analyze.txt
+          for m in game/sce_module/*; do
+            [ -f "$m" ] || continue
+            echo "===== $m" | tee -a analyze.txt
+            "$RUNNER_TEMP/ps4-recomp" analyze "$m" 2>&1 | tail -n 40 | tee -a analyze.txt || true
+          done
           { echo '```'; tail -n 200 analyze.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Report a failed analyzer build
         if: steps.build.outcome != 'success'
