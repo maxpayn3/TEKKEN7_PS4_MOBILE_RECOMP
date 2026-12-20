@@ -1,0 +1,8 @@
+# Game data never goes in this repo, only the files listed in game/README.md
+*.pkg
+*.pak
+*.ucas
+*.utoc
+*.mp4
+*.bk2
+/build/
