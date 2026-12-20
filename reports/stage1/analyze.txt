@@ -1,0 +1,1 @@
+Error: analysis failed: failed to load ELF: failed to read 'game': read game: is a directory

@@ -1,0 +1,11 @@
+# Tekken 7 PS4 - Stage 1 audit
+
+## Files (0, 0.0 MB)
+
+## eboot.bin
+  MISSING
+
+## sce_module (0 files)
+
+## sce_sys/param.sfo
+  MISSING
