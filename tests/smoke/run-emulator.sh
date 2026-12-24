@@ -34,6 +34,7 @@ adb logcat -c
 shot() { adb exec-out screencap -p > "out/$1.png"; }
 adb shell am start -W -n $P/.MainActivity; sleep 6; shot 1-launcher
 adb root > /dev/null; sleep 3; adb wait-for-device
+("$ADB" logcat >> out/logcat.txt 2>&1 &) # restarting adb as root ended the first one
 # The folder picker belongs to Android; set its result directly.
 adb shell "mkdir -p /data/data/$P/shared_prefs; echo '<?xml version=\"1.0\" encoding=\"utf-8\"?><map><string name=\"folder\">/storage/emulated/0/Games/testcard</string></map>' > /data/data/$P/shared_prefs/launcher.xml; chown -R \$(stat -c %u:%g /data/data/$P) /data/data/$P/shared_prefs; restorecon -R /data/data/$P/shared_prefs; D=/data/data/$P/files/core/shadPS4; mkdir -p \$D; echo 12 > \$D/auto_shot_every; chown -R \$(stat -c %u:%g /data/data/$P) /data/data/$P/files; restorecon -R /data/data/$P/files; am force-stop $P"
 adb shell am start -W -n $P/.MainActivity; sleep 5; shot 2-folder

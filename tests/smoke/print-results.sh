@@ -3,6 +3,7 @@
 cd out || exit 0
 P=com.catonix.tekken7
 echo "== status"; cat status.txt 2>/dev/null
+echo "== undefined instructions"; grep -a "Undefined instruction" logcat.txt | grep -oE "0x[0-9a-f]{8} " | sort | uniq -c
 echo "== crashes"; grep -aE "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|Fatal signal|DEBUG   :|CATONIX|SDL|libmain|ndk_translation|berberis|avc: denied.*catonix" logcat.txt | cut -c1-240 | tail -150
 echo "== everything the game process logged"
 for pid in $(grep -aoE "Start proc [0-9]+:$P:game" logcat.txt | grep -oE "[0-9]+" | sort -u); do
