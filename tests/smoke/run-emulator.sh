@@ -30,7 +30,7 @@ adb shell mkdir -p /sdcard/Games; adb push testcard /sdcard/Games/ > /dev/null
 adb shell settings put global hide_error_dialogs 1; sleep 25 # a fresh boot is busy for a while
 adb logcat -c
 ("$ADB" logcat > out/logcat.txt 2>&1 &)
-(while sleep 5; do date +%T; T=4 adb shell "cat /proc/meminfo | head -3; ps -A -o PID,RSS,PCPU,NAME | grep catonix"; free -m | sed -n 2p; done > out/watch.txt 2>&1 &)
+(while sleep 5; do date +%T; T=4 adb shell "cat /proc/meminfo | head -3; ps -A -o PID,RSS,PCPU,NAME | grep catonix"; free -m | sed -n 2p; T=6 adb pull /data/data/$P/files/run out/ > /dev/null 2>&1; T=6 adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null 2>&1; done > out/watch.txt 2>&1 &)
 shot() { adb exec-out screencap -p > "out/$1.png"; }
 adb shell am start -W -n $P/.MainActivity; sleep 6; shot 1-launcher
 adb root > /dev/null; sleep 3; adb wait-for-device
@@ -51,7 +51,7 @@ for i in 1 2 3; do
     sleep 5; adb shell uiautomator dump /sdcard/ui.xml > /dev/null; adb pull /sdcard/ui.xml out/ > /dev/null
 done
 tap PLAY
-for i in 1 2 3 4 5 6; do sleep 10; shot "3-game-$i"; done
+for i in 1 2 3 4 5 6; do sleep 10; kill -0 $EMU 2>/dev/null || break; shot "3-game-$i"; done
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
 adb shell input keyevent HOME; sleep 4; shot 4-home

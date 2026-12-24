@@ -1010,10 +1010,78 @@ index 6a4bcbd..df459aa 100644
      using LockType = Common::SpinLock;
  #endif
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
-index a097766..f28caff 100644
+index a097766..8592f15 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
 +++ b/src/video_core/renderer_vulkan/vk_instance.cpp
-@@ -767,6 +767,15 @@ void Instance::CollectPhysicalMemoryInfo() {
+@@ -199,16 +199,38 @@ std::string Instance::GetDriverVersionName() {
+ }
+ 
+ bool Instance::CreateDevice() {
+-    const vk::StructureChain feature_chain =
+-        physical_device
+-            .getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
+-                          vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
+-                          vk::PhysicalDeviceRobustness2FeaturesEXT,
+-                          vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
+-                          vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
+-                          vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
+-                          vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
+-                          vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT>();
++    // Ask only about extensions the driver has. Drivers may ignore the others, but not every one does.
++    const auto has_extension = [&](std::string_view extension) {
++        return std::ranges::find(available_extensions, extension) != available_extensions.end();
++    };
++    vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
++                       vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
++                       vk::PhysicalDeviceRobustness2FeaturesEXT,
++                       vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
++                       vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
++                       vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
++                       vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
++                       vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT>
++        feature_chain{};
++    if (!has_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
++        feature_chain.unlink<vk::PhysicalDeviceRobustness2FeaturesEXT>();
++    }
++    if (!has_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
++        feature_chain.unlink<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
++    }
++    if (!has_extension(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME)) {
++        feature_chain.unlink<vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>();
++    }
++    if (!has_extension(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME)) {
++        feature_chain.unlink<vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT>();
++    }
++    if (!has_extension(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
++        feature_chain.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
++    }
++    if (!has_extension(VK_EXT_IMAGE_2D_VIEW_OF_3D_EXTENSION_NAME)) {
++        feature_chain.unlink<vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT>();
++    }
++    physical_device.getFeatures2(&feature_chain.get());
+     features = feature_chain.get().features;
+     LOG_INFO(Render_Vulkan, "GPU_ClipCull: clip={} cull={} combined={} featClip={} featCull={}",
+              properties.limits.maxClipDistances, properties.limits.maxCullDistances,
+@@ -216,10 +238,14 @@ bool Instance::CreateDevice() {
+              static_cast<bool>(features.shaderClipDistance),
+              static_cast<bool>(features.shaderCullDistance));
+ 
+-    const vk::StructureChain properties_chain = physical_device.getProperties2<
+-        vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
+-        vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
+-        vk::PhysicalDevicePushDescriptorPropertiesKHR>();
++    vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
++                       vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
++                       vk::PhysicalDevicePushDescriptorPropertiesKHR>
++        properties_chain{};
++    if (!has_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
++        properties_chain.unlink<vk::PhysicalDevicePushDescriptorPropertiesKHR>();
++    }
++    physical_device.getProperties2(&properties_chain.get());
+     vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
+     vk12_props = properties_chain.get<vk::PhysicalDeviceVulkan12Properties>();
+     vk13_props = properties_chain.get<vk::PhysicalDeviceVulkan13Properties>();
+@@ -767,6 +793,15 @@ void Instance::CollectPhysicalMemoryInfo() {
          total_memory_budget -= system_memory;
          return;
      }
