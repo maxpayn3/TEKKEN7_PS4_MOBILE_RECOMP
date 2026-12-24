@@ -77,6 +77,11 @@ public final class GameActivity extends SDLActivity {
         }
     }
 
+    /** The manifest already fixes landscape. SDL would let its resizable window turn to portrait. */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+    }
+
     private final Map<String, String> env = new HashMap<>();
 
     private void env(String name, String value) {

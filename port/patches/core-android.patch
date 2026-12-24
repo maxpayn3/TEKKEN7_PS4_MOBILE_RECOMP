@@ -139,6 +139,21 @@ index a50090f..69b8ece 100644
  
      // Setup file
  
+diff --git a/src/common/logging/log_file_sink.h b/src/common/logging/log_file_sink.h
+index 5d6505a..5f211b8 100644
+--- a/src/common/logging/log_file_sink.h
++++ b/src/common/logging/log_file_sink.h
+@@ -41,6 +41,10 @@ protected:
+             session_file_helper_.write(formatted);
+             _current_size += formatted.size();
+         }
++#ifdef ENABLE_CATONIX_ANDROID
++        // The last lines before a crash are the ones that matter, so nothing stays in a buffer.
++        flush_();
++#endif
+     }
+ 
+     void flush_() override {
 diff --git a/src/common/range_lock.h b/src/common/range_lock.h
 index efe6eb5..4676960 100644
 --- a/src/common/range_lock.h
@@ -988,6 +1003,35 @@ index 7422687..677469d 100644
  #else
  using LockType = Common::SpinLock;
  #endif
+diff --git a/src/video_core/host_shaders/fault_buffer_process.comp b/src/video_core/host_shaders/fault_buffer_process.comp
+index 04a86ba..37e40b9 100644
+--- a/src/video_core/host_shaders/fault_buffer_process.comp
++++ b/src/video_core/host_shaders/fault_buffer_process.comp
+@@ -2,7 +2,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #version 450
+-#extension GL_ARB_gpu_shader_int64 : enable
+ 
+ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -11,7 +10,7 @@ layout(std430, binding = 0) buffer input_buf {
+ };
+ 
+ layout(std430, binding = 1) buffer output_buf {
+-    uint64_t download_buffer[];
++    uvec2 download_buffer[]; // 64-bit addresses, low half first: not every GPU has 64-bit integers
+ };
+ layout(std430, binding = 1) buffer output_buf32 {
+     uint download_buffer32[];
+@@ -30,6 +29,6 @@ void main() {
+         const uint bit = findLSB(word);
+         word &= word - 1;
+         const uint page = base_bit + bit;
+-        download_buffer[store_index] = uint64_t(page) << CACHING_PAGEBITS;
++        download_buffer[store_index] = uvec2(page << CACHING_PAGEBITS, page >> (32 - CACHING_PAGEBITS));
+     }
+ }
 diff --git a/src/video_core/page_manager.cpp b/src/video_core/page_manager.cpp
 index 6a4bcbd..df459aa 100644
 --- a/src/video_core/page_manager.cpp
