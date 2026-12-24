@@ -1032,6 +1032,64 @@ index 04a86ba..37e40b9 100644
 +        download_buffer[store_index] = uvec2(page << CACHING_PAGEBITS, page >> (32 - CACHING_PAGEBITS));
      }
  }
+diff --git a/src/video_core/host_shaders/fsr.comp b/src/video_core/host_shaders/fsr.comp
+index 105859e..d01b77d 100644
+--- a/src/video_core/host_shaders/fsr.comp
++++ b/src/video_core/host_shaders/fsr.comp
+@@ -36,13 +36,16 @@ layout (push_constant) uniform const_buffer
+ #define A_GPU 1
+ #define A_GLSL 1
+ 
++#if USE_FP16
+ #define A_HALF
++#endif
+ #include "fsr/ffx_a.h"
+ 
+ layout (set = 0, binding = 0) uniform texture2D InputTexture;
+ layout (set = 0, binding = 1, rgba16f) uniform image2D OutputTexture;
+ layout (set = 0, binding = 2) uniform sampler InputSampler;
+ 
++#if USE_FP16
+ #if SAMPLE_EASU
+ #define FSR_EASU_H 1
+ AH4 FsrEasuRH(AF2 p) { AH4 res = AH4(textureGather(sampler2D(InputTexture, InputSampler), p, 0)); return res; }
+@@ -75,6 +78,36 @@ void CurrFilter(AU2 pos)
+     imageStore(OutputTexture, ASU2(pos), AH4(c, 1));
+     #endif// SAMPLE_RCAS
+ }
++#else // USE_FP16, for GPUs without 16-bit floats in shaders
++#if SAMPLE_EASU
++#define FSR_EASU_F 1
++AF4 FsrEasuRF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 0); }
++AF4 FsrEasuGF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 1); }
++AF4 FsrEasuBF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 2); }
++#endif// SAMPLE_EASU
++
++#if SAMPLE_RCAS
++#define FSR_RCAS_F
++AF4 FsrRcasLoadF(ASU2 p) { return texelFetch(sampler2D(InputTexture, InputSampler), p, 0); }
++void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) { }
++#endif// SAMPLE_RCAS
++
++#include "fsr/ffx_fsr1.h"
++
++void CurrFilter(AU2 pos)
++{
++    AF3 c;
++#if SAMPLE_EASU
++    FsrEasuF(c, pos, Const0, Const1, Const2, Const3);
++#endif// SAMPLE_EASU
++#if SAMPLE_RCAS
++    FsrRcasF(c.r, c.g, c.b, pos, Const0);
++#endif// SAMPLE_RCAS
++    if (Sample.x == 1)
++    c *= c;
++    imageStore(OutputTexture, ASU2(pos), AF4(c, 1));
++}
++#endif // USE_FP16
+ 
+ layout (local_size_x = 64) in;
+ void main()
 diff --git a/src/video_core/page_manager.cpp b/src/video_core/page_manager.cpp
 index 6a4bcbd..df459aa 100644
 --- a/src/video_core/page_manager.cpp
@@ -1053,6 +1111,31 @@ index 6a4bcbd..df459aa 100644
  #else
      using LockType = Common::SpinLock;
  #endif
+diff --git a/src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp b/src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp
+index a6cbdc1..e20e93c 100644
+--- a/src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp
++++ b/src/video_core/renderer_vulkan/host_passes/fsr_pass.cpp
+@@ -81,10 +81,12 @@ void FsrPass::Create(const Instance& instance, MasterSemaphore* master_semaphore
+         .size = sizeof(FSRConstants),
+     };
+ 
++    const std::string use_fp16 = instance.IsShaderFloat16Supported() ? "USE_FP16=1" : "USE_FP16=0";
+     const auto& cs_easu_module =
+         Compile(HostShaders::FSR_COMP, vk::ShaderStageFlagBits::eCompute, device,
+                 {
+                     "SAMPLE_EASU=1",
++                    use_fp16,
+                 });
+     ASSERT(cs_easu_module);
+     SetObjectName(device, cs_easu_module, "fsr.comp [EASU]");
+@@ -93,6 +95,7 @@ void FsrPass::Create(const Instance& instance, MasterSemaphore* master_semaphore
+         Compile(HostShaders::FSR_COMP, vk::ShaderStageFlagBits::eCompute, device,
+                 {
+                     "SAMPLE_RCAS=1",
++                    use_fp16,
+                 });
+     ASSERT(cs_rcas_module);
+     SetObjectName(device, cs_rcas_module, "fsr.comp [RCAS]");
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
 index a097766..8592f15 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
