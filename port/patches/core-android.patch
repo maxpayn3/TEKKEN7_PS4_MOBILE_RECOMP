@@ -124,12 +124,6 @@ index be1848c..e437669 100644
 +    add_subdirectory(libadrenotools)
 +    set(BUILD_SHARED_LIBS OFF)
 +endif()
-diff --git a/externals/sdl3 b/externals/sdl3
---- a/externals/sdl3
-+++ b/externals/sdl3
-@@ -1 +1 @@
--Subproject commit d5af35e3fbb5bb6555ed00e69740d52af2a4e877
-+Subproject commit d5af35e3fbb5bb6555ed00e69740d52af2a4e877-dirty
 diff --git a/src/common/logging/log.cpp b/src/common/logging/log.cpp
 index a50090f..69b8ece 100644
 --- a/src/common/logging/log.cpp
