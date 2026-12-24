@@ -8,8 +8,18 @@ export ANDROID_AVD_HOME=$HOME/avd; mkdir -p "$ANDROID_AVD_HOME"
 yes 2>/dev/null | "$SDK/cmdline-tools/latest/bin/sdkmanager" "emulator" "$IMAGE" > out/sdk.log 2>&1
 echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n t -k "$IMAGE" -d pixel_6 >> out/sdk.log 2>&1 || { tail -20 out/sdk.log; exit 1; }
 printf 'hw.ramSize=6144\ndisk.dataPartition.size=6G\nhw.keyboard=yes\n' >> "$ANDROID_AVD_HOME"/t.avd/config.ini
-emulator -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 6144 -cores 4 > out/emulator.log 2>&1 &
-timeout 300 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { echo "no boot"; tail -30 out/sdk.log out/emulator.log; exit 1; }
+nproc; free -m | sed -n 2p; emulator -accel-check
+emulator -avd t -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader -memory 4096 -cores "$(nproc)" > out/emulator.log 2>&1 &
+EMU=$!
+fail() { echo "$1"; for f in out/sdk.log out/emulator.log; do echo "-- $f"; tail -n 30 "$f"; done; adb devices; exit 1; }
+adb start-server
+for i in $(seq 1 100); do
+    kill -0 $EMU 2>/dev/null || fail "the emulator ended"
+    [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break
+    [ "$i" = 100 ] && fail "no boot"
+    sleep 6
+done
+echo "booted after $((i * 6)) s"
 adb shell getprop ro.product.cpu.abilist
 P=com.catonix.tekken7
 adb install --abi arm64-v8a apk/*.apk || exit 1
