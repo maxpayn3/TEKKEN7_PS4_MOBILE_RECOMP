@@ -23,6 +23,10 @@ for f in glob.glob('*.png'):
         im = Image.open(f).convert('RGB'); im.thumbnail((560, 560)); im.save('small/' + f[:-4] + '.jpg', quality=60)
     except Exception as e:
         print(f, e)
+for f in sorted(glob.glob('screenshots/**/*.png', recursive=True))[-6:]:
+    im = Image.open(f).convert('RGB'); t = im.resize((64, 36)); px = list(t.getdata())
+    print('inside picture', f, im.size, 'mean', [sum(p[c] for p in px) // len(px) for c in range(3)], 'lime pixels', sum(p[1] > 150 and p[2] < 90 for p in px))
+    im.thumbnail((560, 560)); im.save('small/in-' + f.replace('/', '_')[-40:-4] + '.jpg', quality=60)
 PY
 echo "== pictures"; tar cz small | base64 -w 200
 echo "== end"
