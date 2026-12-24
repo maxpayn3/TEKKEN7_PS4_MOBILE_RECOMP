@@ -125,21 +125,22 @@ index be1848c..e437669 100644
 +    set(BUILD_SHARED_LIBS OFF)
 +endif()
 diff --git a/src/common/assert.cpp b/src/common/assert.cpp
-index e96132b..6e1aa5f 100644
+index e96132b..91e0704 100644
 --- a/src/common/assert.cpp
 +++ b/src/common/assert.cpp
-@@ -4,6 +4,10 @@
+@@ -4,6 +4,11 @@
  #include "common/arch.h"
  #include "common/assert.h"
  #include "emulator.h"
 +#ifdef ENABLE_CATONIX_ANDROID
++#include <csignal>
 +#include <unistd.h>
 +#include "platform/catonix/catonix_android.h"
 +#endif
  
  #if defined(ARCH_X86_64)
  #define Crash() __asm__ __volatile__("int $3")
-@@ -14,6 +18,13 @@
+@@ -14,6 +19,15 @@
  #endif
  
  void assert_fail_impl() {
@@ -147,6 +148,8 @@ index e96132b..6e1aa5f 100644
 +    // This often runs in a signal handler on a game thread. A clean shutdown could wait forever there
 +    // and leave a black screen, so say what happened and let Android close the game.
 +    Platform::Catonix::ReportError("CORE_STOPPED", "see the end of the core log");
++    std::signal(SIGILL, SIG_DFL);
++    std::signal(SIGTRAP, SIG_DFL);
 +    Crash();
 +    _exit(133);
 +#endif

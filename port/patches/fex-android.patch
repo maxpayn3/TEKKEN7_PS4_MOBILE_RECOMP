@@ -251,3 +251,64 @@ index 628e5ff21..716b3127e 100644
        internal = std::move(wrapped_lambda);
  
        // Finally, if a destructor must be called, generate a pointer to its destructor
+diff --git a/Source/Common/HostFeatures.cpp b/Source/Common/HostFeatures.cpp
+index f43f34c4b..d8395cc9a 100644
+--- a/Source/Common/HostFeatures.cpp
++++ b/Source/Common/HostFeatures.cpp
+@@ -14,8 +14,32 @@
+ #include "Common/X86Features.h"
+ #endif
+ 
++#if defined(__ANDROID__) && defined(ARCHITECTURE_arm64)
++#include <cstring>
++#include <sys/auxv.h>
++#include <sys/system_properties.h>
++#endif
++
+ namespace FEX {
+ 
++#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR)
++// Linux answers reads of the CPU ID registers from apps when it reports HWCAP_CPUID, as arm64 phones do.
++// An x86 emulator's arm64 translator doesn't, so only the base instruction set is used there.
++static bool CanReadIDRegisters() {
++#ifdef __ANDROID__
++  char Bridge[PROP_VALUE_MAX] {};
++  __system_property_get("ro.dalvik.vm.native.bridge", Bridge);
++  if (strstr(Bridge, "ndk_translation") || strstr(Bridge, "berberis") || strstr(Bridge, "houdini")) {
++    return false;
++  }
++  constexpr unsigned long CPUID = 1UL << 11;
++  return (getauxval(AT_HWCAP) & CPUID) != 0;
++#else
++  return true;
++#endif
++}
++#endif
++
+ void FillMIDRInformationViaLinux(FEXCore::HostFeatures* Features) {
+   auto Cores = FEX::CPUInfo::CalculateNumberOfCPUs();
+   Features->CPUMIDRs.resize(Cores);
+@@ -604,6 +628,8 @@ FEXCore::HostFeatures FetchHostFeatures() {
+     Features.RemoveFeature(CPUFeatures::Feature::AFP);
+     // Vixl simulator doesn't support RPRES.
+     Features.RemoveFeature(CPUFeatures::Feature::RPRES);
++#elif !defined(VIXL_SIMULATOR)
++    Features = CanReadIDRegisters() ? GetCPUFeaturesFromIDRegisters() : GetCPUFeaturesFromConfig("dczid=0x10");
+ #else
+     Features = GetCPUFeaturesFromIDRegisters();
+ #endif
+@@ -614,8 +640,12 @@ FEXCore::HostFeatures FetchHostFeatures() {
+ #if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR)
+   // We need to get the CPU's cache line size
+   // We expect sane targets that have correct cacheline sizes across clusters
+-  __asm volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
+-  __asm volatile("mrs %[midr], midr_el1" : [midr] "=r"(MIDR));
++  if (CanReadIDRegisters()) {
++    __asm volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
++    __asm volatile("mrs %[midr], midr_el1" : [midr] "=r"(MIDR));
++  } else {
++    CTR = 0x8444'c004; // 64 byte lines
++  }
+ #endif
+ 
+   FEXCore::HostFeatures HostFeatures = {};
