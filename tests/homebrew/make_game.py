@@ -113,6 +113,7 @@ def sfo(entries: dict) -> bytes:
 if __name__ == "__main__":
     out = Path(sys.argv[1])
     (out / "sce_module").mkdir(parents=True, exist_ok=True)
+    (out / "sce_module/empty.txt").write_text("copy tools skip empty folders\n")
     (out / "sce_sys").mkdir(exist_ok=True)
     (out / "eboot.bin").write_bytes(eboot())
     (out / "sce_sys/param.sfo").write_bytes(sfo({
