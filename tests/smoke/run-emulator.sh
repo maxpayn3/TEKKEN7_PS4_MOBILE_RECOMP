@@ -25,7 +25,8 @@ adb shell getprop ro.product.cpu.abilist
 P=com.catonix.tekken7
 adb install --abi arm64-v8a apk/*.apk || exit 1
 adb shell appops set $P MANAGE_EXTERNAL_STORAGE allow
-adb push testcard /sdcard/Games/ > /dev/null
+adb shell mkdir -p /sdcard/Games; adb push testcard /sdcard/Games/ > /dev/null
+adb shell settings put global hide_error_dialogs 1; sleep 25 # a fresh boot is busy for a while
 adb logcat -c
 shot() { adb exec-out screencap -p > "out/$1.png"; }
 adb shell am start -W -n $P/.MainActivity; sleep 6; shot 1-launcher
@@ -42,16 +43,18 @@ m=re.search(r'text="'+re.escape(sys.argv[1])+r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\
 print((int(m[1])+int(m[3]))//2,(int(m[2])+int(m[4]))//2) if m else print("")
 PY
 ); [ -n "$b" ] && adb shell input tap $b || echo "no button $1"; }
-adb shell input swipe 500 1800 500 600 300; sleep 1
-adb shell uiautomator dump /sdcard/ui.xml > /dev/null; adb pull /sdcard/ui.xml out/ > /dev/null
+for i in 1 2 3; do
+    grep -q 'text="PLAY"' out/ui.xml 2>/dev/null && break
+    sleep 5; adb shell uiautomator dump /sdcard/ui.xml > /dev/null; adb pull /sdcard/ui.xml out/ > /dev/null
+done
 tap PLAY
 for i in 1 2 3 4 5 6; do sleep 10; shot "3-game-$i"; adb shell "ps -A | grep catonix"; done
-adb shell input keyevent HOME; sleep 4; adb shell am start -W -n $P/.GameActivity 2>/dev/null
-adb shell am start --activity-single-top -n $P/.MainActivity > /dev/null; sleep 4; shot 4-after
+adb shell input keyevent HOME; sleep 4; shot 4-home
+adb shell am start -n $P/.MainActivity > /dev/null; sleep 4; shot 5-after
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
 adb pull /data/tombstones out/ > /dev/null 2>&1
-adb logcat -d > out/logcat.txt
+adb logcat -d > out/logcat.txt; for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
 grep -h CATONIX_PERF -r out/log | tail -5
 grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
 exit 0

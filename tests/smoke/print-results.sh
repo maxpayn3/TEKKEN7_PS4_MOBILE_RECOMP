@@ -2,7 +2,8 @@
 # Puts the emulator results in the job log, small pictures included, for when artifacts can't be stored.
 cd out || exit 0
 echo "== status"; cat status.txt 2>/dev/null
-echo "== crashes"; grep -aE "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|Fatal signal|DEBUG   :|CATONIX|SDL|libmain|avc: denied.*catonix" logcat.txt | cut -c1-240 | tail -150
+echo "== crashes"; grep -aE "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|Fatal signal|DEBUG   :|CATONIX|SDL|libmain|ndk_translation|berberis|avc: denied.*catonix" logcat.txt | cut -c1-240 | tail -150
+echo "== tombstone"; for t in tombstones/*.txt; do [ -f "$t" ] && grep -aE "signal|Cmdline|libmain|libSDL3|adrenotools|backtrace|#0|#1" "$t" | cut -c1-200 | head -70; done
 echo "== stdio"; tail -c 6000 run/stdio.txt 2>/dev/null
 echo "== core log"; ls -la log 2>/dev/null; for f in log/*; do [ -f "$f" ] || continue; echo "-- $f"; head -c 9000 "$f"; echo; echo ...; tail -c 9000 "$f"; done
 python3 -c 'import PIL' 2>/dev/null || pip install -q --break-system-packages pillow
