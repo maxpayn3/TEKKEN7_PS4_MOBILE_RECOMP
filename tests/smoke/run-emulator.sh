@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Boots a Google APIs x86-64 image, whose built-in translation runs arm64 apps, and drives the test APK.
+set -uo pipefail
+SDK=${ANDROID_HOME:-/usr/local/lib/android/sdk}; export PATH=$SDK/platform-tools:$SDK/emulator:$PATH
+IMAGE="system-images;android-34;google_apis;x86_64"
+mkdir -p out
+yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "emulator" "$IMAGE" > out/sdk.log 2>&1
+echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n t -k "$IMAGE" -d pixel_6 >> out/sdk.log 2>&1
+printf 'hw.ramSize=6144\ndisk.dataPartition.size=6G\nhw.keyboard=yes\n' >> ~/.android/avd/t.avd/config.ini
+emulator -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 6144 -cores 4 > out/emulator.log 2>&1 &
+timeout 300 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { echo "no boot"; exit 1; }
+adb shell getprop ro.product.cpu.abilist
+P=com.catonix.tekken7
+adb install --abi arm64-v8a apk/*.apk || exit 1
+adb shell appops set $P MANAGE_EXTERNAL_STORAGE allow
+adb push testcard /sdcard/Games/ > /dev/null
+adb logcat -c
+shot() { adb exec-out screencap -p > "out/$1.png"; }
+adb shell am start -W -n $P/.MainActivity; sleep 6; shot 1-launcher
+adb root > /dev/null; sleep 3; adb wait-for-device
+# The folder picker belongs to Android; set its result directly.
+adb shell "mkdir -p /data/data/$P/shared_prefs; echo '<?xml version=\"1.0\" encoding=\"utf-8\"?><map><string name=\"folder\">/storage/emulated/0/Games/testcard</string></map>' > /data/data/$P/shared_prefs/launcher.xml; chown -R \$(stat -c %u:%g /data/data/$P) /data/data/$P/shared_prefs; restorecon -R /data/data/$P/shared_prefs; am force-stop $P"
+adb shell am start -W -n $P/.MainActivity; sleep 5; shot 2-folder
+adb shell uiautomator dump /sdcard/ui.xml > /dev/null; adb pull /sdcard/ui.xml out/ > /dev/null
+tap() { # text
+    local b; b=$(python3 - "$1" <<'PY'
+import re,sys
+s=open('out/ui.xml',encoding='utf-8').read()
+m=re.search(r'text="'+re.escape(sys.argv[1])+r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',s)
+print((int(m[1])+int(m[3]))//2,(int(m[2])+int(m[4]))//2) if m else print("")
+PY
+); [ -n "$b" ] && adb shell input tap $b || echo "no button $1"; }
+adb shell input swipe 500 1800 500 600 300; sleep 1
+adb shell uiautomator dump /sdcard/ui.xml > /dev/null; adb pull /sdcard/ui.xml out/ > /dev/null
+tap PLAY
+for i in 1 2 3 4 5 6; do sleep 10; shot "3-game-$i"; adb shell "ps -A | grep catonix"; done
+adb shell input keyevent HOME; sleep 4; adb shell am start -W -n $P/.GameActivity 2>/dev/null
+adb shell am start --activity-single-top -n $P/.MainActivity > /dev/null; sleep 4; shot 4-after
+adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
+adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
+adb pull /data/tombstones out/ > /dev/null 2>&1
+adb logcat -d > out/logcat.txt
+grep -h CATONIX_PERF -r out/log | tail -5
+grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
+exit 0

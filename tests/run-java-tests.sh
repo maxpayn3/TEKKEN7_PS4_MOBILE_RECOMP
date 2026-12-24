@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Usage: ANDROID_JAR=... tests/run-java-tests.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+python3 tests/homebrew/make_game.py "$W/games/card" >/dev/null
+P=android/java/com/catonix/tekken7
+javac -nowarn -d "$W/c" -cp "$ANDROID_JAR" $P/{ParamSfo,GameCheck,StoragePath,DpadMath,RunReport,Prefs,LogExport}.java tests/java/com/catonix/tekken7/LauncherTests.java
+java -cp "$W/c:$ANDROID_JAR" com.catonix.tekken7.LauncherTests "$W/games/card"

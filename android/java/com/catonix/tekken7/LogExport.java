@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+package com.catonix.tekken7;
+
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * Puts the text logs of this app into one zip in Download. It holds no game file and no list of the
+ * phone's storage: the game folder's path is cut out of every line. Nothing is uploaded.
+ */
+final class LogExport {
+    private static final int MAX_TEXT = 24 << 20;
+
+    private LogExport() {}
+
+    static String toDownloads(Context c) throws IOException {
+        String name = "Tekken7_CATONIX_logs_"
+                + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".zip";
+        ContentResolver resolver = c.getContentResolver();
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+        v.put(MediaStore.Downloads.MIME_TYPE, "application/zip");
+        v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        v.put(MediaStore.Downloads.IS_PENDING, 1);
+        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (uri == null) throw new IOException("Download is not available");
+        try (OutputStream out = resolver.openOutputStream(uri);
+             ZipOutputStream zip = new ZipOutputStream(out)) {
+            Scrubber scrub = new Scrubber(new Prefs(c).gameFolder());
+            add(zip, "device.txt", device(c));
+            add(zip, "how_it_ended.txt", exits(c));
+            addFile(zip, scrub, "status.txt", Prefs.statusFile(c));
+            addFile(zip, scrub, "stdio.txt", Prefs.stdioFile(c));
+            File[] logs = new File(Prefs.coreDir(c), "log").listFiles(File::isFile);
+            if (logs != null) for (File f : logs) addFile(zip, scrub, "core/" + f.getName(), f);
+            add(zip, "logcat.txt", scrub.clean(logcat()));
+        } catch (IOException | RuntimeException e) {
+            resolver.delete(uri, null, null);
+            throw e instanceof IOException ? (IOException) e : new IOException(e);
+        }
+        v.clear();
+        v.put(MediaStore.Downloads.IS_PENDING, 0);
+        resolver.update(uri, v, null, null);
+        return name;
+    }
+
+    /** Removes the game folder's own path and any other shared-storage path from a text. */
+    static final class Scrubber {
+        private final String folder;
+
+        Scrubber(String folder) {
+            this.folder = folder == null ? "" : folder;
+        }
+
+        String clean(String text) {
+            String s = folder.length() > 1 ? text.replace(folder, "<game>") : text;
+            return s.replaceAll("/(?:storage|sdcard|mnt/user)/[^\\s\"',)\\]]*", "<storage>");
+        }
+    }
+
+    private static void add(ZipOutputStream zip, String name, String text) throws IOException {
+        zip.putNextEntry(new ZipEntry(name));
+        zip.write(text.getBytes(StandardCharsets.UTF_8));
+        zip.closeEntry();
+    }
+
+    private static void addFile(ZipOutputStream zip, Scrubber scrub, String name, File f) throws IOException {
+        if (!f.isFile()) return;
+        byte[] data;
+        long size = f.length();
+        if (size <= MAX_TEXT) {
+            data = Files.readAllBytes(f.toPath());
+        } else {
+            // The end says why it stopped.
+            try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(f, "r")) {
+                in.seek(size - MAX_TEXT);
+                data = new byte[MAX_TEXT];
+                in.readFully(data);
+            }
+        }
+        add(zip, name, scrub.clean(new String(data, StandardCharsets.UTF_8)));
+    }
+
+    static String device(Context c) {
+        ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+        c.getSystemService(ActivityManager.class).getMemoryInfo(m);
+        Prefs p = new Prefs(c);
+        return "app: " + version(c) + "\nphone: " + Build.MANUFACTURER + " " + Build.MODEL
+                + "\nchip: " + Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL
+                + "\nandroid: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
+                + "\nram: " + (m.totalMem >> 20) + " MB, free now " + (m.availMem >> 20) + " MB"
+                + "\ndriver: " + (p.driver().isEmpty() ? "phone's own" : p.driver())
+                + "\nresolution: " + Prefs.RESOLUTIONS[p.resolution()]
+                + "\nfast cpu: " + p.fastCpu() + "\n";
+    }
+
+    static String version(Context c) {
+        try {
+            return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return "?";
+        }
+    }
+
+    static ApplicationExitInfo lastGameExit(Context c) {
+        List<ApplicationExitInfo> all = c.getSystemService(ActivityManager.class)
+                .getHistoricalProcessExitReasons(c.getPackageName(), 0, 12);
+        for (ApplicationExitInfo i : all) if (i.getProcessName().endsWith(":game")) return i;
+        return null;
+    }
+
+    private static String exits(Context c) {
+        StringBuilder s = new StringBuilder();
+        for (ApplicationExitInfo i : c.getSystemService(ActivityManager.class)
+                .getHistoricalProcessExitReasons(c.getPackageName(), 0, 12)) {
+            if (!i.getProcessName().endsWith(":game")) continue;
+            s.append(new Date(i.getTimestamp())).append(" reason=").append(i.getReason())
+                    .append(" status=").append(i.getStatus()).append(" rss=").append(i.getRss() >> 10)
+                    .append("MB ").append(i.getDescription()).append('\n');
+        }
+        return s.length() == 0 ? "no game run yet\n" : s.toString();
+    }
+
+    /** Android lets an app read only its own lines. */
+    private static String logcat() {
+        StringBuilder s = new StringBuilder();
+        try {
+            java.lang.Process p = new ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "4000")
+                    .redirectErrorStream(true).start();
+            try (InputStream in = p.getInputStream();
+                 BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) s.append(line).append('\n');
+            }
+        } catch (IOException e) {
+            s.append("logcat not available: ").append(e.getMessage()).append('\n');
+        }
+        return s.toString();
+    }
+}

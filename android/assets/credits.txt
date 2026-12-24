@@ -1,0 +1,19 @@
+TEKKEN 7 CATONIX TEST BUILD
+Android port and launcher: CATONIX
+
+No game files, game code or keys are in this app. You need your own copy of the game. Tekken 7 belongs to Bandai Namco Entertainment. This app is not made, approved or supported by them or by Sony.
+
+WHAT IT RUNS ON
+The PS4 game code is translated while you play. These open source projects do the work:
+
+- shadPS4, by the shadPS4 Emulator Project (GPL-2.0-or-later): the PS4 system and graphics core
+- shadps4-arm64, by zenithblue and the Bachata S4 project (GPL-2.0-or-later): the ARM64 version of that core
+- FEX-Emu, by the FEX-Emu team (MIT): the x86-64 to ARM64 code translator
+- KytyPS5-Android, by tarek369 and the KytyPS5 contributors (GPL-2.0): the pattern for hosting the core, the touch pad and the driver import on Android
+- libadrenotools and linkernsbypass, by Billy Laws (BSD-2-Clause): loads your own graphics driver
+- SDL 3 (zlib), FFmpeg (LGPL-2.1-or-later), Fraunhofer FDK AAC Codec Library for Android (its own licence), OpenAL Soft (LGPL-2.0-or-later), Dear ImGui (MIT), Vulkan Memory Allocator (MIT), sirit (BSD-3-Clause), glslang (BSD and others), LibreSSL, Boost (BSL-1.0), fmt (MIT), spdlog (MIT), FreeType, libpng, zlib-ng, Zydis (MIT), xxHash (BSD-2-Clause), Tracy (BSD-3-Clause), LibAtrac9 and more. Every licence text comes with the source code.
+
+YOUR RIGHTS
+The app as a whole is under the GNU General Public License, version 2. You may use, study, share and change it. There is NO WARRANTY.
+
+Whoever gives you this app must also give you its complete source code, or a written offer for it. Ask the person you got it from. For CATONIX builds, ask CATONIX.

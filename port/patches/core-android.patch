@@ -1,0 +1,1318 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e56c54a..d85625d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
+ option(ENABLE_UPDATER "Enables the options to updater" ON)
+ option(ENABLE_TESTS "Build unit tests (requires GTest)" OFF)
+ option(ENABLE_BACHATA_RUNTIME "Build x86-64 Android-container runtime mode" OFF)
++option(ENABLE_CATONIX_ANDROID "Build the emulator as libmain.so for the CATONIX Android launcher (NDK, SDL3 Android)" OFF)
++set(FFMPEG_PREBUILT_DIR "" CACHE PATH "Prefix with include/ and lib/ of a static FFmpeg built for the target")
+ option(ENABLE_SYSTEM_LIBRARIES "Enable building against system libraries" OFF)
+ option(ENABLE_FEX_GUEST_CPU "Build the native ARM64 FEXCore guest CPU backend" OFF)
+ set(FEXCORE_GUEST_CPU_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sources/fex" CACHE PATH
+@@ -92,8 +94,10 @@ if (ENABLE_FEX_GUEST_CPU)
+         "${FEXCORE_GUEST_CPU_BUILD_DIR}/External/xxhash/cmake_unofficial/libxxhash.a"
+         "${FEXCORE_GUEST_CPU_BUILD_DIR}/External/cephes/libcephes_128bit.a"
+         "${FEXCORE_GUEST_CPU_BUILD_DIR}/External/SoftFloat-3e/libsoftfloat_3e.a"
+-        "${FEXCORE_GUEST_CPU_BUILD_DIR}/External/rpmalloc/librpmalloc.a"
+     )
++    if (NOT ANDROID)
++        list(APPEND FEXCORE_GUEST_CPU_LIBRARIES "${FEXCORE_GUEST_CPU_BUILD_DIR}/External/rpmalloc/librpmalloc.a")
++    endif()
+     foreach(fex_library IN LISTS FEXCORE_GUEST_CPU_LIBRARIES)
+         if (NOT EXISTS "${fex_library}")
+             message(FATAL_ERROR "FEXCore guest CPU library is missing: ${fex_library}. Run runtime/scripts/build-fexcore-smoke-aarch64.sh first.")
+@@ -1253,7 +1257,19 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+ 
+ if(NOT ENABLE_TESTS)
+ 
+-add_executable(shadps4
++if (ENABLE_CATONIX_ANDROID)
++    # SDLActivity loads libmain.so and calls SDL_main in it.
++    add_library(shadps4 SHARED src/platform/catonix/catonix_android.cpp)
++    set_target_properties(shadps4 PROPERTIES OUTPUT_NAME main)
++    target_compile_definitions(shadps4 PRIVATE ENABLE_CATONIX_ANDROID)
++    target_link_libraries(shadps4 PRIVATE adrenotools android log)
++    target_link_options(shadps4 PRIVATE -Wl,-Bsymbolic -Wl,--build-id=sha1 -Wl,-z,max-page-size=16384
++        -Wl,--gc-sections
++        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/platform/catonix/exports.map)
++else()
++    add_executable(shadps4 src/main.cpp)
++endif()
++target_sources(shadps4 PRIVATE
+     ${AUDIO_CORE}
+     ${IMGUI}
+     ${INPUT}
+@@ -1269,6 +1285,13 @@ add_executable(shadps4
+     src/sdl_window.cpp
+ )
+ 
++if (ENABLE_CATONIX_ANDROID)
++    # Speaks to the Bachata host app's audio socket, which does not exist here.
++    get_target_property(SHADPS4_SOURCES shadps4 SOURCES)
++    list(REMOVE_ITEM SHADPS4_SOURCES src/core/libraries/audio/bachata_audio_out.cpp)
++    set_target_properties(shadps4 PROPERTIES SOURCES "${SHADPS4_SOURCES}")
++endif()
++
+ if (ENABLE_BACHATA_RUNTIME)
+     target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
+     target_sources(shadps4 PRIVATE
+@@ -1326,7 +1349,11 @@ if (ENABLE_FEX_GUEST_CPU)
+         "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
+         "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
+     )
+-    target_link_libraries(shadps4 PRIVATE ${FEXCORE_GUEST_CPU_LIBRARIES} pthread dl)
++    if (ANDROID)
++        target_link_libraries(shadps4 PRIVATE -Wl,--start-group ${FEXCORE_GUEST_CPU_LIBRARIES} -Wl,--end-group dl)
++    else()
++        target_link_libraries(shadps4 PRIVATE ${FEXCORE_GUEST_CPU_LIBRARIES} pthread dl)
++    endif()
+ endif()
+ 
+ if (${CMAKE_SYSTEM_NAME} STREQUAL "FreeBSD")
+diff --git a/externals/CMakeLists.txt b/externals/CMakeLists.txt
+index be1848c..e437669 100644
+--- a/externals/CMakeLists.txt
++++ b/externals/CMakeLists.txt
+@@ -36,7 +36,15 @@ if (NOT TARGET fmt::fmt)
+ endif()
+ 
+ # FFmpeg
+-if (NOT TARGET FFmpeg::ffmpeg)
++if (FFMPEG_PREBUILT_DIR)
++    add_library(ffmpeg INTERFACE)
++    target_include_directories(ffmpeg INTERFACE "${FFMPEG_PREBUILT_DIR}/include")
++    target_link_libraries(ffmpeg INTERFACE
++        "${FFMPEG_PREBUILT_DIR}/lib/libavformat.a" "${FFMPEG_PREBUILT_DIR}/lib/libavcodec.a"
++        "${FFMPEG_PREBUILT_DIR}/lib/libswscale.a" "${FFMPEG_PREBUILT_DIR}/lib/libavfilter.a"
++        "${FFMPEG_PREBUILT_DIR}/lib/libswresample.a" "${FFMPEG_PREBUILT_DIR}/lib/libavutil.a")
++    add_library(FFmpeg::ffmpeg ALIAS ffmpeg)
++elseif (NOT TARGET FFmpeg::ffmpeg)
+     add_subdirectory(ffmpeg-core)
+     add_library(FFmpeg::ffmpeg ALIAS ffmpeg)
+ endif()
+@@ -80,6 +88,11 @@ if (NOT TARGET SDL3::SDL3)
+     set(SDL_TEST_LIBRARY OFF)
+     set(SDL_PIPEWIRE OFF)
+     set(SDL_AVX512F OFF)
++    if (ANDROID)
++        # SDLActivity loads the shared SDL3 before libmain.so.
++        set(SDL_SHARED ON)
++        set(SDL_STATIC OFF)
++    endif()
+     add_subdirectory(sdl3)
+ endif()
+ 
+@@ -325,6 +338,8 @@ if (WIN32)
+     set(ALSOFT_BACKEND_WINMM OFF CACHE BOOL "" FORCE)
+ elseif (APPLE)
+     set(ALSOFT_BACKEND_COREAUDIO ON CACHE BOOL "" FORCE)
++elseif (ANDROID)
++    set(ALSOFT_BACKEND_OPENSL ON CACHE BOOL "" FORCE)
+ else()
+     set(ALSOFT_BACKEND_ALSA ON CACHE BOOL "" FORCE)
+     set(ALSOFT_BACKEND_PULSEAUDIO ON CACHE BOOL "" FORCE)
+@@ -381,3 +396,10 @@ if (APPLE AND NOT ENABLE_SYSTEM_VULKAN AND NOT ENABLE_TESTS)
+     set(VULKAN_DRIVER_PATH "${CMAKE_CURRENT_BINARY_DIR}/mesa-kosmickrisp/outputs/libvulkan_kosmickrisp.dylib" PARENT_SCOPE)
+     set(VULKAN_ICD_PATH "${CMAKE_CURRENT_BINARY_DIR}/mesa-kosmickrisp/outputs/kosmickrisp_mesa_icd.json" PARENT_SCOPE)
+ endif()
++
++if (ANDROID)
++    # Loads a user-installed Turnip driver; the hook libraries ship beside libmain.so.
++    set(BUILD_SHARED_LIBS ON)
++    add_subdirectory(libadrenotools)
++    set(BUILD_SHARED_LIBS OFF)
++endif()
+diff --git a/src/common/range_lock.h b/src/common/range_lock.h
+index efe6eb5..4676960 100644
+--- a/src/common/range_lock.h
++++ b/src/common/range_lock.h
+@@ -8,6 +8,9 @@
+ 
+ namespace Common {
+ 
++template <typename Iterator>
++void LockRange(Iterator begin, Iterator end);
++
+ // From boost thread locking
+ 
+ template <typename Iterator>
+diff --git a/src/core/address_space.cpp b/src/core/address_space.cpp
+index ad64271..f233202 100644
+--- a/src/core/address_space.cpp
++++ b/src/core/address_space.cpp
+@@ -33,7 +33,13 @@ asm(".zerofill USER_AREA,USER_AREA,__USER_AREA,0x5F9000000000");
+ namespace Core {
+ 
+ // Constants used for mapping address space.
++#if defined(ENABLE_CATONIX_ANDROID)
++// Inside an Android app process the low 4 GiB belong to ART (compressed heap references, boot
++// image, JIT cache). Never reserve them for the guest, or the Java side dies on its next mmap.
++constexpr VAddr SYSTEM_MANAGED_MIN = 0x100000000ULL;
++#else
+ constexpr VAddr SYSTEM_MANAGED_MIN = 0x400000ULL;
++#endif
+ constexpr VAddr SYSTEM_MANAGED_MAX = 0x7FFFFBFFFULL;
+ constexpr VAddr SYSTEM_RESERVED_MIN = 0x7FFFFC000ULL;
+ #if defined(__APPLE__) && defined(ARCH_X86_64)
+@@ -45,7 +51,7 @@ constexpr VAddr USER_MIN = 0x7000000000ULL;
+ constexpr VAddr SYSTEM_RESERVED_MAX = 0xFFFFFFFFFULL;
+ constexpr VAddr USER_MIN = 0x1000000000ULL;
+ #endif
+-#if defined(ENABLE_BACHATA_RUNTIME)
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+ // Android devices commonly expose a 39-bit userspace. Keep the managed guest range below
+ // native mappings near the top of that space; compact titles use addresses inside this range.
+ constexpr VAddr USER_MAX = 0x3FFFFFFFFFULL;
+@@ -648,8 +654,7 @@ struct AddressSpace::Impl {
+         map_flags |= MAP_NORESERVE;
+ #endif
+ 
+-#if defined(ENABLE_BACHATA_RUNTIME)
+-        std::vector<std::pair<VAddr, VAddr>> occupied_ranges;
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+         std::ifstream process_maps{"/proc/self/maps"};
+         for (std::string line; std::getline(process_maps, line);) {
+             const auto separator = line.find('-');
+@@ -743,7 +748,7 @@ struct AddressSpace::Impl {
+         m_free_regions.insert({system_managed_addr, system_managed_addr + system_managed_size});
+         m_free_regions.insert({system_reserved_addr, system_reserved_addr + system_reserved_size});
+         m_free_regions.insert({user_addr, user_addr + user_size});
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+         for (const auto [mapped_begin, mapped_end] : occupied_ranges) {
+             const VAddr begin = std::max(mapped_begin, SYSTEM_MANAGED_MIN);
+             const VAddr end = std::min(mapped_end, USER_MAX + 1);
+@@ -762,7 +767,7 @@ struct AddressSpace::Impl {
+         }
+         shm_unlink(shm_path.c_str());
+ #else
+-#if !defined(__FreeBSD__) && !defined(ENABLE_BACHATA_RUNTIME)
++#if !defined(__FreeBSD__) && !defined(ENABLE_BACHATA_RUNTIME) && !defined(ENABLE_CATONIX_ANDROID)
+         madvise(virtual_base, virtual_size, MADV_HUGEPAGE);
+ #endif
+         // NOTE: If you add MFD_HUGETLB or whatever, remember that FBSD will break (libc bug)
+@@ -849,6 +854,7 @@ struct AddressSpace::Impl {
+         ASSERT_MSG(ret == 0, "mprotect failed: {}", strerror(errno));
+     }
+ 
++    std::vector<std::pair<VAddr, VAddr>> occupied_ranges;
+     int backing_fd;
+     u8* backing_base{};
+     u8* system_managed_base{};
+@@ -919,6 +925,19 @@ boost::icl::interval_set<VAddr> AddressSpace::GetUsableRegions() {
+     reserved_regions.insert({system_managed_addr, system_managed_addr + system_managed_size});
+     reserved_regions.insert({system_reserved_addr, system_reserved_addr + system_reserved_size});
+     reserved_regions.insert({user_addr, user_addr + user_size});
++#ifdef ENABLE_CATONIX_ANDROID
++    // The guest shares this process with the Android runtime. Anything that was mapped before the
++    // reservation is host memory: a guest MAP_FIXED on top of it would corrupt the app.
++    for (const auto& [mapped_begin, mapped_end] : impl->occupied_ranges) {
++        const VAddr begin = std::max(mapped_begin, SYSTEM_MANAGED_MIN);
++        const VAddr end = std::min(mapped_end, USER_MAX + 1);
++        if (begin < end) {
++            LOG_WARNING(Kernel_Vmm, "Host mapping inside the guest range: {:#x} - {:#x}", begin,
++                        end);
++            reserved_regions.subtract({begin, end});
++        }
++    }
++#endif
+     return reserved_regions;
+ #endif
+ }
+diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
+index 2271f97..52294fc 100644
+--- a/src/core/fex/fex_guest_engine.cpp
++++ b/src/core/fex/fex_guest_engine.cpp
+@@ -262,6 +262,18 @@ public:
+       const bool traceEnabled = std::getenv("BACHATA_FEX_TRACE") != nullptr;
+       FEXCore::Config::Set(FEXCore::Config::CONFIG_X86DISASSEMBLE,
+                            traceEnabled ? "1" : "0");
++#ifdef ENABLE_CATONIX_ANDROID
++      // Test switches of the launcher. Unset means FEX's own default.
++      const auto applySwitch = [](const char* name, auto option) {
++        if (const char* value = std::getenv(name); value != nullptr && value[0] != '\0') {
++          FEXCore::Config::Set(option, value);
++        }
++      };
++      applySwitch("CATONIX_FEX_TSO", FEXCore::Config::CONFIG_TSOENABLED);
++      applySwitch("CATONIX_FEX_VECTOR_TSO", FEXCore::Config::CONFIG_VECTORTSOENABLED);
++      applySwitch("CATONIX_FEX_MEMCPY_TSO", FEXCore::Config::CONFIG_MEMCPYSETTSOENABLED);
++      applySwitch("CATONIX_FEX_MULTIBLOCK", FEXCore::Config::CONFIG_MULTIBLOCK);
++#endif
+       FexBlockTraceCount.store(0, std::memory_order_relaxed);
+       LogMan::Msg::InstallHandler(FexMessageHandler);
+     }
+diff --git a/src/core/libraries/kernel/kernel.cpp b/src/core/libraries/kernel/kernel.cpp
+index e819b8f..76e0182 100644
+--- a/src/core/libraries/kernel/kernel.cpp
++++ b/src/core/libraries/kernel/kernel.cpp
+@@ -32,8 +32,10 @@
+ #ifdef _WIN64
+ #include <Rpc.h>
+ #else
++#ifndef __ANDROID__
+ #include <uuid/uuid.h>
+ #endif
++#endif
+ #include <common/singleton.h>
+ #include <core/libraries/network/net_error.h>
+ #include <core/libraries/network/sockets.h>
+@@ -183,9 +185,17 @@ s32 PS4_SYSV_ABI sceKernelUuidCreate(OrbisKernelUuid* orbisUuid) {
+     if (UuidCreate(&uuid) != RPC_S_OK) {
+         return ORBIS_KERNEL_ERROR_EFAULT;
+     }
++#else
++#ifdef __ANDROID__
++    // Random (version 4) UUID; bionic has no libuuid.
++    std::array<u8, 16> uuid;
++    arc4random_buf(uuid.data(), uuid.size());
++    uuid[6] = (uuid[6] & 0x0F) | 0x40;
++    uuid[8] = (uuid[8] & 0x3F) | 0x80;
+ #else
+     uuid_t uuid;
+     uuid_generate(uuid);
++#endif
+ #endif
+     std::memcpy(orbisUuid, &uuid, sizeof(OrbisKernelUuid));
+     return ORBIS_OK;
+diff --git a/src/core/libraries/kernel/threads/exception.cpp b/src/core/libraries/kernel/threads/exception.cpp
+index 46b4d81..898779f 100644
+--- a/src/core/libraries/kernel/threads/exception.cpp
++++ b/src/core/libraries/kernel/threads/exception.cpp
+@@ -478,7 +478,15 @@ s32 PS4_SYSV_ABI posix_sigaction(s32 sig, Sigaction* act, Sigaction* oact) {
+         oact->sa_flags = native_oact.sa_flags;
+         oact->__sigaction_handler.sigaction =
+             reinterpret_cast<decltype(oact->__sigaction_handler.sigaction)>(prev_handler);
+-        if (!sigisemptyset(&native_oact.sa_mask)) {
++#ifdef __ANDROID__
++        sigset_t empty_mask;
++        sigemptyset(&empty_mask);
++        const bool mask_is_empty =
++            std::memcmp(&empty_mask, &native_oact.sa_mask, sizeof(sigset_t)) == 0;
++#else
++        const bool mask_is_empty = sigisemptyset(&native_oact.sa_mask);
++#endif
++        if (!mask_is_empty) {
+             LOG_ERROR(Lib_Kernel, "Unhandled sa_mask");
+         }
+     }
+@@ -525,7 +533,7 @@ s32 PS4_SYSV_ABI posix_pthread_kill(PthreadT thread, s32 sig) {
+ #endif
+     int const native_signum = OrbisToNativeSignal(sig);
+ #ifndef _WIN64
+-    const auto pthr = reinterpret_cast<pthread_t>(thread->native_thr.GetHandle());
++    const auto pthr = (pthread_t)(thread->native_thr.GetHandle());
+     const auto ret = pthread_kill(pthr, native_signum);
+     if (ret != 0) {
+         LOG_ERROR(Kernel, "Failed to send exception signal to thread '{}': {}", thread->name,
+diff --git a/src/core/libraries/kernel/time.cpp b/src/core/libraries/kernel/time.cpp
+index cf120d6..6a62b86 100644
+--- a/src/core/libraries/kernel/time.cpp
++++ b/src/core/libraries/kernel/time.cpp
+@@ -502,6 +502,25 @@ s32 PS4_SYSV_ABI sceKernelConvertUtcToLocaltime(time_t time, time_t* local_time,
+     if (dst_sec != nullptr) {
+         *dst_sec = res == TIME_ZONE_ID_DAYLIGHT ? -_dstbias : 0;
+     }
++#elif defined(__ANDROID__)
++    // libc++ has no time zone database on Android; bionic's localtime_r follows the phone's zone.
++    const time_t host_now = ::time(nullptr);
++    struct tm local{};
++    localtime_r(&host_now, &local);
++    const s64 dst = local.tm_isdst > 0 ? 3600 : 0;
++    const s64 total_offset = local.tm_gmtoff; // Already includes daylight saving.
++
++    *local_time = total_offset + time;
++
++    if (st != nullptr) {
++        st->t = time;
++        st->west_sec = total_offset;
++        st->dst_sec = dst;
++    }
++
++    if (dst_sec != nullptr) {
++        *dst_sec = dst;
++    }
+ #else
+ #if defined(__APPLE__) || defined(__FreeBSD__)
+     // std::chrono::current_zone() not available yet.
+diff --git a/src/core/libraries/network/net.cpp b/src/core/libraries/network/net.cpp
+index 06316c1..916dc93 100644
+--- a/src/core/libraries/network/net.cpp
++++ b/src/core/libraries/network/net.cpp
+@@ -835,14 +835,14 @@ int PS4_SYSV_ABI sceNetEpollWait(OrbisNetId epollid, OrbisNetEpollEvent* events,
+     std::vector<epoll_event> native_events{static_cast<size_t>(maxevents)};
+     int result = ORBIS_OK;
+     if (should_wait) {
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__ANDROID__)
+         const timespec epoll_timeout{.tv_sec = timeout / 1000000,
+                                      .tv_nsec = (timeout % 1000000) * 1000};
+         result = epoll_pwait2(epoll->epoll_fd, native_events.data(), maxevents,
+                               timeout < 0 ? nullptr : &epoll_timeout, nullptr);
+ #else
+         result = epoll_wait(epoll->epoll_fd, native_events.data(), maxevents,
+-                            timeout < 0 ? timeout : timeout / 1000);
++                            timeout < 0 ? timeout : (timeout + 999) / 1000);
+ #endif
+     }
+ 
+diff --git a/src/core/libraries/network/sys_net.cpp b/src/core/libraries/network/sys_net.cpp
+index a67e8a0..e417b2f 100644
+--- a/src/core/libraries/network/sys_net.cpp
++++ b/src/core/libraries/network/sys_net.cpp
+@@ -200,7 +200,7 @@ int PS4_SYSV_ABI sys_socketex(const char* name, int family, int type, int protoc
+              magic_enum::enum_name((OrbisNetFamily)family),
+              magic_enum::enum_name((OrbisNetSocketType)type), protocol);
+     SocketPtr socket;
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+     // Android's app sandbox can terminate the glibc host process when an offline title creates
+     // an AF_INET socket. Keep PS4 offline services functional without entering the host network.
+     if (!EmulatorSettings.IsConnectedToNetwork() && family != ORBIS_NET_AF_UNIX) {
+diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
+index df6df10..c65f0b7 100644
+--- a/src/core/libraries/videoout/driver.cpp
++++ b/src/core/libraries/videoout/driver.cpp
+@@ -259,7 +259,9 @@ void VideoOutDriver::Flip(const Request& req) {
+ 
+     // Present the frame.
+     presenter->Present(req.frame);
++#ifdef ENABLE_BACHATA_RUNTIME
+     Platform::Bachata::ReportPresentedFrame();
++#endif
+     if (present_traces.load(std::memory_order_relaxed) <= 32) {
+         LOG_INFO(Lib_VideoOut, "BACHATA_FLIP_TRACE stage=present_returned index={} arg={}",
+                  req.index, req.flip_arg);
+diff --git a/src/core/user_manager.cpp b/src/core/user_manager.cpp
+index fcaab28..682901d 100644
+--- a/src/core/user_manager.cpp
++++ b/src/core/user_manager.cpp
+@@ -298,7 +298,7 @@ Users UserManager::CreateDefaultUsers() {
+             std::filesystem::create_directory(user_dir / "trophy");
+             std::filesystem::create_directory(user_dir / "inputs");
+             if (u.user_id == 1000) {
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+                 constexpr TransferOption user_choice = TransferOption::Nothing;
+ #else
+                 TransferOption user_choice = AskMigrationOption();
+diff --git a/src/emulator.cpp b/src/emulator.cpp
+index 6266e48..c93d15a 100644
+--- a/src/emulator.cpp
++++ b/src/emulator.cpp
+@@ -10,6 +10,9 @@
+ #include <fmt/xchar.h>
+ #include <hwinfo/hwinfo.h>
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/catonix_android.h"
++#endif
+ #include "common/debug.h"
+ #include "common/logging/log.h"
+ #include "common/thread.h"
+@@ -386,11 +389,11 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+     Common::Singleton<FileSys::HandleTable>::Instance()->CreateStdHandles();
+ 
+     // Initialize components
+-#ifndef ENABLE_BACHATA_RUNTIME
++#if !defined(ENABLE_BACHATA_RUNTIME) && !defined(ENABLE_CATONIX_ANDROID)
+     memory = Core::Memory::Instance();
+ #endif
+     controllers = Common::Singleton<Input::GameControllers>::Instance();
+-#ifndef ENABLE_BACHATA_RUNTIME
++#if !defined(ENABLE_BACHATA_RUNTIME) && !defined(ENABLE_CATONIX_ANDROID)
+     linker = Common::Singleton<Core::Linker>::Instance();
+ #endif
+ 
+@@ -438,7 +441,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+     std::filesystem::path icon_path = mnt->GetHostPath("/app0/sce_sys/icon0.png");
+     window->SetIcon(icon_path);
+ 
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+     memory = Core::Memory::Instance();
+     linker = Common::Singleton<Core::Linker>::Instance();
+ #endif
+@@ -603,7 +606,12 @@ void Emulator::Restart(std::filesystem::path eboot_path,
+             std::this_thread::sleep_for(std::chrono::minutes(1));
+         }
+     }
+-#if defined(_WIN32)
++#ifdef ENABLE_CATONIX_ANDROID
++    // There is no executable to exec inside an app process. Tell the launcher what was asked for
++    // and stop, so it can say so instead of leaving a dead black window behind.
++    Platform::Catonix::ReportError("RESTART_REQUESTED", fmt::format("{}", fmt::join(args, " ")));
++    Platform::Catonix::ReportStopped(0);
++#elif defined(_WIN32)
+     std::string cmdline;
+     // Emulator executable
+     cmdline += "\"";
+diff --git a/src/main.cpp b/src/main.cpp
+index 13733ed..11e218b 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -10,6 +10,10 @@
+ #include <vector>
+ #include <CLI/CLI.hpp>
+ #include <SDL3/SDL_messagebox.h>
++#ifdef ENABLE_CATONIX_ANDROID
++#include <SDL3/SDL_main.h>
++#include "platform/catonix/catonix_android.h"
++#endif
+ 
+ #include "common/arch.h"
+ #include "common/key_manager.h"
+@@ -185,6 +189,10 @@ static void InstallBachataSigsysTrap() {
+ 
+ int main(int argc, char* argv[]) {
+     InstallBachataSigsysTrap();
++#ifdef ENABLE_CATONIX_ANDROID
++    Platform::Catonix::RedirectStdio();
++    Platform::Catonix::ReportStage("STARTING");
++#endif
+ #ifdef _WIN32
+     SetConsoleOutputCP(CP_UTF8);
+ #endif
+@@ -461,6 +469,18 @@ int main(int argc, char* argv[]) {
+         }
+     }
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    {
++        Core::Loader::Elf executable;
++        executable.Open(ebootPath);
++        if (!executable.IsElfFile()) {
++            LOG_ERROR(Debug, "Invalid PS4 executable: {}", ebootPath.string());
++            Platform::Catonix::ReportError("CONTENT_INVALID", ebootPath.string());
++            Platform::Catonix::ReportStopped(1);
++            return 1;
++        }
++    }
++#endif
+ #ifdef ENABLE_BACHATA_RUNTIME
+     Core::Loader::Elf executable;
+     executable.Open(ebootPath);
+@@ -524,6 +544,15 @@ int main(int argc, char* argv[]) {
+     emulator->onRuntimeStopped = [&runtime_client](int exit_code) {
+         runtime_client.SendStopped(exit_code);
+     };
++#endif
++#ifdef ENABLE_CATONIX_ANDROID
++    emulator->onRuntimeRunning = [] { Platform::Catonix::ReportStage("RUNNING"); };
++    emulator->onRuntimeError = [](std::string_view code) {
++        Platform::Catonix::ReportError(code, "");
++    };
++    emulator->onRuntimeStopped = [](int exit_code) {
++        Platform::Catonix::ReportStopped(exit_code);
++    };
+ #endif
+     emulator->Run(ebootPath, gameArgs, overrideRoot);
+ 
+diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
+new file mode 100644
+index 0000000..9623266
+--- /dev/null
++++ b/src/platform/catonix/catonix_android.cpp
+@@ -0,0 +1,157 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <string>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <adrenotools/driver.h>
++#include <android/log.h>
++#include <android/thermal.h>
++
++#include "common/logging/log.h"
++#include "common/types.h"
++#include "platform/catonix/catonix_android.h"
++
++namespace Platform::Catonix {
++
++namespace {
++
++constexpr const char* Tag = "CATONIX";
++
++std::string Env(const char* name) {
++    const char* value = std::getenv(name);
++    return value != nullptr ? std::string{value} : std::string{};
++}
++
++void AppendStatus(std::string line) {
++    __android_log_print(ANDROID_LOG_INFO, Tag, "%s", line.c_str());
++    const std::string path = Env("CATONIX_STATUS_FILE");
++    if (path.empty()) {
++        return;
++    }
++    line.push_back('\n');
++    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
++    if (fd < 0) {
++        return;
++    }
++    // One write per line keeps lines whole even if the process dies right after.
++    [[maybe_unused]] const auto written = write(fd, line.data(), line.size());
++    close(fd);
++}
++
++} // namespace
++
++void RedirectStdio() {
++    const std::string path = Env("CATONIX_STDIO_FILE");
++    if (path.empty()) {
++        return;
++    }
++    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    if (fd < 0) {
++        return;
++    }
++    dup2(fd, STDOUT_FILENO);
++    dup2(fd, STDERR_FILENO);
++    if (fd > STDERR_FILENO) {
++        close(fd);
++    }
++    setvbuf(stdout, nullptr, _IOLBF, 0);
++    setvbuf(stderr, nullptr, _IONBF, 0);
++}
++
++void ReportStage(std::string_view stage) {
++    AppendStatus("stage=" + std::string{stage});
++}
++
++void ReportError(std::string_view code, std::string_view detail) {
++    std::string line = "error=" + std::string{code};
++    if (!detail.empty()) {
++        line += " detail=" + std::string{detail};
++    }
++    AppendStatus(std::move(line));
++}
++
++void ReportStopped(int exit_code) {
++    AppendStatus("stopped=" + std::to_string(exit_code));
++}
++
++void OnGameFrame() {
++    using Clock = std::chrono::steady_clock;
++    static Clock::time_point window_start{};
++    static Clock::time_point last_frame{};
++    static u32 frames = 0;
++    static double worst_ms = 0.0;
++    static AThermalManager* const thermal = AThermal_acquireManager();
++
++    // Only the presenting thread calls this.
++    const auto now = Clock::now();
++    if (last_frame == Clock::time_point{}) {
++        ReportStage("FIRST_FRAME");
++        window_start = last_frame = now;
++        return;
++    }
++    ++frames;
++    worst_ms = std::max(worst_ms, std::chrono::duration<double, std::milli>(now - last_frame).count());
++    last_frame = now;
++    const double seconds = std::chrono::duration<double>(now - window_start).count();
++    if (seconds < 5.0) {
++        return;
++    }
++    long resident_pages = 0;
++    if (FILE* statm = std::fopen("/proc/self/statm", "re")) {
++        long total_pages = 0;
++        if (std::fscanf(statm, "%ld %ld", &total_pages, &resident_pages) != 2) {
++            resident_pages = 0;
++        }
++        std::fclose(statm);
++    }
++    LOG_INFO(Render_Vulkan, "CATONIX_PERF fps={:.1f} worst_frame_ms={:.1f} memory_mb={} thermal={}",
++             frames / seconds, worst_ms, resident_pages * sysconf(_SC_PAGESIZE) / (1024 * 1024),
++             thermal != nullptr ? static_cast<int>(AThermal_getCurrentThermalStatus(thermal)) : -1);
++    window_start = now;
++    frames = 0;
++    worst_ms = 0.0;
++}
++
++void* LoadVulkan() {
++    static std::once_flag once;
++    static void* get_instance_proc_addr = nullptr;
++    std::call_once(once, [] {
++        std::string driver_dir = Env("CATONIX_DRIVER_DIR");
++        const std::string driver_name = Env("CATONIX_DRIVER_NAME");
++        const std::string hook_dir = Env("CATONIX_NATIVE_LIB_DIR");
++        void* library = nullptr;
++        if (!driver_dir.empty() && !driver_name.empty() && !hook_dir.empty()) {
++            if (driver_dir.back() != '/') {
++                driver_dir.push_back('/');
++            }
++            library = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
++                                                 hook_dir.c_str(), driver_dir.c_str(),
++                                                 driver_name.c_str(), nullptr, nullptr);
++            if (library == nullptr) {
++                // Never fall back silently: the player would compare drivers on wrong results.
++                ReportError("DRIVER_LOAD_FAILED", driver_name);
++                return;
++            }
++            ReportStage("DRIVER_CUSTOM");
++        } else {
++            library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++            if (library == nullptr) {
++                ReportError("VULKAN_MISSING", dlerror());
++                return;
++            }
++            ReportStage("DRIVER_SYSTEM");
++        }
++        get_instance_proc_addr = dlsym(library, "vkGetInstanceProcAddr");
++    });
++    return get_instance_proc_addr;
++}
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/catonix_android.h b/src/platform/catonix/catonix_android.h
+new file mode 100644
+index 0000000..916542e
+--- /dev/null
++++ b/src/platform/catonix/catonix_android.h
+@@ -0,0 +1,28 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <string_view>
++
++/// Glue between the PS4 core and the Android app that hosts it.
++namespace Platform::Catonix {
++
++/// Sends stdout and stderr to the file named by CATONIX_STDIO_FILE, so they end up in the logs.
++void RedirectStdio();
++
++/// Appends one line to CATONIX_STATUS_FILE. The launcher reads it after the game process ends to
++/// tell the player what really happened.
++void ReportStage(std::string_view stage);
++void ReportError(std::string_view code, std::string_view detail);
++void ReportStopped(int exit_code);
++
++/// Called once for every new picture the game shows. Logs the measured frame rate, memory and
++/// thermal state every few seconds, so a test run leaves numbers behind instead of impressions.
++void OnGameFrame();
++
++/// Opens the Vulkan loader, with the player's own driver when CATONIX_DRIVER_DIR and
++/// CATONIX_DRIVER_NAME are set. Returns vkGetInstanceProcAddr, or null.
++void* LoadVulkan();
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/exports.map b/src/platform/catonix/exports.map
+new file mode 100644
+index 0000000..640ffd2
+--- /dev/null
++++ b/src/platform/catonix/exports.map
+@@ -0,0 +1,4 @@
++{
++    global: SDL_main;
++    local: *;
++};
+diff --git a/src/sdl_window.cpp b/src/sdl_window.cpp
+index ffa42d3..0f79f9c 100644
+--- a/src/sdl_window.cpp
++++ b/src/sdl_window.cpp
+@@ -106,9 +106,11 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
+         UNREACHABLE_MSG("Failed to initialize SDL video subsystem: {}", SDL_GetError());
+     }
+     LOG_INFO(Input, "SDL video subsystem initialized");
++#ifndef ENABLE_CATONIX_ANDROID
+     if (!SDL_Init(SDL_INIT_CAMERA)) {
+         LOG_ERROR(Input, "Failed to initialize SDL camera subsystem: {}", SDL_GetError());
+     }
++#endif
+     SDL_InitSubSystem(SDL_INIT_AUDIO);
+ 
+     SDL_PropertiesID props = SDL_CreateProperties();
+@@ -150,14 +152,23 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
+         SDL_SetWindowFullscreenMode(
+             window, EmulatorSettings.GetFullScreenMode() == "Fullscreen" ? displayMode : NULL);
+     }
++#ifdef ENABLE_CATONIX_ANDROID
++    // A windowed SDL window brings the system bars back over the game.
++    SDL_SetWindowFullscreen(window, true);
++    SDL_GetWindowSizeInPixels(window, &width, &height);
++#else
+     SDL_SetWindowFullscreen(window, EmulatorSettings.IsFullScreen());
+     SDL_SyncWindow(window);
++#endif
+ 
+ #ifndef ENABLE_BACHATA_RUNTIME
+     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+ #endif
+ 
+-#if defined(SDL_PLATFORM_WIN32)
++#if defined(SDL_PLATFORM_ANDROID)
++    window_info.type = WindowSystemType::Android;
++    window_info.render_surface = CurrentNativeSurface();
++#elif defined(SDL_PLATFORM_WIN32)
+     window_info.type = WindowSystemType::Windows;
+     window_info.render_surface = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                                         SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+@@ -194,8 +205,17 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
+ 
+ WindowSDL::~WindowSDL() = default;
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++void* WindowSDL::CurrentNativeSurface() const {
++    // SDL replaces this pointer each time Android gives the activity a new surface and clears the
++    // window while the app is in the background, so it is read fresh on every use.
++    return SDL_GetPointerProperty(SDL_GetWindowProperties(window),
++                                  SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
++}
++#endif
++
+ void WindowSDL::SetIcon(const std::filesystem::path& path) {
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+     // Desktop X11 icons become a megabyte-scale property request. The embedded Android X server
+     // does not need window-manager metadata, and processing it blocks Vulkan WSI negotiation.
+     return;
+diff --git a/src/sdl_window.h b/src/sdl_window.h
+index 74526c6..06d5756 100644
+--- a/src/sdl_window.h
++++ b/src/sdl_window.h
+@@ -21,6 +21,7 @@ namespace Frontend {
+ 
+ enum class WindowSystemType : u8 {
+     Headless,
++    Android,
+     Windows,
+     X11,
+     Wayland,
+@@ -71,6 +72,11 @@ public:
+         return window_info;
+     }
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    /// The ANativeWindow Android currently gives us, or null while the app is in the background.
++    void* CurrentNativeSurface() const;
++#endif
++
+     void SetIcon(const std::filesystem::path& path);
+ 
+     void WaitEvent();
+diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
+index 6aeedcf..13eabcc 100644
+--- a/src/video_core/amdgpu/liverpool.cpp
++++ b/src/video_core/amdgpu/liverpool.cpp
+@@ -148,7 +148,7 @@ void Liverpool::Process(std::stop_token stoken) {
+             in_gfx_task.store(true, std::memory_order_relaxed);
+             task.resume();
+             in_gfx_task.store(false, std::memory_order_relaxed);
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+             if (++debug_resume_count % 1'000 == 0) {
+                 LOG_WARNING(Render_Vulkan,
+                             "GPU coroutine active resumes={} queue={} opcode={:#x} submits={}",
+@@ -230,7 +230,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+         }
+ 
+         const PM4ItOpcode opcode = header->type3.opcode;
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+         debug_last_opcode = static_cast<u32>(opcode);
+ #endif
+         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
+@@ -260,7 +260,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+             u64 wdecd_iters = 0;
+             while ((cblock.de_count - cblock.ce_count) >= diff) {
+                 YIELD_CE();
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+                 if (ShouldLogStallIteration(++wdecd_iters)) {
+                     LOG_WARNING(Render_Vulkan,
+                                 "PM4 WAIT_ON_DE_COUNTER_DIFF stalled (CE) iterations={} diff={} "
+@@ -370,7 +370,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+         case 3:
+             const u32 count = header->type3.NumWords();
+             const PM4ItOpcode opcode = header->type3.opcode;
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+             debug_last_opcode = static_cast<u32>(opcode);
+ #endif
+             switch (opcode) {
+@@ -905,7 +905,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 } else {
+                     u64 sem_iters = 0;
+                     while (!mem_semaphore->Signaled()) {
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+                         if (ShouldLogStallIteration(++sem_iters)) {
+                             LOG_WARNING(Render_Vulkan,
+                                         "PM4 MEM_SEMAPHORE stalled queue=gfx iterations={}",
+@@ -929,7 +929,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
+                 u64 rewind_iters = 0;
+                 while (!rewind->Valid()) {
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+                     if (ShouldLogStallIteration(++rewind_iters)) {
+                         LOG_WARNING(Render_Vulkan,
+                                     "PM4 REWIND stalled queue=gfx iterations={}", rewind_iters);
+@@ -965,7 +965,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 }
+                 u64 wait_iterations = 0;
+                 while (!wait_reg_mem->Test(regs.reg_array)) {
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+                     if (ShouldLogStallIteration(++wait_iterations)) {
+                         const bool is_memory = wait_reg_mem->mem_space.Value() ==
+                                                PM4CmdWaitRegMem::MemSpace::Memory;
+@@ -1003,7 +1003,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 while (!task.handle.done()) {
+                     YIELD_GFX();
+                     RESUME_GFX(task);
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+                     if (ShouldLogStallIteration(++ib_iters)) {
+                         LOG_WARNING(Render_Vulkan,
+                                     "PM4 INDIRECT_BUFFER nested gfx stalled iterations={}", ib_iters);
+@@ -1020,7 +1020,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 u64 woce_iters = 0;
+                 while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
+                     RESUME_GFX(ce_task);
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+                     if (ShouldLogStallIteration(++woce_iters)) {
+                         LOG_WARNING(Render_Vulkan,
+                                     "PM4 WAIT_ON_CE_COUNTER stalled queue=gfx iterations={} "
+@@ -1082,7 +1082,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+         u64 cedrain_iters = 0;
+         while (!ce_task.handle.done()) {
+             RESUME_GFX(ce_task);
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+             if (ShouldLogStallIteration(++cedrain_iters)) {
+                 LOG_WARNING(Render_Vulkan,
+                             "PM4 CE_DRAIN stalled (post-dcb ce_task) iterations={} "
+@@ -1195,7 +1195,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+         }
+ 
+         const PM4ItOpcode opcode = header->type3.opcode;
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+         debug_last_opcode = static_cast<u32>(opcode);
+ #endif
+ 
+@@ -1392,7 +1392,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+             }
+             u64 wait_iterations = 0;
+             while (!wait_reg_mem->Test(regs.reg_array)) {
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+                 if (ShouldLogStallIteration(++wait_iterations)) {
+                     const bool is_memory = wait_reg_mem->mem_space.Value() ==
+                                            PM4CmdWaitRegMem::MemSpace::Memory;
+diff --git a/src/video_core/amdgpu/liverpool.h b/src/video_core/amdgpu/liverpool.h
+index ba5dbfa..48816cd 100644
+--- a/src/video_core/amdgpu/liverpool.h
++++ b/src/video_core/amdgpu/liverpool.h
+@@ -249,7 +249,7 @@ private:
+     std::thread::id gpu_id;
+     std::atomic<bool> in_gfx_task{false};
+     s32 curr_qid{-1};
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+     u32 debug_last_opcode{};
+     u64 debug_resume_count{};
+ #endif
+diff --git a/src/video_core/buffer_cache/region_manager.h b/src/video_core/buffer_cache/region_manager.h
+index 7422687..677469d 100644
+--- a/src/video_core/buffer_cache/region_manager.h
++++ b/src/video_core/buffer_cache/region_manager.h
+@@ -7,7 +7,9 @@
+ #include "common/logging/log.h"
+ #include "core/emulator_settings.h"
+ 
+-#ifdef __unix__
++#if defined(__ANDROID__)
++#include <mutex>
++#elif defined(__unix__)
+ #include "common/adaptive_mutex.h"
+ #else
+ #include "common/spin_lock.h"
+@@ -21,6 +23,9 @@ namespace VideoCore {
+ 
+ #ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+ using LockType = Common::AdaptiveMutex;
++#elif defined(__ANDROID__)
++// No adaptive mutex in bionic, and spinning on a big.LITTLE phone starves the lock holder.
++using LockType = std::mutex;
+ #else
+ using LockType = Common::SpinLock;
+ #endif
+diff --git a/src/video_core/page_manager.cpp b/src/video_core/page_manager.cpp
+index 6a4bcbd..df459aa 100644
+--- a/src/video_core/page_manager.cpp
++++ b/src/video_core/page_manager.cpp
+@@ -28,6 +28,7 @@
+ #include "common/spin_lock.h"
+ #endif
+ 
++#include <mutex>
+ #ifdef __linux__
+ #include "common/adaptive_mutex.h"
+ #else
+@@ -358,6 +359,8 @@ struct PageManager::Impl {
+     std::array<PageState, NUM_ADDRESS_PAGES> cached_pages{};
+ #ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+     using LockType = Common::AdaptiveMutex;
++#elif defined(__ANDROID__)
++    using LockType = std::mutex;
+ #else
+     using LockType = Common::SpinLock;
+ #endif
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index a097766..f28caff 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -767,6 +767,15 @@ void Instance::CollectPhysicalMemoryInfo() {
+         total_memory_budget -= system_memory;
+         return;
+     }
++#ifdef ENABLE_CATONIX_ANDROID
++    // A phone reports nearly all of its RAM as one device-local heap, but the game's own memory,
++    // the translated code and Android live in that same RAM. Taking the heap as the budget means
++    // the caches never evict and Android kills the app, so keep to a third of it.
++    total_memory_budget = std::clamp<u64>(local_memory / 3, 1_GB, 4_GB);
++    LOG_INFO(Render_Vulkan, "GPU cache budget: {} MiB of a {} MiB heap",
++             total_memory_budget / 1_MB, local_memory / 1_MB);
++    return;
++#endif
+     // Leave at least 8 GB for the system on integrated GPUs.
+     const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
+     total_memory_budget =
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index ebfbe61..4564d0e 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -301,7 +301,7 @@ void PipelineCache::WarmUp() {
+         return;
+     }
+ 
+-#ifdef ENABLE_BACHATA_RUNTIME
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
+     // Cached Shader::Info / pipeline keys can embed guest pointers. Reloading
+     // them under FEX SIGSEGVs the host (Driveclub CUSA00093: read 0x6fc40c3ee0
+     // immediately after swapchain + ImGui init). Compile on demand instead.
+diff --git a/src/video_core/renderer_vulkan/vk_platform.cpp b/src/video_core/renderer_vulkan/vk_platform.cpp
+index d10d921..8eb300f 100644
+--- a/src/video_core/renderer_vulkan/vk_platform.cpp
++++ b/src/video_core/renderer_vulkan/vk_platform.cpp
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ // Include the vulkan platform specific header
+-#if defined(ANDROID)
++#if defined(__ANDROID__)
+ #define VK_USE_PLATFORM_ANDROID_KHR
+ #elif defined(_WIN64)
+ #define VK_USE_PLATFORM_WIN32_KHR
+@@ -23,6 +23,11 @@
+ #include "sdl_window.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++#include <android/native_window.h>
++#include "platform/catonix/catonix_android.h"
++#endif
++
+ #ifdef __APPLE__
+ #include <mach-o/dyld.h>
+ #endif
+@@ -64,6 +69,24 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const Frontend::WindowSDL& e
+     const auto& window_info = emu_window.GetWindowInfo();
+     vk::SurfaceKHR surface{};
+ 
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++    if (window_info.type == Frontend::WindowSystemType::Android) {
++        auto* native_window = static_cast<ANativeWindow*>(emu_window.CurrentNativeSurface());
++        if (native_window == nullptr) {
++            return surface; // In the background. The swapchain retries once a surface is back.
++        }
++        const vk::AndroidSurfaceCreateInfoKHR android_ci = {
++            .window = native_window,
++        };
++        const auto result = instance.createAndroidSurfaceKHR(&android_ci, nullptr, &surface);
++        if (result != vk::Result::eSuccess) {
++            LOG_ERROR(Render_Vulkan, "Failed to create the Android surface: {}",
++                      vk::to_string(result));
++            return vk::SurfaceKHR{};
++        }
++        return surface;
++    }
++#endif
+ #if defined(VK_USE_PLATFORM_WIN32_KHR)
+     if (window_info.type == Frontend::WindowSystemType::Windows) {
+         const vk::Win32SurfaceCreateInfoKHR win32_ci = {
+@@ -173,7 +196,11 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
+     switch (window_type) {
+     case Frontend::WindowSystemType::Headless:
+         break;
+-#if defined(VK_USE_PLATFORM_WIN32_KHR)
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++    case Frontend::WindowSystemType::Android:
++        extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
++        break;
++#elif defined(VK_USE_PLATFORM_WIN32_KHR)
+     case Frontend::WindowSystemType::Windows:
+         extensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+         break;
+@@ -272,9 +299,16 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
+     setenv("VK_DRIVER_FILES", icd_path.c_str(), true);
+ #endif
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    const auto get_instance_proc_addr =
++        reinterpret_cast<PFN_vkGetInstanceProcAddr>(Platform::Catonix::LoadVulkan());
++    ASSERT_MSG(get_instance_proc_addr != nullptr, "Unable to load a Vulkan driver");
++    VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
++#else
+     static vk::detail::DynamicLoader dl;
+     VULKAN_HPP_DEFAULT_DISPATCHER.init(
+         dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
++#endif
+ 
+     const auto [available_version_result, available_version] =
+         VULKAN_HPP_DEFAULT_DISPATCHER.vkEnumerateInstanceVersion
+diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
+index afcd3d8..fa4af02 100644
+--- a/src/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -23,6 +23,10 @@
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/texture_cache/image.h"
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/catonix_android.h"
++#endif
++
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -915,6 +919,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
+         }
+     };
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    if (!swapchain.EnsureSurface()) {
++        free_frame();
++        return;
++    }
++#endif
++
+     // Recreate the swapchain if the window was resized.
+     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
+         swapchain.Recreate(window.GetWidth(), window.GetHeight());
+@@ -1169,6 +1180,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
+     {
+         std::scoped_lock submit_lock{Scheduler::submit_mutex};
+         const bool presented = swapchain.Present();
++#ifdef ENABLE_CATONIX_ANDROID
++        if (presented && !is_reusing_frame) {
++            Platform::Catonix::OnGameFrame();
++        }
++#endif
+         if (trace) {
+             LOG_INFO(Render_Vulkan, "BACHATA_PRESENT_TRACE id={} stage=present_done ok={}", trace_id,
+                      presented);
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+index 97d222a..f31bda3 100644
+--- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
++++ b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+@@ -3,7 +3,9 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <limits>
++#include <thread>
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "core/emulator_settings.h"
+@@ -25,6 +27,9 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
+     FindPresentFormat();
+     std::fprintf(stderr, "BACHATA_SWAPCHAIN_FORMAT_READY\n");
+     FindPresentMode();
++#ifdef ENABLE_CATONIX_ANDROID
++    surface_window = window.CurrentNativeSurface();
++#endif
+     std::fprintf(stderr, "BACHATA_SWAPCHAIN_MODE_READY\n");
+ 
+     Create(window.GetWidth(), window.GetHeight());
+@@ -34,6 +39,35 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
+     std::fprintf(stderr, "BACHATA_IMGUI_READY\n");
+ }
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++bool Swapchain::EnsureSurface() {
++    void* native_window = window.CurrentNativeSurface();
++    while (native_window == nullptr) {
++        // In the background: hold the presenting thread, which in turn holds the guest's flips.
++        if (!window.IsOpen()) {
++            return false;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(30));
++        native_window = window.CurrentNativeSurface();
++    }
++    if (surface && !surface_lost && native_window == surface_window) {
++        return true;
++    }
++    LOG_INFO(Render_Vulkan, "Android surface changed, rebuilding the swapchain");
++    Destroy();
++    if (surface) {
++        instance.GetInstance().destroySurfaceKHR(surface);
++    }
++    surface = CreateSurface(instance.GetInstance(), window);
++    surface_window = native_window;
++    surface_lost = !surface;
++    if (surface) {
++        Create(window.GetWidth(), window.GetHeight());
++    }
++    return true;
++}
++#endif
++
+ Swapchain::~Swapchain() {
+     Destroy();
+     instance.GetInstance().destroySurfaceKHR(surface);
+@@ -46,7 +80,19 @@ void Swapchain::Create(u32 width_, u32 height_) {
+ 
+     Destroy();
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    if (!surface) {
++        surface_lost = needs_recreation = true;
++        return;
++    }
++#endif
+     SetSurfaceProperties();
++#ifdef ENABLE_CATONIX_ANDROID
++    if (surface_lost) {
++        needs_recreation = true;
++        return;
++    }
++#endif
+ 
+     const std::array queue_family_indices = {
+         instance.GetGraphicsQueueFamilyIndex(),
+@@ -78,6 +124,14 @@ void Swapchain::Create(u32 width_, u32 height_) {
+     };
+ 
+     auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
++#ifdef ENABLE_CATONIX_ANDROID
++    if (swapchain_result == vk::Result::eErrorSurfaceLostKHR ||
++        swapchain_result == vk::Result::eErrorNativeWindowInUseKHR) {
++        LOG_WARNING(Render_Vulkan, "Swapchain not created: {}", vk::to_string(swapchain_result));
++        surface_lost = needs_recreation = true;
++        return;
++    }
++#endif
+     ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
+                vk::to_string(swapchain_result));
+     swapchain = chain;
+@@ -111,6 +165,12 @@ void Swapchain::SetHDR(bool hdr) {
+ 
+ bool Swapchain::AcquireNextImage() {
+     vk::Device device = instance.GetDevice();
++#ifdef ENABLE_CATONIX_ANDROID
++    if (!swapchain) {
++        needs_recreation = true;
++        return false;
++    }
++#endif
+     vk::Result result =
+         device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
+                                    image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+@@ -118,8 +178,19 @@ bool Swapchain::AcquireNextImage() {
+     switch (result) {
+     case vk::Result::eSuccess:
+         break;
++#ifdef ENABLE_CATONIX_ANDROID
++    case vk::Result::eSuboptimalKHR:
++        // Android reports this for every frame when the compositor does the landscape rotation.
++        // The image is valid; rebuilding the swapchain each frame would never finish one.
++        break;
++    case vk::Result::eErrorSurfaceLostKHR:
++        surface_lost = true;
++        needs_recreation = true;
++        break;
++#else
+     case vk::Result::eSuboptimalKHR:
+     case vk::Result::eErrorSurfaceLostKHR:
++#endif
+     case vk::Result::eErrorOutOfDateKHR:
+     case vk::Result::eErrorUnknown:
+         needs_recreation = true;
+@@ -162,6 +233,12 @@ bool Swapchain::Present() {
+     };
+ 
+     auto result = instance.GetPresentQueue().presentKHR(present_info);
++#ifdef ENABLE_CATONIX_ANDROID
++    if (result == vk::Result::eSuboptimalKHR) {
++        result = vk::Result::eSuccess;
++    }
++    surface_lost |= result == vk::Result::eErrorSurfaceLostKHR;
++#endif
+     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR ||
+         result == vk::Result::eErrorDeviceLost || result == vk::Result::eErrorSurfaceLostKHR) {
+         if (result == vk::Result::eErrorDeviceLost) {
+@@ -259,6 +336,12 @@ void Swapchain::FindPresentMode() {
+ void Swapchain::SetSurfaceProperties() {
+     const auto [capabilities_result, capabilities] =
+         instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
++#ifdef ENABLE_CATONIX_ANDROID
++    if (capabilities_result == vk::Result::eErrorSurfaceLostKHR) {
++        surface_lost = true;
++        return;
++    }
++#endif
+     ASSERT_MSG(capabilities_result == vk::Result::eSuccess,
+                "Failed to query surface capabilities: {}", vk::to_string(capabilities_result));
+ 
+@@ -304,6 +387,7 @@ void Swapchain::Destroy() {
+ 
+     if (swapchain) {
+         device.destroySwapchainKHR(swapchain);
++        swapchain = nullptr;
+     }
+ 
+     for (const auto& sem : image_acquired) {
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.h b/src/video_core/renderer_vulkan/vk_swapchain.h
+index 826705d..491bb46 100644
+--- a/src/video_core/renderer_vulkan/vk_swapchain.h
++++ b/src/video_core/renderer_vulkan/vk_swapchain.h
+@@ -28,6 +28,12 @@ public:
+     /// Recreates the swapchain with a given size and current surface.
+     void Recreate(u32 width, u32 height);
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    /// Waits until Android has given the app a surface and rebuilds ours if it was replaced.
++    /// Returns false when the window closed while waiting.
++    bool EnsureSurface();
++#endif
++
+     /// Acquires the next image in the swapchain.
+     bool AcquireNextImage();
+ 
+@@ -132,6 +138,10 @@ private:
+     u32 image_index = 0;
+     u32 frame_index = 0;
+     bool needs_recreation = true;
++#ifdef ENABLE_CATONIX_ANDROID
++    void* surface_window{};    // ANativeWindow the surface was made from
++    bool surface_lost = false; // The driver reported the surface as gone
++#endif
+     bool needs_hdr = false;    // The game requested HDR swapchain
+     bool supports_hdr = false; // SC supports HDR output
+ };
