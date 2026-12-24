@@ -27,7 +27,7 @@ P=com.catonix.tekken7
 T=180 adb install --abi arm64-v8a apk/*.apk || exit 1
 adb shell appops set $P MANAGE_EXTERNAL_STORAGE allow
 adb shell mkdir -p /sdcard/Games; adb push testcard /sdcard/Games/ > /dev/null
-adb shell settings put global hide_error_dialogs 1; adb shell settings put secure immersive_mode_confirmations confirmed; sleep 25 # a fresh boot is busy for a while
+adb shell settings put secure immersive_mode_confirmations confirmed; sleep 25 # a fresh boot is busy for a while
 adb logcat -c
 ("$ADB" logcat > out/logcat.txt 2>&1 &)
 (while sleep 5; do date +%T; T=4 adb shell "cat /proc/meminfo | head -3; ps -A -o PID,RSS,PCPU,NAME | grep catonix"; free -m | sed -n 2p; T=6 adb pull /data/data/$P/files/run out/ > /dev/null 2>&1; T=6 adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null 2>&1; done > out/watch.txt 2>&1 &)
@@ -59,7 +59,7 @@ adb shell input keyevent HOME; sleep 4; shot 4-home
 adb shell am start -n $P/.MainActivity > /dev/null; sleep 4; shot 5-after
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
-adb pull /data/data/$P/files/core/shadPS4/screenshots out/ > /dev/null 2>&1; adb pull /data/tombstones out/ > /dev/null 2>&1
+adb pull /data/data/$P/files/core/shadPS4/screenshots out/ > /dev/null 2>&1; adb pull /data/anr out/ > /dev/null 2>&1; adb pull /data/tombstones out/ > /dev/null 2>&1
 for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
 grep -h CATONIX_PERF -r out/log | tail -5
 grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
