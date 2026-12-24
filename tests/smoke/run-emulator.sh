@@ -13,6 +13,7 @@ nproc; free -m | sed -n 2p; emulator -accel-check
 emulator -avd t -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader -memory 4096 -cores "$(nproc)" > out/emulator.log 2>&1 &
 EMU=$!
 fail() { echo "$1"; for f in out/sdk.log out/emulator.log; do echo "-- $f"; tail -n 30 "$f"; done; adb devices; exit 1; }
+ADB=$(command -v adb); adb() { timeout "${T:-40}" "$ADB" "$@"; } # nothing may hang the job
 adb start-server
 for i in $(seq 1 100); do
     kill -0 $EMU 2>/dev/null || fail "the emulator ended"
@@ -23,11 +24,13 @@ done
 echo "booted after $((i * 6)) s"
 adb shell getprop ro.product.cpu.abilist
 P=com.catonix.tekken7
-adb install --abi arm64-v8a apk/*.apk || exit 1
+T=180 adb install --abi arm64-v8a apk/*.apk || exit 1
 adb shell appops set $P MANAGE_EXTERNAL_STORAGE allow
 adb shell mkdir -p /sdcard/Games; adb push testcard /sdcard/Games/ > /dev/null
 adb shell settings put global hide_error_dialogs 1; sleep 25 # a fresh boot is busy for a while
 adb logcat -c
+("$ADB" logcat > out/logcat.txt 2>&1 &)
+(while sleep 5; do date +%T; T=4 adb shell "cat /proc/meminfo | head -3; ps -A -o PID,RSS,PCPU,NAME | grep catonix"; free -m | sed -n 2p; done > out/watch.txt 2>&1 &)
 shot() { adb exec-out screencap -p > "out/$1.png"; }
 adb shell am start -W -n $P/.MainActivity; sleep 6; shot 1-launcher
 adb root > /dev/null; sleep 3; adb wait-for-device
@@ -48,13 +51,15 @@ for i in 1 2 3; do
     sleep 5; adb shell uiautomator dump /sdcard/ui.xml > /dev/null; adb pull /sdcard/ui.xml out/ > /dev/null
 done
 tap PLAY
-for i in 1 2 3 4 5 6; do sleep 10; shot "3-game-$i"; adb shell "ps -A | grep catonix"; done
+for i in 1 2 3 4 5 6; do sleep 10; shot "3-game-$i"; done
+adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
+adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
 adb shell input keyevent HOME; sleep 4; shot 4-home
 adb shell am start -n $P/.MainActivity > /dev/null; sleep 4; shot 5-after
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
 adb pull /data/tombstones out/ > /dev/null 2>&1
-adb logcat -d > out/logcat.txt; for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
+for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
 grep -h CATONIX_PERF -r out/log | tail -5
 grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
 exit 0
