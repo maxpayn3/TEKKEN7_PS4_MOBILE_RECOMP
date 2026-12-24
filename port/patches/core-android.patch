@@ -1190,6 +1190,21 @@ index d10d921..8eb300f 100644
  
      const auto [available_version_result, available_version] =
          VULKAN_HPP_DEFAULT_DISPATCHER.vkEnumerateInstanceVersion
+diff --git a/src/video_core/renderer_vulkan/vk_platform.h b/src/video_core/renderer_vulkan/vk_platform.h
+index b8f5f9f..de330c4 100644
+--- a/src/video_core/renderer_vulkan/vk_platform.h
++++ b/src/video_core/renderer_vulkan/vk_platform.h
+@@ -32,6 +32,10 @@ concept VulkanHandleType = vk::isVulkanHandleType<T>::value;
+ 
+ template <VulkanHandleType HandleType>
+ void SetObjectName(vk::Device device, const HandleType& handle, std::string_view debug_name) {
++    if (VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDebugUtilsObjectNameEXT == nullptr) {
++        // VK_EXT_debug_utils is optional and phone drivers often leave it out.
++        return;
++    }
+     const vk::DebugUtilsObjectNameInfoEXT name_info = {
+         .objectType = HandleType::objectType,
+         .objectHandle = reinterpret_cast<u64>(static_cast<typename HandleType::NativeType>(handle)),
 diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
 index afcd3d8..fa4af02 100644
 --- a/src/video_core/renderer_vulkan/vk_presenter.cpp
