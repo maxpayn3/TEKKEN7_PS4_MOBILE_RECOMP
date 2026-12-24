@@ -25,6 +25,7 @@ if [ ! -f "$W/core/.ready" ]; then
     git -C "$W/core/externals/sirit" submodule update -q --init --depth 1 externals/SPIRV-Headers
     git -C "$W/core/externals/zydis" submodule update -q --init --depth 1 dependencies/zycore
     (cd "$W/core" && patch -p1 -s < "$PORT/patches/core-android.patch")
+    (cd "$W/core/externals/sdl3" && patch -p1 -s < "$PORT/patches/sdl-android.patch")
     touch "$W/core/.ready"
 fi
 if [ ! -f "$W/fex/.ready" ]; then

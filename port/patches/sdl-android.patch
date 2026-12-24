@@ -1,0 +1,14 @@
+diff --git a/android-project/app/src/main/java/org/libsdl/app/SDLActivity.java b/android-project/app/src/main/java/org/libsdl/app/SDLActivity.java
+index 151224d..2a767cc 100644
+--- a/android-project/app/src/main/java/org/libsdl/app/SDLActivity.java
++++ b/android-project/app/src/main/java/org/libsdl/app/SDLActivity.java
+@@ -878,7 +878,8 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
+                     // Start up the C app thread and enable sensor input for the first time
+                     // FIXME: Why aren't we enabling sensor input at start?
+ 
+-                    mSDLThread = new Thread(new SDLMain(), "SDLThread");
++                    // The PS4 core runs its start-up on this thread and needs a desktop-sized stack.
++                    mSDLThread = new Thread(null, new SDLMain(), "SDLThread", 16 << 20);
+                     mSurface.enableSensor(Sensor.TYPE_ACCELEROMETER, true);
+                     mSDLThread.start();
+ 

@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..d85625d 100644
+index e56c54a..472fbda 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -35,7 +35,7 @@ index e56c54a..d85625d 100644
 +    target_compile_definitions(shadps4 PRIVATE ENABLE_CATONIX_ANDROID)
 +    target_link_libraries(shadps4 PRIVATE adrenotools android log)
 +    target_link_options(shadps4 PRIVATE -Wl,-Bsymbolic -Wl,--build-id=sha1 -Wl,-z,max-page-size=16384
-+        -Wl,--gc-sections
++        -Wl,--gc-sections -Wl,--wrap=pthread_create
 +        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/platform/catonix/exports.map)
 +else()
 +    add_executable(shadps4 src/main.cpp)
@@ -124,6 +124,27 @@ index be1848c..e437669 100644
 +    add_subdirectory(libadrenotools)
 +    set(BUILD_SHARED_LIBS OFF)
 +endif()
+diff --git a/externals/sdl3 b/externals/sdl3
+--- a/externals/sdl3
++++ b/externals/sdl3
+@@ -1 +1 @@
+-Subproject commit d5af35e3fbb5bb6555ed00e69740d52af2a4e877
++Subproject commit d5af35e3fbb5bb6555ed00e69740d52af2a4e877-dirty
+diff --git a/src/common/logging/log.cpp b/src/common/logging/log.cpp
+index a50090f..69b8ece 100644
+--- a/src/common/logging/log.cpp
++++ b/src/common/logging/log.cpp
+@@ -201,6 +201,10 @@ void Setup(std::string_view shadps4_filename) {
+ #endif
+ 
+     g_console_sink->set_pattern("%^%v%$");
++#ifdef ENABLE_CATONIX_ANDROID
++    // Standard output is a file in the app. It keeps what prints directly, not a second log.
++    g_console_sink->set_level(spdlog::level::off);
++#endif
+ 
+     // Setup file
+ 
 diff --git a/src/common/range_lock.h b/src/common/range_lock.h
 index efe6eb5..4676960 100644
 --- a/src/common/range_lock.h
@@ -512,10 +533,10 @@ index 13733ed..11e218b 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..9623266
+index 0000000..743fa80
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,179 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -527,6 +548,7 @@ index 0000000..9623266
 +#include <string>
 +#include <dlfcn.h>
 +#include <fcntl.h>
++#include <pthread.h>
 +#include <unistd.h>
 +
 +#include <adrenotools/driver.h>
@@ -536,6 +558,27 @@ index 0000000..9623266
 +#include "common/logging/log.h"
 +#include "common/types.h"
 +#include "platform/catonix/catonix_android.h"
++
++extern "C" {
++int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*),
++                          void* arg);
++
++/// Threads get 8 MiB of stack by default on desktop Linux and 1 MiB on Android. The shader
++/// compiler and the guest threads were written for the former. The linker sends every
++/// pthread_create in libmain.so here, those of libc++ included.
++int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*),
++                          void* arg) {
++    if (attr != nullptr) {
++        return __real_pthread_create(thread, attr, start, arg);
++    }
++    pthread_attr_t big;
++    pthread_attr_init(&big);
++    pthread_attr_setstacksize(&big, 8 * 1024 * 1024);
++    const int result = __real_pthread_create(thread, &big, start, arg);
++    pthread_attr_destroy(&big);
++    return result;
++}
++}
 +
 +namespace Platform::Catonix {
 +
