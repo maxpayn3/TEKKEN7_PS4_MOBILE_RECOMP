@@ -1,0 +1,93 @@
+# Builds the Android test APK from source, then installs it on an emulator and runs our own test
+# program in it. No game is used. Get the result with: gh run download -n Tekken7_CATONIX_apk
+name: Android test APK
+on:
+  push:
+    branches: [catonix-launcher]
+    paths: ["android/**", "port/**", "tests/**", ".github/workflows/android-test-apk.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-test-apk
+  cancel-in-progress: true
+env:
+  VERSION: "0.1"
+  NDK: 29.0.14206865
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get -q update && sudo apt-get -q install -y ninja-build ccache glslang-tools qemu-user-static binutils
+          SDK=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
+          yes | $SDK "ndk;$NDK" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-36/android.jar" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          df -h . | tail -1
+      - name: Launcher logic tests
+        run: tests/run-java-tests.sh
+      - id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.sha }}
+          restore-keys: ccache-
+      - name: Fetch sources
+        run: port/scripts/fetch-sources.sh "$RUNNER_TEMP/work"
+      - name: Build
+        run: |
+          ccache -M 3G; ccache -z
+          port/scripts/build-native.sh "$RUNNER_TEMP/work" > build.log 2>&1 || { grep -E "error:|FAILED|Error " build.log | head -40; tail -40 build.log; exit 1; }
+          ccache -s | head -8
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.sha }}
+      - name: Code translator test on a simulated phone CPU
+        run: |
+          cd "$RUNNER_TEMP/work/fex-build"
+          ninja -t commands fexcore-guest-harness | tail -1 | sed 's/^: && //; s/ && :$//; s#-o Bin/fexcore-guest-harness#-static -o Bin/harness-static#' > link.sh
+          bash link.sh && qemu-aarch64-static -cpu cortex-a710 Bin/harness-static | grep -E "^(FEXCORE|HLE)"
+      - name: Pack the APK
+        run: |
+          APK="Tekken7_CATONIX_${VERSION}_b${GITHUB_RUN_NUMBER}.apk"
+          android/build-apk.sh "$RUNNER_TEMP/work/libs" "$RUNNER_TEMP/work/core/externals/sdl3" "apk/$APK" "$GITHUB_RUN_NUMBER" "$VERSION.$GITHUB_RUN_NUMBER"
+          unzip -l "apk/$APK"
+          ! unzip -l "apk/$APK" | grep -iE "eboot|\.sprx|\.prx|\.pkg|\.pak|param\.sfo|sce_"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tekken7_CATONIX_apk
+          path: apk
+          compression-level: 0
+          retention-days: 30
+  emulator:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tekken7_CATONIX_apk
+          path: apk
+      - run: python3 tests/homebrew/make_game.py testcard
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Emulator
+        run: tests/smoke/run-emulator.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-check
+          path: out
+          retention-days: 7
