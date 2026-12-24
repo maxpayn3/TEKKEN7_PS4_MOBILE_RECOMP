@@ -402,13 +402,29 @@ index a67e8a0..e417b2f 100644
      // an AF_INET socket. Keep PS4 offline services functional without entering the host network.
      if (!EmulatorSettings.IsConnectedToNetwork() && family != ORBIS_NET_AF_UNIX) {
 diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
-index df6df10..c65f0b7 100644
+index df6df10..244bd0e 100644
 --- a/src/core/libraries/videoout/driver.cpp
 +++ b/src/core/libraries/videoout/driver.cpp
-@@ -259,7 +259,9 @@ void VideoOutDriver::Flip(const Request& req) {
+@@ -16,6 +16,9 @@
+ #include "imgui/renderer/imgui_core.h"
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/renderer_vulkan/vk_presenter.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/catonix_android.h"
++#endif
+ 
+ extern std::unique_ptr<Vulkan::Presenter> presenter;
+ extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
+@@ -259,7 +262,15 @@ void VideoOutDriver::Flip(const Request& req) {
  
      // Present the frame.
      presenter->Present(req.frame);
++#ifdef ENABLE_CATONIX_ANDROID
++    // Only pictures the game handed over count, not the blank ones drawn while it loads.
++    if (req.index >= 0) {
++        Platform::Catonix::OnGameFrame();
++    }
++#endif
 +#ifdef ENABLE_BACHATA_RUNTIME
      Platform::Bachata::ReportPresentedFrame();
 +#endif
@@ -1333,7 +1349,7 @@ index b8f5f9f..de330c4 100644
          .objectType = HandleType::objectType,
          .objectHandle = reinterpret_cast<u64>(static_cast<typename HandleType::NativeType>(handle)),
 diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
-index afcd3d8..fa4af02 100644
+index afcd3d8..e1e0db3 100644
 --- a/src/video_core/renderer_vulkan/vk_presenter.cpp
 +++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
 @@ -23,6 +23,10 @@
@@ -1361,18 +1377,6 @@ index afcd3d8..fa4af02 100644
      // Recreate the swapchain if the window was resized.
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
-@@ -1169,6 +1180,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
-     {
-         std::scoped_lock submit_lock{Scheduler::submit_mutex};
-         const bool presented = swapchain.Present();
-+#ifdef ENABLE_CATONIX_ANDROID
-+        if (presented && !is_reusing_frame) {
-+            Platform::Catonix::OnGameFrame();
-+        }
-+#endif
-         if (trace) {
-             LOG_INFO(Render_Vulkan, "BACHATA_PRESENT_TRACE id={} stage=present_done ok={}", trace_id,
-                      presented);
 diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
 index 97d222a..f31bda3 100644
 --- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
