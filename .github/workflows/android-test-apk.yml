@@ -115,3 +115,25 @@ jobs:
           name: emulator-check
           path: out
           retention-days: 7
+  # Puts the very APK that was checked on the branch "test-apk", because artifact storage is full.
+  hand-over:
+    needs: emulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: apk
+          key: apk-${{ hashFiles('android/**', 'port/**') }}
+          fail-on-cache-miss: true
+      - run: |
+          mkdir hand && cp apk/*.apk hand/Tekken7_CATONIX_test.apk && cd hand
+          ls ../apk > VERSION.txt; echo "$GITHUB_SHA" >> VERSION.txt; sha256sum *.apk | tee -a VERSION.txt
+          git init -q -b test-apk && git add . 
+          git -c user.name=CATONIX -c user.email=maxpayn3@users.noreply.github.com commit -q -m "Test APK built from ${GITHUB_SHA::7}"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" push -q -f "https://github.com/$GITHUB_REPOSITORY" test-apk
+        env:
+          TOKEN: ${{ github.token }}

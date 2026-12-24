@@ -13,6 +13,8 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import java.io.File;
+import java.util.HashMap;
+import java.util.Map;
 import org.libsdl.app.CatonixVirtualPad;
 import org.libsdl.app.SDLActivity;
 
@@ -23,6 +25,18 @@ public final class GameActivity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
         return new String[] {"SDL3", "main"};
+    }
+
+    /**
+     * Under an x86 emulator's arm64 translator the core has a C library of its own, with its own
+     * environment. So the values are set from the native side too, after SDL and before the core,
+     * which reads them while it loads.
+     */
+    @Override
+    public void loadLibraries() {
+        System.loadLibrary("SDL3");
+        for (Map.Entry<String, String> e : env.entrySet()) nativeSetenv(e.getKey(), e.getValue());
+        super.loadLibraries();
     }
 
     @Override
@@ -63,7 +77,10 @@ public final class GameActivity extends SDLActivity {
         }
     }
 
-    private static void env(String name, String value) {
+    private final Map<String, String> env = new HashMap<>();
+
+    private void env(String name, String value) {
+        env.put(name, value);
         try {
             Os.setenv(name, value, true);
         } catch (ErrnoException e) {
