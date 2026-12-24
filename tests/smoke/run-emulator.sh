@@ -4,10 +4,11 @@ set -uo pipefail
 SDK=${ANDROID_HOME:-/usr/local/lib/android/sdk}; export PATH=$SDK/platform-tools:$SDK/emulator:$PATH
 IMAGE="system-images;android-34;google_apis;x86_64"
 mkdir -p out
+[ -n "${GITHUB_ACTIONS:-}" ] && sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup
 export ANDROID_AVD_HOME=$HOME/avd; mkdir -p "$ANDROID_AVD_HOME"
 yes 2>/dev/null | "$SDK/cmdline-tools/latest/bin/sdkmanager" "emulator" "$IMAGE" > out/sdk.log 2>&1
 echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n t -k "$IMAGE" -d pixel_6 >> out/sdk.log 2>&1 || { tail -20 out/sdk.log; exit 1; }
-printf 'hw.ramSize=6144\ndisk.dataPartition.size=6G\nhw.keyboard=yes\n' >> "$ANDROID_AVD_HOME"/t.avd/config.ini
+printf 'hw.ramSize=4096\ndisk.dataPartition.size=2G\nhw.keyboard=yes\n' >> "$ANDROID_AVD_HOME"/t.avd/config.ini
 nproc; free -m | sed -n 2p; emulator -accel-check
 emulator -avd t -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader -memory 4096 -cores "$(nproc)" > out/emulator.log 2>&1 &
 EMU=$!

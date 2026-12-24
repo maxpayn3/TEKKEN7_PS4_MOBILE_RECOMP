@@ -4,7 +4,7 @@ cd out || exit 0
 echo "== status"; cat status.txt 2>/dev/null
 echo "== crashes"; grep -aE "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|Fatal signal|DEBUG   :|CATONIX|SDL|libmain|avc: denied.*catonix" logcat.txt | cut -c1-240 | tail -150
 echo "== stdio"; tail -c 6000 run/stdio.txt 2>/dev/null
-echo "== core log"; ls -la log 2>/dev/null; for f in log/*; do echo "-- $f"; head -c 9000 "$f"; echo; echo ...; tail -c 9000 "$f"; done
+echo "== core log"; ls -la log 2>/dev/null; for f in log/*; do [ -f "$f" ] || continue; echo "-- $f"; head -c 9000 "$f"; echo; echo ...; tail -c 9000 "$f"; done
 python3 -c 'import PIL' 2>/dev/null || pip install -q --break-system-packages pillow
 mkdir -p small; python3 - <<'PY'
 import glob
