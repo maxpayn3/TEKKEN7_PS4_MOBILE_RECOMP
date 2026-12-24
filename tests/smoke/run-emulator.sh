@@ -47,11 +47,14 @@ m=re.search(r'text="'+re.escape(sys.argv[1])+r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\
 print((int(m[1])+int(m[3]))//2,(int(m[2])+int(m[4]))//2) if m else print("")
 PY
 ); [ -n "$b" ] && adb shell input tap $b || echo "no button $1"; }
-for i in 1 2 3; do
-    grep -q 'text="PLAY"' out/ui.xml 2>/dev/null && break
-    sleep 5; adb shell uiautomator dump /sdcard/ui.xml > /dev/null; adb pull /sdcard/ui.xml out/ > /dev/null
+# The busy emulator may put its own "System UI isn't responding" box on top: choose Wait and go on.
+for i in 1 2 3 4 5 6 7 8; do
+    adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1; adb pull /sdcard/ui.xml out/ > /dev/null 2>&1
+    if grep -q 'text="Wait"' out/ui.xml; then tap Wait
+    elif grep -q 'text="PLAY"' out/ui.xml; then tap PLAY
+    fi
+    sleep 5; adb shell "ps -A | grep -q $P:game" && break
 done
-tap PLAY
 for i in 1 2 3 4 5 6; do sleep 10; kill -0 $EMU 2>/dev/null || break; shot "3-game-$i"; done
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
