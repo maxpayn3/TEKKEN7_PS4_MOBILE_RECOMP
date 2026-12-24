@@ -77,10 +77,10 @@ final class TouchPadView extends View {
         place(circle, fx + step, fy, r);
         place(square, fx - step, fy, r);
         place(triangle, fx, fy - step, r);
-        place(l1, u * 19, u * 34, u * 7);
-        place(l2, u * 19, u * 16, u * 7);
-        place(r1, w - u * 19, u * 34, u * 7);
-        place(r2, w - u * 19, u * 16, u * 7);
+        place(l1, u * 19, u * 37, u * 7);
+        place(l2, u * 19, u * 21, u * 7);
+        place(r1, w - u * 19, u * 37, u * 7);
+        place(r2, w - u * 19, u * 21, u * 7);
         place(touch, w / 2f - u * 13, h - u * 8, u * 5);
         place(options, w / 2f + u * 13, h - u * 8, u * 5);
     }
