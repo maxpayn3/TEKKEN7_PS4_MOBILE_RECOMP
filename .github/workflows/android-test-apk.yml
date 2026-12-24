@@ -62,7 +62,13 @@ jobs:
           android/build-apk.sh "$RUNNER_TEMP/work/libs" "$RUNNER_TEMP/work/core/externals/sdl3" "apk/$APK" "$GITHUB_RUN_NUMBER" "$VERSION.$GITHUB_RUN_NUMBER"
           unzip -l "apk/$APK"
           ! unzip -l "apk/$APK" | grep -iE "eboot|\.sprx|\.prx|\.pkg|\.pak|param\.sfo|sce_"
+      # The account's artifact storage is full, so the APK reaches the next job through the cache.
+      - uses: actions/cache/save@v4
+        with:
+          path: apk
+          key: apk-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: Tekken7_CATONIX_apk
           path: apk
@@ -74,10 +80,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/cache/restore@v4
         with:
-          name: Tekken7_CATONIX_apk
           path: apk
+          key: apk-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
       - run: python3 tests/homebrew/make_game.py testcard
       - name: Allow KVM
         run: |
@@ -86,6 +93,10 @@ jobs:
       - name: Emulator
         run: tests/smoke/run-emulator.sh
       - if: always()
+        name: Results
+        run: tests/smoke/print-results.sh
+      - if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: emulator-check
