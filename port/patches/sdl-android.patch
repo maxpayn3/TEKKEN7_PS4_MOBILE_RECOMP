@@ -12,3 +12,24 @@ index 151224d..2a767cc 100644
                      mSurface.enableSensor(Sensor.TYPE_ACCELEROMETER, true);
                      mSDLThread.start();
  
+diff --git a/src/core/android/SDL_android.c b/src/core/android/SDL_android.c
+index ad07f07..813651a 100644
+--- a/src/core/android/SDL_android.c
++++ b/src/core/android/SDL_android.c
+@@ -1335,7 +1335,15 @@ retry:
+ #endif
+ 
+         if (data->native_window) {
+-            ANativeWindow_release(data->native_window);
++            // Another thread may have just read this window from the property to make a Vulkan surface.
++            // Clear the property, and keep the window alive until the next one goes away. That also
++            // keeps its address from being given to a new window, so a change is always seen.
++            static ANativeWindow *last_window = NULL;
++            SDL_SetPointerProperty(SDL_GetWindowProperties(Android_Window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
++            if (last_window) {
++                ANativeWindow_release(last_window);
++            }
++            last_window = data->native_window;
+             data->native_window = NULL;
+         }
+ 

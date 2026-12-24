@@ -59,7 +59,10 @@ for i in 1 2 3 4 5 6; do sleep 10; kill -0 $EMU 2>/dev/null || break; shot "3-ga
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
 adb shell input keyevent HOME; sleep 4; shot 4-home
-adb shell am start -n $P/.MainActivity > /dev/null; sleep 4; shot 5-after
+G=$(adb shell "ps -A | grep $P:game | awk '{print \$2}'"); echo "game process while away: $G"
+adb shell am start --activity-reorder-to-front -n $P/.GameActivity > /dev/null 2>&1 || adb shell input keyevent APP_SWITCH; sleep 8; shot 5-back-in-game
+echo "game process after coming back: $(adb shell "ps -A | grep $P:game | awk '{print \$2}'")"
+adb shell input keyevent BACK; sleep 3; shot 6-close-question
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
 adb pull /data/data/$P/files/core/shadPS4/screenshots out/ > /dev/null 2>&1; adb pull /data/anr out/ > /dev/null 2>&1; adb pull /data/tombstones out/ > /dev/null 2>&1
