@@ -5,7 +5,15 @@ echo "== status"; cat status.txt 2>/dev/null
 echo "== crashes"; grep -aE "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|Fatal signal|DEBUG   :|CATONIX|SDL|libmain|avc: denied.*catonix" logcat.txt | cut -c1-240 | tail -150
 echo "== stdio"; tail -c 6000 run/stdio.txt 2>/dev/null
 echo "== core log"; ls -la log 2>/dev/null; for f in log/*; do echo "-- $f"; head -c 9000 "$f"; echo; echo ...; tail -c 9000 "$f"; done
-command -v convert > /dev/null || sudo apt-get -q install -y imagemagick > /dev/null
-mkdir -p small; for f in *.png; do convert "$f" -resize '480x480>' -quality 60 "small/${f%.png}.jpg"; done
+python3 -c 'import PIL' 2>/dev/null || pip install -q --break-system-packages pillow
+mkdir -p small; python3 - <<'PY'
+import glob
+from PIL import Image
+for f in glob.glob('*.png'):
+    try:
+        im = Image.open(f).convert('RGB'); im.thumbnail((560, 560)); im.save('small/' + f[:-4] + '.jpg', quality=60)
+    except Exception as e:
+        print(f, e)
+PY
 echo "== pictures"; tar cz small | base64 -w 200
 echo "== end"

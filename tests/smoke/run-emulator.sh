@@ -4,11 +4,12 @@ set -uo pipefail
 SDK=${ANDROID_HOME:-/usr/local/lib/android/sdk}; export PATH=$SDK/platform-tools:$SDK/emulator:$PATH
 IMAGE="system-images;android-34;google_apis;x86_64"
 mkdir -p out
-yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "emulator" "$IMAGE" > out/sdk.log 2>&1
-echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n t -k "$IMAGE" -d pixel_6 >> out/sdk.log 2>&1
-printf 'hw.ramSize=6144\ndisk.dataPartition.size=6G\nhw.keyboard=yes\n' >> ~/.android/avd/t.avd/config.ini
+export ANDROID_AVD_HOME=$HOME/avd; mkdir -p "$ANDROID_AVD_HOME"
+yes 2>/dev/null | "$SDK/cmdline-tools/latest/bin/sdkmanager" "emulator" "$IMAGE" > out/sdk.log 2>&1
+echo no | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd -n t -k "$IMAGE" -d pixel_6 >> out/sdk.log 2>&1 || { tail -20 out/sdk.log; exit 1; }
+printf 'hw.ramSize=6144\ndisk.dataPartition.size=6G\nhw.keyboard=yes\n' >> "$ANDROID_AVD_HOME"/t.avd/config.ini
 emulator -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 6144 -cores 4 > out/emulator.log 2>&1 &
-timeout 300 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { echo "no boot"; exit 1; }
+timeout 300 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { echo "no boot"; tail -30 out/sdk.log out/emulator.log; exit 1; }
 adb shell getprop ro.product.cpu.abilist
 P=com.catonix.tekken7
 adb install --abi arm64-v8a apk/*.apk || exit 1

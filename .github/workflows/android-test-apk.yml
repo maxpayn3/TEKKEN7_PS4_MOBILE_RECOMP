@@ -20,7 +20,13 @@ jobs:
     timeout-minutes: 170
     steps:
       - uses: actions/checkout@v4
+      - id: apk
+        uses: actions/cache/restore@v4
+        with:
+          path: apk
+          key: apk-${{ hashFiles('android/**', 'port/**') }}
       - name: Tools
+        if: steps.apk.outputs.cache-hit != 'true'
         run: |
           sudo apt-get -q update && sudo apt-get -q install -y ninja-build ccache glslang-tools qemu-user-static binutils
           SDK=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
@@ -32,31 +38,37 @@ jobs:
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           df -h . | tail -1
       - name: Launcher logic tests
+        if: steps.apk.outputs.cache-hit != 'true'
         run: tests/run-java-tests.sh
       - id: cache
+        if: steps.apk.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
           key: ccache-${{ github.sha }}
           restore-keys: ccache-
       - name: Fetch sources
+        if: steps.apk.outputs.cache-hit != 'true'
         run: port/scripts/fetch-sources.sh "$RUNNER_TEMP/work"
       - name: Build
+        if: steps.apk.outputs.cache-hit != 'true'
         run: |
           ccache -M 3G; ccache -z
           port/scripts/build-native.sh "$RUNNER_TEMP/work" > build.log 2>&1 || { grep -E "error:|FAILED|Error " build.log | head -40; tail -40 build.log; exit 1; }
           ccache -s | head -8
-      - if: always()
+      - if: always() && steps.apk.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache
           key: ccache-${{ github.sha }}
       - name: Code translator test on a simulated phone CPU
+        if: steps.apk.outputs.cache-hit != 'true'
         run: |
           cd "$RUNNER_TEMP/work/fex-build"
           ninja -t commands fexcore-guest-harness | tail -1 | sed 's/^: && //; s/ && :$//; s#-o Bin/fexcore-guest-harness#-static -o Bin/harness-static#' > link.sh
           bash link.sh && qemu-aarch64-static -cpu cortex-a710 Bin/harness-static | grep -E "^(FEXCORE|HLE)"
       - name: Pack the APK
+        if: steps.apk.outputs.cache-hit != 'true'
         run: |
           APK="Tekken7_CATONIX_${VERSION}_b${GITHUB_RUN_NUMBER}.apk"
           android/build-apk.sh "$RUNNER_TEMP/work/libs" "$RUNNER_TEMP/work/core/externals/sdl3" "apk/$APK" "$GITHUB_RUN_NUMBER" "$VERSION.$GITHUB_RUN_NUMBER"
@@ -64,9 +76,10 @@ jobs:
           ! unzip -l "apk/$APK" | grep -iE "eboot|\.sprx|\.prx|\.pkg|\.pak|param\.sfo|sce_"
       # The account's artifact storage is full, so the APK reaches the next job through the cache.
       - uses: actions/cache/save@v4
+        if: steps.apk.outputs.cache-hit != 'true'
         with:
           path: apk
-          key: apk-${{ github.run_id }}-${{ github.run_attempt }}
+          key: apk-${{ hashFiles('android/**', 'port/**') }}
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
@@ -83,7 +96,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: apk
-          key: apk-${{ github.run_id }}-${{ github.run_attempt }}
+          key: apk-${{ hashFiles('android/**', 'port/**') }}
           fail-on-cache-miss: true
       - run: python3 tests/homebrew/make_game.py testcard
       - name: Allow KVM
