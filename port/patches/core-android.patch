@@ -156,6 +156,39 @@ index e96132b..91e0704 100644
      Common::Singleton<Core::Emulator>::Instance()->Shutdown();
      Crash();
  }
+diff --git a/src/common/crash_reporter.cpp b/src/common/crash_reporter.cpp
+index f807aa6..0ed56a6 100644
+--- a/src/common/crash_reporter.cpp
++++ b/src/common/crash_reporter.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <atomic>
+ #include "common/arch.h"
+ #include "common/crash_reporter.h"
+ #ifndef _WIN32
+@@ -188,6 +189,20 @@ void ReportCrash(void* raw_context, int signum, void* siginfo_ptr) {
+     if (!gCrashReporterEnabled || raw_context == nullptr) return;
+ 
+     int fd = STDOUT_FILENO;
++#ifdef ENABLE_CATONIX_ANDROID
++    // A fault that repeats forever printed about 74,000 dumps and filled the 24 MiB log, which
++    // pushed out how it started. Keep the first ones and then only a count now and then.
++    static std::atomic<unsigned> reports{0};
++    const unsigned report = reports.fetch_add(1, std::memory_order_relaxed);
++    if (report >= 64) {
++        if (report % 10000 == 0) {
++            safe_write_str(fd, "\n[Bachata.Crash] same kind of fault keeps coming, count=");
++            safe_write_dec(fd, static_cast<int>(report));
++            safe_write_str(fd, "\n");
++        }
++        return;
++    }
++#endif
+ 
+ #ifdef _WIN32
+     safe_write_str(fd, "\n[Bachata.Crash] registers not available on Windows\n");
 diff --git a/src/common/logging/log.cpp b/src/common/logging/log.cpp
 index a50090f..69b8ece 100644
 --- a/src/common/logging/log.cpp
@@ -490,6 +523,206 @@ index a67e8a0..e417b2f 100644
      // Android's app sandbox can terminate the glibc host process when an offline title creates
      // an AF_INET socket. Keep PS4 offline services functional without entering the host network.
      if (!EmulatorSettings.IsConnectedToNetwork() && family != ORBIS_NET_AF_UNIX) {
+diff --git a/src/core/libraries/ngs2/ngs2.cpp b/src/core/libraries/ngs2/ngs2.cpp
+index 97d19c3..bc4253d 100644
+--- a/src/core/libraries/ngs2/ngs2.cpp
++++ b/src/core/libraries/ngs2/ngs2.cpp
+@@ -11,6 +11,9 @@
+ #include "core/libraries/ngs2/ngs2_impl.h"
+ #include "core/libraries/ngs2/ngs2_pan.h"
+ #include "core/libraries/ngs2/ngs2_report.h"
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++#include "core/guest_cpu/guest_callback.h"
++#endif
+ 
+ namespace Libraries::Ngs2 {
+ 
+@@ -148,6 +151,19 @@ s32 PS4_SYSV_ABI sceNgs2SystemCreate(const OrbisNgs2SystemOption* option,
+     return result;
+ }
+ 
++// The game's buffer allocator is x86 code. On an ARM64 phone it can only run through the
++// translator: calling it directly jumps into code the phone can't run and the thread faults forever.
++template <typename Fn>
++static s32 CallGuestBufferHandler(Fn func, const char* label, OrbisNgs2ContextBufferInfo* info) {
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++    if (Core::GuestCpu::IsGuestFunctionAddress(reinterpret_cast<const void*>(func))) {
++        return static_cast<s32>(static_cast<u32>(Core::GuestCpu::RunGuestFunctionOrAbort(
++            reinterpret_cast<const void*>(func), label, info)));
++    }
++#endif
++    return func(info);
++}
++
+ s32 PS4_SYSV_ABI sceNgs2SystemCreateWithAllocator(const OrbisNgs2SystemOption* option,
+                                                   const OrbisNgs2BufferAllocator* allocator,
+                                                   OrbisNgs2Handle* outHandle) {
+@@ -160,13 +176,13 @@ s32 PS4_SYSV_ABI sceNgs2SystemCreateWithAllocator(const OrbisNgs2SystemOption* o
+             result = SystemSetup(option, &bufferInfo, 0, 0);
+             if (result >= 0) {
+                 uintptr_t sysUserData = allocator->userData;
+-                result = hostAlloc(&bufferInfo);
++                result = CallGuestBufferHandler(hostAlloc, "Ngs2 buffer alloc", &bufferInfo);
+                 if (result >= 0) {
+                     OrbisNgs2Handle* handleCopy = outHandle;
+                     result = SystemSetup(option, &bufferInfo, hostFree, handleCopy);
+                     if (result < 0) {
+                         if (hostFree) {
+-                            hostFree(&bufferInfo);
++                            CallGuestBufferHandler(hostFree, "Ngs2 buffer free", &bufferInfo);
+                         }
+                     }
+                 }
+diff --git a/src/core/libraries/np/np_matching2.cpp b/src/core/libraries/np/np_matching2.cpp
+index 199f1ac..da0a7a8 100644
+--- a/src/core/libraries/np/np_matching2.cpp
++++ b/src/core/libraries/np/np_matching2.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <deque>
+ #include <mutex>
++#include <string_view>
+ 
+ #include "common/logging/log.h"
+ #include "core/emulator_settings.h"
+@@ -12,9 +13,29 @@
+ #include "core/libraries/np/np_matching2.h"
+ #include "core/libraries/np/np_types.h"
+ #include "core/libraries/system/userservice.h"
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++#include "core/guest_cpu/guest_callback.h"
++#endif
+ 
+ namespace Libraries::Np::NpMatching2 {
+ 
++// The game's callbacks are x86 code. On an ARM64 phone they can only run through the translator:
++// calling them directly jumps into code the phone can't run and the thread faults forever.
++template <typename Fn, typename... Args>
++static void CallGuestCallback(Fn func, std::string_view label, Args... args) {
++    if (func == nullptr) {
++        return;
++    }
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++    if (Core::GuestCpu::IsGuestFunctionAddress(reinterpret_cast<const void*>(func))) {
++        Core::GuestCpu::RunGuestFunctionOrAbort(reinterpret_cast<const void*>(func), label, args...);
++        return;
++    }
++#endif
++    func(args...);
++}
++
++
+ static bool g_initialized = false;
+ static OrbisNpMatching2ContextId contextId = 1;
+ 
+@@ -262,7 +283,7 @@ int PS4_SYSV_ABI sceNpMatching2CreateJoinRoomA(OrbisNpMatching2ContextId ctxId,
+                                                   nullptr,
+                                                   0};
+             OrbisNpMatching2CreateJoinRoomResponseA resp{&room, {&me, 1, &me, &me}};
+-            optParam->callback(ctxId, reqIdCopy,
++            CallGuestCallback(optParam->callback, "NpMatching2 request callback", ctxId, reqIdCopy,
+                                ORBIS_NP_MATCHING2_REQUEST_EVENT_CREATE_JOIN_ROOM_A, 0, &resp,
+                                optParam->arg);
+         });
+@@ -286,7 +307,7 @@ int PS4_SYSV_ABI sceNpMatching2RegisterContextCallback(OrbisNpMatching2ContextCa
+     }
+ 
+     npMatching2ContextCallback = [callback, userdata](auto arg) {
+-        callback(arg->contextId, arg->event, arg->cause, arg->errorCode, userdata);
++        CallGuestCallback(callback, "NpMatching2 context callback", arg->contextId, arg->event, arg->cause, arg->errorCode, userdata);
+     };
+ 
+     return ORBIS_OK;
+@@ -307,7 +328,7 @@ int PS4_SYSV_ABI sceNpMatching2RegisterLobbyEventCallback(
+     }
+ 
+     npMatching2LobbyCallback = [callback, userdata](auto arg) {
+-        callback(arg->contextId, arg->lobbyId, arg->event, arg->data, userdata);
++        CallGuestCallback(callback, "NpMatching2 lobby callback", arg->contextId, arg->lobbyId, arg->event, arg->data, userdata);
+     };
+ 
+     return ORBIS_OK;
+@@ -330,7 +351,7 @@ int PS4_SYSV_ABI sceNpMatching2RegisterRoomEventCallback(OrbisNpMatching2Context
+     }
+ 
+     npMatching2RoomCallback = [callback, userdata](auto arg) {
+-        callback(arg->contextId, arg->roomId, arg->event, arg->data, userdata);
++        CallGuestCallback(callback, "NpMatching2 room callback", arg->contextId, arg->roomId, arg->event, arg->data, userdata);
+     };
+ 
+     return ORBIS_OK;
+@@ -361,7 +382,7 @@ int PS4_SYSV_ABI sceNpMatching2RegisterSignalingCallback(OrbisNpMatching2Context
+     }
+ 
+     npMatching2SignalingCallback = [callback, userdata](auto arg) {
+-        callback(arg->contextId, arg->roomId, arg->roomMemberId, arg->event, arg->errorCode,
++        CallGuestCallback(callback, "NpMatching2 signaling callback", arg->contextId, arg->roomId, arg->roomMemberId, arg->event, arg->errorCode,
+                  userdata);
+     };
+ 
+@@ -529,7 +550,7 @@ int PS4_SYSV_ABI sceNpMatching2GetWorldInfoList(OrbisNpMatching2ContextId ctxId,
+         g_responses.emplace_back([=]() {
+             OrbisNpMatching2World w{nullptr, 1, 10, 0, 10, 0, {}};
+             OrbisNpMatching2GetWorldInfoListResponse resp{&w, 1};
+-            optParam->callback(ctxId, reqIdCopy,
++            CallGuestCallback(optParam->callback, "NpMatching2 request callback", ctxId, reqIdCopy,
+                                ORBIS_NP_MATCHING2_REQUEST_EVENT_GET_WORLD_INFO_LIST, 0, &resp,
+                                optParam->arg);
+         });
+@@ -570,7 +591,7 @@ int PS4_SYSV_ABI sceNpMatching2LeaveRoom(OrbisNpMatching2ContextId ctxId,
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_LEAVE_ROOM, 0,
++            CallGuestCallback(optParam->callback, "NpMatching2 request callback", ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_LEAVE_ROOM, 0,
+                                nullptr, optParam->arg);
+         });
+     }
+@@ -634,7 +655,7 @@ int PS4_SYSV_ABI sceNpMatching2SearchRoom(OrbisNpMatching2ContextId ctxId,
+         auto requestCopy = *request;
+         g_responses.emplace_back([=]() {
+             OrbisNpMatching2SearchRoomResponseA resp{{0, 0, 0, {}}, nullptr};
+-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEARCH_ROOM_A, 0,
++            CallGuestCallback(optParam->callback, "NpMatching2 request callback", ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEARCH_ROOM_A, 0,
+                                &resp, optParam->arg);
+         });
+     }
+@@ -671,7 +692,7 @@ int PS4_SYSV_ABI sceNpMatching2SetUserInfo(OrbisNpMatching2ContextId ctxId,
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_USER_INFO, 0,
++            CallGuestCallback(optParam->callback, "NpMatching2 request callback", ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_USER_INFO, 0,
+                                nullptr, optParam->arg);
+         });
+     }
+@@ -700,7 +721,7 @@ int PS4_SYSV_ABI sceNpMatching2SendRoomMessage(OrbisNpMatching2ContextId ctxId,
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEND_ROOM_MESSAGE,
++            CallGuestCallback(optParam->callback, "NpMatching2 request callback", ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEND_ROOM_MESSAGE,
+                                0, nullptr, optParam->arg);
+         });
+     }
+@@ -729,7 +750,7 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataExternal(OrbisNpMatching2ContextId ctx
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy,
++            CallGuestCallback(optParam->callback, "NpMatching2 request callback", ctxId, reqIdCopy,
+                                ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_EXTERNAL, 0, nullptr,
+                                optParam->arg);
+         });
+@@ -759,7 +780,7 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataInternal(OrbisNpMatching2ContextId ctx
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy,
++            CallGuestCallback(optParam->callback, "NpMatching2 request callback", ctxId, reqIdCopy,
+                                ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_INTERNAL, 0, nullptr,
+                                optParam->arg);
+         });
 diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
 index df6df10..244bd0e 100644
 --- a/src/core/libraries/videoout/driver.cpp
