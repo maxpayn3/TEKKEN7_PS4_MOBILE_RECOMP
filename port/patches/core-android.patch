@@ -157,7 +157,7 @@ index e96132b..91e0704 100644
      Crash();
  }
 diff --git a/src/common/crash_reporter.cpp b/src/common/crash_reporter.cpp
-index f807aa6..0ed56a6 100644
+index f807aa6..85c1dca 100644
 --- a/src/common/crash_reporter.cpp
 +++ b/src/common/crash_reporter.cpp
 @@ -1,6 +1,7 @@
@@ -168,18 +168,25 @@ index f807aa6..0ed56a6 100644
  #include "common/arch.h"
  #include "common/crash_reporter.h"
  #ifndef _WIN32
-@@ -188,6 +189,20 @@ void ReportCrash(void* raw_context, int signum, void* siginfo_ptr) {
+@@ -188,6 +189,27 @@ void ReportCrash(void* raw_context, int signum, void* siginfo_ptr) {
      if (!gCrashReporterEnabled || raw_context == nullptr) return;
  
      int fd = STDOUT_FILENO;
 +#ifdef ENABLE_CATONIX_ANDROID
 +    // A fault that repeats forever printed about 74,000 dumps and filled the 24 MiB log, which
 +    // pushed out how it started. Keep the first ones and then only a count now and then.
-+    static std::atomic<unsigned> reports{0};
-+    const unsigned report = reports.fetch_add(1, std::memory_order_relaxed);
++    // Misaligned atomics (SIGBUS BUS_ADRALN) are fixed up by FEX and come by the hundreds. They
++    // get a budget of their own, so a real crash after them is always printed in full.
++    const int code_for_budget =
++        siginfo_ptr ? reinterpret_cast<const siginfo_t*>(siginfo_ptr)->si_code : 0;
++    const bool handled_alignment = signum == SIGBUS && code_for_budget == BUS_ADRALN;
++    static std::atomic<unsigned> alignment_reports{0};
++    static std::atomic<unsigned> other_reports{0};
++    const unsigned report = (handled_alignment ? alignment_reports : other_reports)
++                                .fetch_add(1, std::memory_order_relaxed);
 +    if (report >= 64) {
 +        if (report % 10000 == 0) {
-+            safe_write_str(fd, "\n[Bachata.Crash] same kind of fault keeps coming, count=");
++            safe_write_str(fd, handled_alignment ? "\n[Bachata.Crash] alignment faults so far: " : "\n[Bachata.Crash] same kind of fault keeps coming, count=");
 +            safe_write_dec(fd, static_cast<int>(report));
 +            safe_write_str(fd, "\n");
 +        }
@@ -799,6 +806,84 @@ index df6df10..244bd0e 100644
      if (present_traces.load(std::memory_order_relaxed) <= 32) {
          LOG_INFO(Lib_VideoOut, "BACHATA_FLIP_TRACE stage=present_returned index={} arg={}",
                   req.index, req.flip_arg);
+diff --git a/src/core/signals.cpp b/src/core/signals.cpp
+index 7d14259..44f4673 100644
+--- a/src/core/signals.cpp
++++ b/src/core/signals.cpp
+@@ -18,7 +18,12 @@
+ static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
+ #else
+ #include <csignal>
++#include <cstring>
+ #include <pthread.h>
++#ifdef ENABLE_CATONIX_ANDROID
++#include <dlfcn.h>
++#include <unwind.h>
++#endif
+ #ifdef ARCH_X86_64
+ #include <Zydis/Formatter.h>
+ #endif
+@@ -80,6 +85,50 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
+ 
+ #else
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++// Names an address as library+offset, so a crash in a stripped libmain.so can be found in the
++// build that the player ran.
++static std::string DescribeHostAddress(const void* address) {
++    Dl_info info{};
++    if (address == nullptr || dladdr(address, &info) == 0 || info.dli_fname == nullptr) {
++        return fmt::format("{}", address);
++    }
++    const char* name = std::strrchr(info.dli_fname, '/');
++    name = name != nullptr ? name + 1 : info.dli_fname;
++    const auto offset = reinterpret_cast<std::uintptr_t>(address) -
++                        reinterpret_cast<std::uintptr_t>(info.dli_fbase);
++    if (info.dli_sname != nullptr) {
++        return fmt::format("{}+{:#x} ({})", name, offset, info.dli_sname);
++    }
++    return fmt::format("{}+{:#x}", name, offset);
++}
++
++static void LogHostCrashPlace(void* code_address, void* raw_context) {
++    LOG_CRITICAL(Debug, "CATONIX_CRASH pc={}", DescribeHostAddress(code_address));
++#ifdef ARCH_ARM64
++    const auto* ctx = static_cast<const ucontext_t*>(raw_context);
++    LOG_CRITICAL(Debug, "CATONIX_CRASH lr={}",
++                 DescribeHostAddress(reinterpret_cast<const void*>(ctx->uc_mcontext.regs[30])));
++#endif
++    struct Walk {
++        int depth = 0;
++    } walk;
++    _Unwind_Backtrace(
++        [](_Unwind_Context* context, void* arg) -> _Unwind_Reason_Code {
++            auto* state = static_cast<Walk*>(arg);
++            const auto ip = _Unwind_GetIP(context);
++            if (ip == 0 || state->depth >= 24) {
++                return _URC_END_OF_STACK;
++            }
++            LOG_CRITICAL(Debug, "CATONIX_CRASH #{:02} {}", state->depth,
++                         DescribeHostAddress(reinterpret_cast<const void*>(ip)));
++            ++state->depth;
++            return _URC_NO_REASON;
++        },
++        &walk);
++}
++#endif
++
+ static std::string DisassembleInstruction(void* code_address) {
+     char buffer[256] = "<unable to decode>";
+ 
+@@ -130,6 +179,9 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+                 LOG_CRITICAL(Debug, "FEX guest state at fault: rip={:#x} rax={:#x}", guest_rip,
+                              guest_rax);
+             }
++#endif
++#ifdef ENABLE_CATONIX_ANDROID
++            LogHostCrashPlace(code_address, raw_context);
+ #endif
+             UNREACHABLE_MSG("Unhandled access violation at code address {}: {} address {}",
+                             fmt::ptr(code_address), is_write ? "Write to" : "Read from",
 diff --git a/src/core/user_manager.cpp b/src/core/user_manager.cpp
 index fcaab28..682901d 100644
 --- a/src/core/user_manager.cpp
