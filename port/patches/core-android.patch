@@ -482,6 +482,32 @@ index 46b4d81..898779f 100644
      const auto ret = pthread_kill(pthr, native_signum);
      if (ret != 0) {
          LOG_ERROR(Kernel, "Failed to send exception signal to thread '{}': {}", thread->name,
+diff --git a/src/core/libraries/kernel/threads/pthread_spec.cpp b/src/core/libraries/kernel/threads/pthread_spec.cpp
+index 5859d69..6f1c1d1 100644
+--- a/src/core/libraries/kernel/threads/pthread_spec.cpp
++++ b/src/core/libraries/kernel/threads/pthread_spec.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdint>
+ #include "core/libraries/kernel/kernel.h"
+ #include "core/libraries/kernel/posix_error.h"
+ #include "core/libraries/kernel/threads/pthread.h"
+@@ -105,7 +106,12 @@ void _thread_cleanupspecific() {
+     }
+ }
+ 
+-int PS4_SYSV_ABI posix_pthread_setspecific(PthreadKeyT key, const void* value) {
++// The value is an opaque word the game stores per thread; it is never read
++// through by the kernel, so it may be any number (games store small integers
++// such as 1). Taking it as an integer keeps the guest-call bridge from treating
++// it as a memory pointer and refusing small values with EFAULT.
++int PS4_SYSV_ABI posix_pthread_setspecific(PthreadKeyT key, std::uintptr_t value_word) {
++    const void* value = reinterpret_cast<const void*>(value_word);
+     Pthread* pthread = g_curthread;
+ 
+     if (!pthread->specific) {
 diff --git a/src/core/libraries/kernel/time.cpp b/src/core/libraries/kernel/time.cpp
 index cf120d6..6a62b86 100644
 --- a/src/core/libraries/kernel/time.cpp
@@ -1820,6 +1846,60 @@ index a6cbdc1..e20e93c 100644
                  });
      ASSERT(cs_rcas_module);
      SetObjectName(device, cs_rcas_module, "fsr.comp [RCAS]");
+diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+index ba0a3af..e2b1412 100644
+--- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <stdexcept>
+ #include <boost/container/small_vector.hpp>
+ 
+ #include "shader_recompiler/info.h"
+@@ -109,8 +110,12 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+     };
+     auto [pipeline_result, pipe] =
+         instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
+-               vk::to_string(pipeline_result));
++    if (pipeline_result != vk::Result::eSuccess) {
++        // Some mobile drivers refuse a pipeline (ErrorUnknown). The cache catches
++        // this and skips the dispatch instead of stopping the whole game.
++        throw std::runtime_error(fmt::format("Failed to create compute pipeline: {}",
++                                             vk::to_string(pipeline_result)));
++    }
+     pipeline = std::move(pipe);
+     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+ }
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 3721e5d..65cc880 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <stdexcept>
+ #include <utility>
+ #include <boost/container/small_vector.hpp>
+ 
+@@ -372,8 +373,12 @@ GraphicsPipeline::GraphicsPipeline(
+ 
+     auto [pipeline_result, pipe] =
+         device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
+-               vk::to_string(pipeline_result));
++    if (pipeline_result != vk::Result::eSuccess) {
++        // A driver can refuse one pipeline (Adreno answered ErrorUnknown in a Soulcalibur VI try).
++        // The cache catches this and skips the draws that need it instead of stopping the game.
++        throw std::runtime_error(fmt::format("Failed to create graphics pipeline: {}",
++                                             vk::to_string(pipeline_result)));
++    }
+     pipeline = std::move(pipe);
+     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+ }
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
 index a097766..8592f15 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
@@ -1908,11 +1988,217 @@ index a097766..8592f15 100644
      // Leave at least 8 GB for the system on integrated GPUs.
      const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
      total_memory_budget =
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index b0ce8a3..1c0ca9e 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -1,6 +1,10 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <chrono>
++#include <filesystem>
++#include <fstream>
++#include <thread>
+ #include <exception>
+ #include <ranges>
+ 
+@@ -323,13 +327,99 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+     }
+     WarmUp();
+ 
+-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
++    // Keep the driver's compiled pipelines between runs, so later starts and
++    // scenes don't compile every shader again. The driver checks the blob's
++    // header (vendor, device, driver build) and ignores data that doesn't match.
++    driver_cache_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
++                        "vulkan_driver_pipeline_cache.bin";
++    std::vector<u8> initial_data;
++    {
++        std::error_code ec;
++        const auto size = std::filesystem::file_size(driver_cache_path, ec);
++        if (!ec && size > 32 && size < (256ull << 20)) {
++            std::ifstream in(driver_cache_path, std::ios::binary);
++            initial_data.resize(size);
++            if (!in.read(reinterpret_cast<char*>(initial_data.data()),
++                         static_cast<std::streamsize>(size))) {
++                initial_data.clear();
++            }
++        }
++    }
++    vk::PipelineCacheCreateInfo cache_ci{};
++    if (!initial_data.empty()) {
++        cache_ci.initialDataSize = initial_data.size();
++        cache_ci.pInitialData = initial_data.data();
++    }
++    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_ci);
++    if (cache_result != vk::Result::eSuccess && !initial_data.empty()) {
++        LOG_WARNING(Render_Vulkan, "Saved pipeline cache was refused ({}), starting empty",
++                    vk::to_string(cache_result));
++        auto empty = instance.GetDevice().createPipelineCacheUnique({});
++        cache_result = empty.result;
++        cache = std::move(empty.value);
++    }
+     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+                vk::to_string(cache_result));
+     pipeline_cache = std::move(cache);
++    LOG_INFO(Render_Vulkan, "Driver pipeline cache loaded {} bytes", initial_data.size());
++    last_driver_cache_save = std::chrono::steady_clock::now();
+ }
+ 
+-PipelineCache::~PipelineCache() = default;
++PipelineCache::~PipelineCache() {
++    SaveDriverPipelineCache(true);
++    if (driver_cache_writer.joinable()) {
++        driver_cache_writer.join();
++    }
++}
++
++void PipelineCache::SaveDriverPipelineCache(bool force) {
++    if (!pipeline_cache) {
++        return;
++    }
++    ++pipelines_since_driver_save;
++    const auto now = std::chrono::steady_clock::now();
++    if (!force && (pipelines_since_driver_save < 4 ||
++                   now - last_driver_cache_save < std::chrono::seconds(5))) {
++        return;
++    }
++    if (driver_cache_writing.load(std::memory_order_acquire)) {
++        return;
++    }
++    if (driver_cache_writer.joinable()) {
++        driver_cache_writer.join();
++    }
++    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
++    if (result != vk::Result::eSuccess || data.empty()) {
++        return;
++    }
++    pipelines_since_driver_save = 0;
++    last_driver_cache_save = now;
++    driver_cache_writing.store(true, std::memory_order_release);
++    auto write = [this, path = driver_cache_path, blob = std::move(data)]() {
++        std::error_code ec;
++        std::filesystem::create_directories(path.parent_path(), ec);
++        auto tmp = path;
++        tmp += ".tmp";
++        {
++            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++            out.write(reinterpret_cast<const char*>(blob.data()),
++                      static_cast<std::streamsize>(blob.size()));
++            out.close();
++            if (!out) {
++                std::filesystem::remove(tmp, ec);
++                driver_cache_writing.store(false, std::memory_order_release);
++                return;
++            }
++        }
++        std::filesystem::rename(tmp, path, ec);
++        driver_cache_writing.store(false, std::memory_order_release);
++    };
++    if (force) {
++        write();
++    } else {
++        driver_cache_writer = std::thread(std::move(write));
++    }
++}
+ 
+ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+     if (!RefreshGraphicsKey()) {
+@@ -366,6 +456,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+ 
+         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
+         ++num_new_pipelines;
++        SaveDriverPipelineCache(false);
+ 
+         if (EmulatorSettings.IsShaderCollect()) {
+             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
+@@ -390,11 +481,19 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+ 
+         ComputePipeline::SerializationSupport sdata{};
+-        it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+-                                                       *pipeline_cache, compute_key, *infos[0],
+-                                                       modules[0], sdata, false);
++        try {
++            it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap,
++                                                           profile, *pipeline_cache, compute_key,
++                                                           *infos[0], modules[0], sdata, false);
++        } catch (const std::exception& ex) {
++            LOG_ERROR(Render_Vulkan, "Compute pipeline {:#x} compile failed: {}", pipeline_hash,
++                      ex.what());
++            it.value().reset();
++            return nullptr;
++        }
+         RegisterPipelineData(compute_key, sdata);
+         ++num_new_pipelines;
++        SaveDriverPipelineCache(false);
+ 
+         if (EmulatorSettings.IsShaderCollect()) {
+             auto& m = modules[0];
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 7543972..0071ed4 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -2,6 +2,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #pragma once
++#include <thread>
++#include <filesystem>
++#include <chrono>
++#include <atomic>
+ 
+ #include <variant>
+ #include <tsl/robin_map.h>
+@@ -109,6 +113,8 @@ private:
+                                    Shader::Backend::Bindings& binding);
+     const Shader::RuntimeInfo& BuildRuntimeInfo(Shader::Stage stage, Shader::LogicalStage l_stage);
+ 
++    void SaveDriverPipelineCache(bool force);
++
+     [[nodiscard]] bool IsPipelineCacheDirty() const {
+         return num_new_pipelines > 0;
+     }
+@@ -119,6 +125,11 @@ private:
+     AmdGpu::Liverpool* liverpool;
+     DescriptorHeap desc_heap;
+     vk::UniquePipelineCache pipeline_cache;
++    std::filesystem::path driver_cache_path;
++    std::chrono::steady_clock::time_point last_driver_cache_save{};
++    u32 pipelines_since_driver_save = 0;
++    std::atomic<bool> driver_cache_writing{false};
++    std::thread driver_cache_writer;
+     vk::UniquePipelineLayout pipeline_layout;
+     Shader::Profile profile{};
+     Shader::Pools pools;
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index ebfbe61..4564d0e 100644
+index ebfbe61..21fcdfc 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-@@ -301,7 +301,7 @@ void PipelineCache::WarmUp() {
+@@ -239,9 +239,18 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+     ASSERT(is_new);
+ 
+-    it.value() = std::make_unique<GraphicsPipeline>(
+-        instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
+-        runtime_infos, fetch_shader, modules, sdata, true);
++    try {
++        it.value() = std::make_unique<GraphicsPipeline>(
++            instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
++            runtime_infos, fetch_shader, modules, sdata, true);
++    } catch (const std::exception& ex) {
++        LOG_ERROR(Render_Vulkan, "Preloaded graphics pipeline failed: {}", ex.what());
++        graphics_pipelines.erase(it);
++        infos.fill(nullptr);
++        modules.fill(nullptr);
++        fetch_shader.reset();
++        return false;
++    }
+ 
+     infos.fill(nullptr);
+     modules.fill(nullptr);
+@@ -301,7 +310,7 @@ void PipelineCache::WarmUp() {
          return;
      }
  

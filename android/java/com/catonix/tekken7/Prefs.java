@@ -69,7 +69,9 @@ final class Prefs {
             general.put("neo_mode", false);
             JSONObject log = section(root, "Log");
             // The core lists every file the game opens. That stays out of logs the player may share.
-            log.put("filter", "Kernel.Fs:warning");
+            // Memory-map and audio-decoder lines are tens of thousands per load and push the useful
+            // part of the log past its size limit, so only their warnings and errors are kept.
+            log.put("filter", "Kernel.Fs:warning Kernel.Vmm:warning Lib.Ajm:warning");
             log.put("size_limit", 20L << 20);
         } catch (JSONException e) {
             throw new IOException(e);
