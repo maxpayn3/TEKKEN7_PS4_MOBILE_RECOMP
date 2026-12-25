@@ -1404,6 +1404,22 @@ index 74526c6..06d5756 100644
      void SetIcon(const std::filesystem::path& path);
  
      void WaitEvent();
+diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index dcb75bc..05d3025 100644
+--- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -547,6 +547,11 @@ void EmitContext::DefineInputs() {
+ 
+ void EmitContext::DefineVertexBlock() {
+     output_position = DefineVariable(F32[4], spv::BuiltIn::Position, spv::StorageClass::Output);
++    // Games draw a depth-only pass first and then the colour pass with an EQUAL depth test.
++    // Without Invariant, a mobile driver may compute the position of the same vertex very
++    // slightly differently in the two shaders, every EQUAL test fails and the 3D scene is
++    // never drawn (Soulcalibur VI on Adreno: only the HUD showed).
++    Decorate(output_position, spv::Decoration::Invariant);
+     const bool needs_clip_distance_emulation = l_stage == LogicalStage::Vertex &&
+                                                stage == Stage::Vertex &&
+                                                profile.needs_clip_distance_emulation;
 diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
 index 6aeedcf..f8d3427 100644
 --- a/src/video_core/amdgpu/liverpool.cpp
@@ -2002,7 +2018,7 @@ index a097766..8592f15 100644
      const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
      total_memory_budget =
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..1c0ca9e 100644
+index b0ce8a3..f9d9ca1 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -1,6 +1,10 @@
@@ -2016,7 +2032,7 @@ index b0ce8a3..1c0ca9e 100644
  #include <exception>
  #include <ranges>
  
-@@ -323,13 +327,99 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -323,13 +327,110 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
      }
      WarmUp();
  
@@ -2027,6 +2043,16 @@ index b0ce8a3..1c0ca9e 100644
 +    driver_cache_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
 +                        "vulkan_driver_pipeline_cache.bin";
 +    std::vector<u8> initial_data;
++#ifdef ENABLE_CATONIX_ANDROID
++    // The Adreno driver refused pipelines it had built fine before (ErrorUnknown) and the
++    // present thread crashed, in every run that loaded its own saved cache. Keep the cache
++    // in memory only for now, and remove the file saved by 0.1.35-0.1.37.
++    {
++        std::error_code ec;
++        std::filesystem::remove(driver_cache_path, ec);
++        driver_cache_disabled = true;
++    }
++#else
 +    {
 +        std::error_code ec;
 +        const auto size = std::filesystem::file_size(driver_cache_path, ec);
@@ -2039,6 +2065,7 @@ index b0ce8a3..1c0ca9e 100644
 +            }
 +        }
 +    }
++#endif
 +    vk::PipelineCacheCreateInfo cache_ci{};
 +    if (!initial_data.empty()) {
 +        cache_ci.initialDataSize = initial_data.size();
@@ -2068,7 +2095,7 @@ index b0ce8a3..1c0ca9e 100644
 +}
 +
 +void PipelineCache::SaveDriverPipelineCache(bool force) {
-+    if (!pipeline_cache) {
++    if (!pipeline_cache || driver_cache_disabled) {
 +        return;
 +    }
 +    ++pipelines_since_driver_save;
@@ -2118,7 +2145,7 @@ index b0ce8a3..1c0ca9e 100644
  
  const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
      if (!RefreshGraphicsKey()) {
-@@ -366,6 +456,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+@@ -366,6 +467,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
  
          RegisterPipelineData(graphics_key, pipeline_hash, sdata);
          ++num_new_pipelines;
@@ -2126,7 +2153,7 @@ index b0ce8a3..1c0ca9e 100644
  
          if (EmulatorSettings.IsShaderCollect()) {
              for (auto stage = 0; stage < MaxShaderStages; ++stage) {
-@@ -390,11 +481,19 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+@@ -390,11 +492,19 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
          LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
  
          ComputePipeline::SerializationSupport sdata{};
@@ -2150,7 +2177,7 @@ index b0ce8a3..1c0ca9e 100644
          if (EmulatorSettings.IsShaderCollect()) {
              auto& m = modules[0];
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
-index 7543972..0071ed4 100644
+index 7543972..203d701 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 @@ -2,6 +2,10 @@
@@ -2173,13 +2200,14 @@ index 7543972..0071ed4 100644
      [[nodiscard]] bool IsPipelineCacheDirty() const {
          return num_new_pipelines > 0;
      }
-@@ -119,6 +125,11 @@ private:
+@@ -119,6 +125,12 @@ private:
      AmdGpu::Liverpool* liverpool;
      DescriptorHeap desc_heap;
      vk::UniquePipelineCache pipeline_cache;
 +    std::filesystem::path driver_cache_path;
 +    std::chrono::steady_clock::time_point last_driver_cache_save{};
 +    u32 pipelines_since_driver_save = 0;
++    bool driver_cache_disabled = false;
 +    std::atomic<bool> driver_cache_writing{false};
 +    std::thread driver_cache_writer;
      vk::UniquePipelineLayout pipeline_layout;
