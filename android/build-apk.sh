@@ -3,7 +3,8 @@
 # build tools and a JDK, so the same script runs on a CI machine and on a developer's own.
 #
 # Usage: build-apk.sh <native-lib-dir> <sdl3-source-dir> <out.apk> <version-code> <version-name>
-# Env:   ANDROID_JAR, BUILD_TOOLS, KEYSTORE (test signing key, see android/signing/README.md)
+# Env:   ANDROID_JAR, BUILD_TOOLS, KEYSTORE (test signing key, see android/signing/README.md),
+#        APP_ID (application id; the Java classes keep their package)
 set -euo pipefail
 LIBS=$(realpath "$1"); SDL=$(realpath "$2"); OUT=$(realpath -m "$3"); CODE=$4; NAME=$5
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +21,7 @@ mkdir -p "$W/apk/lib/arm64-v8a" "$W/classes" "$W/dex" "$W/assets"
 cp "$HERE"/assets/* "$W/assets/"
 "$BUILD_TOOLS/aapt2" compile --dir "$HERE/res" -o "$W/res.zip"
 "$BUILD_TOOLS/aapt2" link -o "$W/base.apk" -I "$ANDROID_JAR" --manifest "$HERE/AndroidManifest.xml" \
-    -A "$W/assets" --version-code "$CODE" --version-name "$NAME" "$W/res.zip"
+    -A "$W/assets" --rename-manifest-package "${APP_ID:-com.catonix.soulcalibur6}" --version-code "$CODE" --version-name "$NAME" "$W/res.zip"
 
 find "$HERE/java" "$SDL/android-project/app/src/main/java" -name '*.java' > "$W/sources"
 javac -nowarn -encoding UTF-8 --release 17 -Xlint:-options -cp "$ANDROID_JAR" -d "$W/classes" @"$W/sources"

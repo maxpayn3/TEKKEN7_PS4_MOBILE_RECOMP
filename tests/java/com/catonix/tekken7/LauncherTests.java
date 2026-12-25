@@ -23,7 +23,9 @@ public final class LauncherTests {
         check("a complete folder can start", GameCheck.Problem.NONE, ok.problem);
         check("title id", "CATX00001", ok.titleId);
         check("version", "01.00", ok.version);
-        check("the test card isn't Tekken 7", false, ok.isTekken7());
+        check("the test card isn't the expected game", false, ok.isExpectedGame());
+        check("game title match", true, Game.matches("Soulcalibur VI"));
+        check("other title", false, Game.matches("TEKKEN 7"));
         check("parent folder finds the game inside", game, GameCheck.inspect(game.getParentFile()).root);
 
         Path empty = Files.createTempDirectory("empty");

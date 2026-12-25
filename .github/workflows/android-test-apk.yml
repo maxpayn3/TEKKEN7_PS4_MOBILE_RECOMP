@@ -1,15 +1,15 @@
 # Builds the Android test APK from source, then installs it on an emulator and runs our own test
-# program in it. No game is used. Get the result with: gh run download -n Tekken7_CATONIX_apk
+# program in it. No game is used. Get the result with: gh run download -n Soulcalibur6_CATONIX_apk
 name: Android test APK
 on:
   push:
-    branches: [catonix-launcher]
+    branches: [soulcalibur6]
     paths: ["android/**", "port/**", "tests/**", ".github/workflows/android-test-apk.yml"]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: android-test-apk
+  group: android-test-apk-sc6
   cancel-in-progress: true
 env:
   VERSION: "0.1"
@@ -24,7 +24,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: apk
-          key: apk-${{ hashFiles('android/**', 'port/**') }}
+          key: apk-sc6-${{ hashFiles('android/**', 'port/**') }}
       - name: Tools
         if: steps.apk.outputs.cache-hit != 'true'
         run: |
@@ -70,7 +70,7 @@ jobs:
       - name: Pack the APK
         if: steps.apk.outputs.cache-hit != 'true'
         run: |
-          APK="Tekken7_CATONIX_${VERSION}_b${GITHUB_RUN_NUMBER}.apk"
+          APK="Soulcalibur6_CATONIX_${VERSION}_b${GITHUB_RUN_NUMBER}.apk"
           android/build-apk.sh "$RUNNER_TEMP/work/libs" "$RUNNER_TEMP/work/core/externals/sdl3" "apk/$APK" "$GITHUB_RUN_NUMBER" "$VERSION.$GITHUB_RUN_NUMBER"
           unzip -l "apk/$APK"
           ! unzip -l "apk/$APK" | grep -iE "eboot|\.sprx|\.prx|\.pkg|\.pak|param\.sfo|sce_"
@@ -79,11 +79,11 @@ jobs:
         if: steps.apk.outputs.cache-hit != 'true'
         with:
           path: apk
-          key: apk-${{ hashFiles('android/**', 'port/**') }}
+          key: apk-sc6-${{ hashFiles('android/**', 'port/**') }}
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: Tekken7_CATONIX_apk
+          name: Soulcalibur6_CATONIX_apk
           path: apk
           compression-level: 0
           retention-days: 30
@@ -96,7 +96,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: apk
-          key: apk-${{ hashFiles('android/**', 'port/**') }}
+          key: apk-sc6-${{ hashFiles('android/**', 'port/**') }}
           fail-on-cache-miss: true
       - run: python3 tests/homebrew/make_game.py testcard
       - name: Allow KVM
@@ -115,7 +115,7 @@ jobs:
           name: emulator-check
           path: out
           retention-days: 7
-  # Puts the very APK that was checked on the branch "test-apk", because artifact storage is full.
+  # Puts the very APK that was checked on the branch "test-apk-sc6", because artifact storage is full.
   hand-over:
     needs: emulator
     runs-on: ubuntu-24.04
@@ -127,13 +127,13 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: apk
-          key: apk-${{ hashFiles('android/**', 'port/**') }}
+          key: apk-sc6-${{ hashFiles('android/**', 'port/**') }}
           fail-on-cache-miss: true
       - run: |
-          mkdir hand && cp apk/*.apk hand/Tekken7_CATONIX_test.apk && cd hand
+          mkdir hand && cp apk/*.apk hand/Soulcalibur6_CATONIX_test.apk && cd hand
           ls ../apk > VERSION.txt; echo "$GITHUB_SHA" >> VERSION.txt; sha256sum *.apk | tee -a VERSION.txt
-          git init -q -b test-apk && git add . 
+          git init -q -b test-apk-sc6 && git add . 
           git -c user.name=CATONIX -c user.email=maxpayn3@users.noreply.github.com commit -q -m "Test APK built from ${GITHUB_SHA::7}"
-          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" push -q -f "https://github.com/$GITHUB_REPOSITORY" test-apk
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" push -q -f "https://github.com/$GITHUB_REPOSITORY" test-apk-sc6
         env:
           TOKEN: ${{ github.token }}

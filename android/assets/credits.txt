@@ -1,7 +1,7 @@
-TEKKEN 7 CATONIX TEST BUILD
+SOULCALIBUR VI CATONIX TEST BUILD
 Android port and launcher: CATONIX
 
-No game files, game code or keys are in this app. You need your own copy of the game. Tekken 7 belongs to Bandai Namco Entertainment. This app is not made, approved or supported by them or by Sony.
+No game files, game code or keys are in this app. You need your own copy of the game. Soulcalibur VI belongs to Bandai Namco Entertainment. This app is not made, approved or supported by them or by Sony.
 
 WHAT IT RUNS ON
 The PS4 game code is translated while you play. These open source projects do the work:

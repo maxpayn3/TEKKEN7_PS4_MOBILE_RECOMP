@@ -40,9 +40,8 @@ final class GameCheck {
         return problem == Problem.NONE;
     }
 
-    boolean isTekken7() {
-        String t = title.toUpperCase(java.util.Locale.ROOT).replace(" ", "");
-        return t.contains("TEKKEN7");
+    boolean isExpectedGame() {
+        return Game.matches(title);
     }
 
     String describe() {
@@ -56,7 +55,7 @@ final class GameCheck {
             default: break;
         }
         String s = (title.isEmpty() ? "Unknown title" : title) + "\n" + titleId + "  v" + version;
-        return isTekken7() ? s : s + "\nThis isn't Tekken 7. It may not start.";
+        return isExpectedGame() ? s : s + "\nThis isn't " + Game.NAME + ". It may not start.";
     }
 
     static GameCheck inspect(File picked) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Puts the emulator results in the job log, small pictures included, for when artifacts can't be stored.
 cd out || exit 0
-P=com.catonix.tekken7
+P=com.catonix.soulcalibur6
 echo "== status"; cat status.txt 2>/dev/null
 echo "== undefined instructions"; grep -aE "Undefined|Unsupported|undefined|nimplemented" logcat.txt | grep -a translation | cut -c1-200 | head; grep -a "Undefined instruction" logcat.txt | grep -oE "0x[0-9a-f]{8} " | sort | uniq -c
 echo "== crashes"; grep -aE "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|Fatal signal|DEBUG   :|CATONIX|SDL|libmain|ndk_translation|berberis|avc: denied.*catonix" logcat.txt | cut -c1-240 | tail -150
@@ -10,7 +10,7 @@ for pid in $(grep -aoE "Start proc [0-9]+:$P:game" logcat.txt | grep -oE "[0-9]+
     grep -aE "^[0-9-]+ [0-9:.]+ +$pid " logcat.txt | grep -avE "SDL     :|avc:|DEBUG|Unknown function is used" | cut -c1-260 | tail -120
 done
 grep -aE "$P" logcat.txt | grep -aE "ActivityManager|Zygote|lowmemory|died|exited" | cut -c1-240 | tail -15
-echo "== not responding"; for f in anr/*; do grep -aq "tekken7:game" "$f" 2>/dev/null && { grep -a "^Subject" "$f"; grep -a -A32 '^"main"' "$f" | cut -c1-180; }; done | head -80
+echo "== not responding"; for f in anr/*; do grep -aq "soulcalibur6:game" "$f" 2>/dev/null && { grep -a "^Subject" "$f"; grep -a -A32 '^"main"' "$f" | cut -c1-180; }; done | head -80
 echo "== watch"; head -c 7000 watch.txt
 echo "== emulator"; tail -n 60 emulator.log | cut -c1-240; sudo dmesg 2>/dev/null | grep -iE "oom|killed|segfault|qemu" | tail -8
 echo "== tombstone"; for t in tombstones/*.txt; do [ -f "$t" ] && grep -aE "signal|Cmdline|libmain|libSDL3|adrenotools|backtrace|#0|#1" "$t" | cut -c1-200 | head -30; break; done

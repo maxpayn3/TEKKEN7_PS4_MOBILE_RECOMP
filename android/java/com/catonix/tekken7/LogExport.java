@@ -35,7 +35,7 @@ final class LogExport {
     private LogExport() {}
 
     static String toDownloads(Context c) throws IOException {
-        String name = "Tekken7_CATONIX_logs_"
+        String name = Game.FILE + "_CATONIX_logs_"
                 + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".zip";
         ContentResolver resolver = c.getContentResolver();
         ContentValues v = new ContentValues();

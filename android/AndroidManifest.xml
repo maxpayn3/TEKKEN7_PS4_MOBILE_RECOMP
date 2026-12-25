@@ -18,7 +18,7 @@
     <!-- Heap pointer tagging is off: the PS4 code gets host pointers in 64-bit registers and compares
          and checks whole addresses, which a tag in the top byte breaks. -->
     <application
-        android:label="Tekken 7 CATONIX"
+        android:label="Soulcalibur VI CATONIX"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:allowNativeHeapPointerTagging="false"

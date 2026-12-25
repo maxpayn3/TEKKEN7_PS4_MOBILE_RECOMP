@@ -23,7 +23,7 @@ for i in $(seq 1 100); do
 done
 echo "booted after $((i * 6)) s"
 adb shell getprop ro.product.cpu.abilist
-P=com.catonix.tekken7
+P=com.catonix.soulcalibur6
 T=180 adb install --abi arm64-v8a apk/*.apk || exit 1
 adb shell appops set $P MANAGE_EXTERNAL_STORAGE allow
 adb shell mkdir -p /sdcard/Games; adb push testcard /sdcard/Games/ > /dev/null

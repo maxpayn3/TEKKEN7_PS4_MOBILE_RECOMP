@@ -65,7 +65,7 @@ public final class MainActivity extends Activity {
         LinearLayout page = column();
         page.setPadding(dp(20), dp(20), dp(20), dp(28));
 
-        TextView head = text("TEKKEN 7  ·  CATONIX", 24, LIME);
+        TextView head = text(Game.NAME.toUpperCase(java.util.Locale.ROOT) + "  ·  CATONIX", 24, LIME);
         head.setTypeface(null, android.graphics.Typeface.BOLD);
         page.addView(head);
         page.addView(text("Test build " + LogExport.version(this) + ". Uses your own PS4 files, on this phone only.", 13, SOFT));

@@ -13,7 +13,8 @@ import org.json.JSONObject;
 /** What the player chose, and how it reaches the PS4 core. */
 final class Prefs {
     static final String[] RESOLUTIONS = {"960x540", "1280x720", "1600x900", "1920x1080"};
-    static final int DEFAULT_RESOLUTION = 1;
+    // 960x540 first: the game is heavy and every pixel costs speed on a phone.
+    static final int DEFAULT_RESOLUTION = 0;
 
     private final SharedPreferences p;
     private final Context context;

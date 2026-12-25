@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 package com.catonix.tekken7;
 
-/** Turns the document id of a picked folder ("primary:Games/T7") into its real path. */
+/** Turns the document id of a picked folder ("primary:Games/SC6") into its real path. */
 final class StoragePath {
     private StoragePath() {}
 
