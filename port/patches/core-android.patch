@@ -352,7 +352,7 @@ index ccee9e9..af3f767 100644
          PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.0f, 0.0f, 1.0f)); // Red
      } else if (frameRate >= 10 && frameRate < 20) {
 diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
-index 2271f97..52294fc 100644
+index 2271f97..0560bc2 100644
 --- a/src/core/fex/fex_guest_engine.cpp
 +++ b/src/core/fex/fex_guest_engine.cpp
 @@ -262,6 +262,18 @@ public:
@@ -374,6 +374,22 @@ index 2271f97..52294fc 100644
        FexBlockTraceCount.store(0, std::memory_order_relaxed);
        LogMan::Msg::InstallHandler(FexMessageHandler);
      }
+@@ -1487,8 +1499,13 @@ EngineResult<GuestExecutionState> GuestEngine::CallGuest(
+                                          ImplState->Syscalls.get()};
+     ImplState->Context->HandleCallback(thread, rip);
+   }
+-  if (ImplState->Syscalls->FailureResult(invocation)) {
+-    return *ImplState->Syscalls->FailureResult(invocation);
++  if (const auto& failure = ImplState->Syscalls->FailureResult(invocation)) {
++    // An HLE call inside the callback failed (for example a missing function that answered
++    // ENOSYS). The guest already got that error in RAX and kept running, exactly as on a normal
++    // guest thread, where such a failure is never fatal. Only other stages stop the call.
++    if (failure->Stage != EngineStage::Bridge) {
++      return *failure;
++    }
+   }
+   if (ImplState->Syscalls->ActiveThread() != thread) {
+     return Failure(EngineStage::Thread, EFAULT);
 diff --git a/src/core/libraries/kernel/file_system.cpp b/src/core/libraries/kernel/file_system.cpp
 index 95c4e93..53b3b14 100644
 --- a/src/core/libraries/kernel/file_system.cpp
@@ -574,7 +590,7 @@ index 97d19c3..bc4253d 100644
                      }
                  }
 diff --git a/src/core/libraries/np/np_matching2.cpp b/src/core/libraries/np/np_matching2.cpp
-index 199f1ac..da0a7a8 100644
+index 199f1ac..5285ecf 100644
 --- a/src/core/libraries/np/np_matching2.cpp
 +++ b/src/core/libraries/np/np_matching2.cpp
 @@ -3,6 +3,7 @@
@@ -723,6 +739,36 @@ index 199f1ac..da0a7a8 100644
                                 ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_INTERNAL, 0, nullptr,
                                 optParam->arg);
          });
+@@ -768,7 +789,29 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataInternal(OrbisNpMatching2ContextId ctx
+     return ORBIS_OK;
+ }
+ 
++// Soulcalibur VI calls these from its context callback when it runs offline. Without them the
++// call fell back to "not available" and the callback was aborted.
++int PS4_SYSV_ABI sceNpMatching2ContextStop(OrbisNpMatching2ContextId ctxId) {
++    LOG_INFO(Lib_NpMatching2, "called, ctxId = {}", ctxId);
++    if (!g_initialized) {
++        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
++    }
++    return ORBIS_OK;
++}
++
++int PS4_SYSV_ABI sceNpMatching2DestroyContext(OrbisNpMatching2ContextId ctxId) {
++    LOG_INFO(Lib_NpMatching2, "called, ctxId = {}", ctxId);
++    if (!g_initialized) {
++        return ORBIS_NP_MATCHING2_ERROR_NOT_INITIALIZED;
++    }
++    return ORBIS_OK;
++}
++
+ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
++    LIB_FUNCTION("-f6M4caNe8k", "libSceNpMatching2", 1, "libSceNpMatching2",
++                 sceNpMatching2ContextStop);
++    LIB_FUNCTION("Nz-ZE7ur32I", "libSceNpMatching2", 1, "libSceNpMatching2",
++                 sceNpMatching2DestroyContext);
+     LIB_FUNCTION("10t3e5+JPnU", "libSceNpMatching2", 1, "libSceNpMatching2",
+                  sceNpMatching2Initialize);
+     LIB_FUNCTION("Mqp3lJ+sjy4", "libSceNpMatching2", 1, "libSceNpMatching2",
 diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
 index df6df10..244bd0e 100644
 --- a/src/core/libraries/videoout/driver.cpp
