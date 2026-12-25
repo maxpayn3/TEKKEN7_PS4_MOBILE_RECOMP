@@ -2331,6 +2331,173 @@ index afcd3d8..e1e0db3 100644
      // Recreate the swapchain if the window was resized.
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 99db695..eaa9437 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdlib>
++#include <chrono>
+ #include "common/debug.h"
+ #include "core/emulator_settings.h"
+ #include "core/memory.h"
+@@ -66,27 +68,82 @@ void Rasterizer::CpSync() {
+                            vk::DependencyFlagBits::eByRegion, ib_barrier, {}, {});
+ }
+ 
++
++#ifdef ENABLE_CATONIX_ANDROID
++namespace {
++// Test switch from the launcher: draw everything without the depth check, to see
++// whether the 3D world is drawn but hidden by a wrong depth buffer.
++bool CatonixTestNoDepth() {
++    static const bool on = [] {
++        const char* v = std::getenv("CATONIX_TEST_NO_DEPTH");
++        return v != nullptr && v[0] == '1';
++    }();
++    return on;
++}
++} // namespace
++#endif
++
++#ifdef ENABLE_CATONIX_ANDROID
++namespace {
++// Per-5-second summary of what happened to the game's draws, so a log can show
++// whether 3D draws are skipped, rejected or drawn with a depth test that hides them.
++struct CatonixDrawStats {
++    u64 calls = 0, fce = 0, fmask = 0, resolve = 0, prim_none = 0, ds_copy = 0;
++    u64 no_pipeline = 0, no_bind = 0, drawn = 0, depth_on = 0, depth_write = 0;
++    u64 depth_enable_no_buffer = 0, cb_disabled = 0;
++    u64 func[8] = {};
++    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++};
++CatonixDrawStats g_draw_stats;
++
++void CatonixReportDraws() {
++    auto& st = g_draw_stats;
++    const auto now = std::chrono::steady_clock::now();
++    if (now - st.last < std::chrono::seconds(5)) {
++        return;
++    }
++    LOG_INFO(Render_Vulkan,
++             "CATONIX_DRAWS calls={} drawn={} no_pipeline={} no_bind={} fce={} fmask={} "
++             "resolve={} prim_none={} ds_copy={} cb_off={} depth_on={} depth_write={} "
++             "depth_without_buffer={} func=[{},{},{},{},{},{},{},{}] test_no_depth={}",
++             st.calls, st.drawn, st.no_pipeline, st.no_bind, st.fce, st.fmask, st.resolve,
++             st.prim_none, st.ds_copy, st.cb_disabled, st.depth_on, st.depth_write,
++             st.depth_enable_no_buffer, st.func[0], st.func[1], st.func[2], st.func[3],
++             st.func[4], st.func[5], st.func[6], st.func[7], CatonixTestNoDepth());
++    st = CatonixDrawStats{};
++    st.last = now;
++}
++} // namespace
++#define CATONIX_DRAW_STAT(field) (++g_draw_stats.field)
++#else
++#define CATONIX_DRAW_STAT(field) ((void)0)
++#endif
++
+ bool Rasterizer::FilterDraw() {
+     const auto& regs = liverpool->regs;
+     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::EliminateFastClear) {
+         // Clears the render target if FCE is launched before any draws
+         EliminateFastClear();
++        CATONIX_DRAW_STAT(fce);
+         return false;
+     }
+     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
+         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
+         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
+         ScopedMarkerInsert("FmaskDecompress");
++        CATONIX_DRAW_STAT(fmask);
+         return false;
+     }
+     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Resolve) {
+         LOG_TRACE(Render_Vulkan, "Resolve pass");
+         Resolve();
++        CATONIX_DRAW_STAT(resolve);
+         return false;
+     }
+     if (regs.primitive_type == AmdGpu::PrimitiveType::None) {
+         LOG_TRACE(Render_Vulkan, "Primitive type 'None' skipped");
+         ScopedMarkerInsert("PrimitiveTypeNone");
++        CATONIX_DRAW_STAT(prim_none);
+         return false;
+     }
+ 
+@@ -107,6 +164,7 @@ bool Rasterizer::FilterDraw() {
+         // We need to detect this case and perform the copy, otherwise it will have no effect.
+         LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
+         DepthStencilCopy(depth_copy, stencil_copy);
++        CATONIX_DRAW_STAT(ds_copy);
+         return false;
+     }
+ 
+@@ -197,6 +255,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+ 
+     scheduler.PopPendingOperations();
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    CatonixReportDraws();
++#endif
++    CATONIX_DRAW_STAT(calls);
+     if (!FilterDraw()) {
+         return;
+     }
+@@ -204,14 +266,36 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+     const auto& regs = liverpool->regs;
+     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
+     if (!pipeline) {
++        CATONIX_DRAW_STAT(no_pipeline);
+         return;
+     }
+ 
+     PrepareRenderState(pipeline);
+     if (!BindResources(pipeline)) {
++        CATONIX_DRAW_STAT(no_bind);
+         return;
+     }
+     const auto state = BeginRendering(pipeline);
++#ifdef ENABLE_CATONIX_ANDROID
++    {
++        auto& st = g_draw_stats;
++        ++st.drawn;
++        if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable) {
++            ++st.cb_disabled;
++        }
++        if (regs.depth_control.depth_enable) {
++            if (regs.depth_buffer.DepthValid()) {
++                ++st.depth_on;
++                ++st.func[static_cast<u32>(regs.depth_control.depth_func) & 7];
++                if (regs.depth_control.depth_write_enable) {
++                    ++st.depth_write;
++                }
++            } else {
++                ++st.depth_enable_no_buffer;
++            }
++        }
++    }
++#endif
+ 
+     buffer_cache.BindVertexBuffers(*pipeline);
+     if (is_indexed) {
+@@ -1321,8 +1405,12 @@ void Rasterizer::UpdateDepthStencilState() const {
+     const auto& regs = liverpool->regs;
+     auto& dynamic_state = scheduler.GetDynamicState();
+ 
+-    const auto depth_test_enabled =
+-        regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
++    auto depth_test_enabled = regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
++#ifdef ENABLE_CATONIX_ANDROID
++    if (CatonixTestNoDepth()) {
++        depth_test_enabled = false;
++    }
++#endif
+     dynamic_state.SetDepthTestEnabled(depth_test_enabled);
+     if (depth_test_enabled) {
+         dynamic_state.SetDepthWriteEnabled(regs.depth_control.depth_write_enable &&
 diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
 index 97d222a..f31bda3 100644
 --- a/src/video_core/renderer_vulkan/vk_swapchain.cpp

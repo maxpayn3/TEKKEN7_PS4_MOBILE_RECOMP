@@ -89,6 +89,8 @@ public final class MainActivity extends Activity {
         test.addView(toggle("Show FPS", prefs.fps(), prefs::fps));
         test.addView(toggle("Touch controls", prefs.touch(), prefs::touch));
         test.addView(toggle("Fast CPU mode (quicker, may crash)", prefs.fastCpu(), prefs::fastCpu));
+        test.addView(toggle("Test: draw without depth check (wrong overlaps)", prefs.testNoDepth(),
+                prefs::testNoDepth));
 
         play = button("PLAY", true, v -> start());
         page.addView(play);

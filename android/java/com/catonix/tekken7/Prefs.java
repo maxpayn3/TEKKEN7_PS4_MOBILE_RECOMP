@@ -36,6 +36,8 @@ final class Prefs {
     void fps(boolean v) { p.edit().putBoolean("fps", v).apply(); }
     boolean touch() { return p.getBoolean("touch", true); }
     void touch(boolean v) { p.edit().putBoolean("touch", v).apply(); }
+    boolean testNoDepth() { return p.getBoolean("test_no_depth", false); }
+    void testNoDepth(boolean v) { p.edit().putBoolean("test_no_depth", v).apply(); }
 
     /** XDG_DATA_HOME of the core; it keeps its own files in shadPS4 below it. */
     static File dataHome(Context c) { return new File(c.getFilesDir(), "core"); }

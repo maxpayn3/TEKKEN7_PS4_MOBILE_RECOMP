@@ -57,6 +57,7 @@ public final class GameActivity extends SDLActivity {
         env("CATONIX_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir);
         env("BACHATA_CRASH_REGISTERS", "1");
         env("CATONIX_FEX_TSO", prefs.fastCpu() ? "0" : "1");
+        env("CATONIX_TEST_NO_DEPTH", prefs.testNoDepth() ? "1" : "0");
         DriverStore.Driver driver = new DriverStore(getFilesDir()).find(prefs.driver());
         if (driver != null) {
             env("CATONIX_DRIVER_DIR", driver.dir.getPath());
