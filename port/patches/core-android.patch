@@ -1941,7 +1941,7 @@ index 3721e5d..65cc880 100644
      SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
  }
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
-index a097766..8592f15 100644
+index a097766..5f0d336 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
 +++ b/src/video_core/renderer_vulkan/vk_instance.cpp
 @@ -199,16 +199,38 @@ std::string Instance::GetDriverVersionName() {
@@ -2012,7 +2012,21 @@ index a097766..8592f15 100644
      vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
      vk12_props = properties_chain.get<vk::PhysicalDeviceVulkan12Properties>();
      vk13_props = properties_chain.get<vk::PhysicalDeviceVulkan13Properties>();
-@@ -767,6 +793,15 @@ void Instance::CollectPhysicalMemoryInfo() {
+@@ -694,6 +720,13 @@ void Instance::CreateAllocator() {
+         .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+         .physicalDevice = physical_device,
+         .device = *device,
++#ifdef ENABLE_CATONIX_ANDROID
++        // Phones share RAM with the GPU. VMA's default 256 MB blocks could not be found
++        // under memory pressure (kgsl: "only allocated 124900Kb of 262144Kb requested")
++        // and Android then closed the game for low memory. Smaller blocks need less
++        // free memory at once and waste less on partly used blocks.
++        .preferredLargeHeapBlockSize = 64ull << 20,
++#endif
+         .pVulkanFunctions = &functions,
+         .instance = *instance,
+         .vulkanApiVersion = TargetVulkanApiVersion,
+@@ -767,6 +800,15 @@ void Instance::CollectPhysicalMemoryInfo() {
          total_memory_budget -= system_memory;
          return;
      }
