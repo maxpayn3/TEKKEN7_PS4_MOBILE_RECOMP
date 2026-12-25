@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..472fbda 100644
+index e56c54a..1552a06 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -23,7 +23,18 @@ index e56c54a..472fbda 100644
      foreach(fex_library IN LISTS FEXCORE_GUEST_CPU_LIBRARIES)
          if (NOT EXISTS "${fex_library}")
              message(FATAL_ERROR "FEXCore guest CPU library is missing: ${fex_library}. Run runtime/scripts/build-fexcore-smoke-aarch64.sh first.")
-@@ -1253,7 +1257,19 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -246,6 +250,10 @@ execute_process(
+   OUTPUT_VARIABLE GIT_REMOTE_URL
+   OUTPUT_STRIP_TRAILING_WHITESPACE
+ )
++if (ENABLE_CATONIX_ANDROID)
++  # The CATONIX app carries no link to the repository it is built from.
++  set(GIT_REMOTE_URL "")
++endif()
+ 
+ # Set Version
+ set(EMULATOR_VERSION_MAJOR "0")
+@@ -1253,7 +1261,19 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -44,7 +55,7 @@ index e56c54a..472fbda 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1285,13 @@ add_executable(shadps4
+@@ -1269,6 +1289,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -58,7 +69,7 @@ index e56c54a..472fbda 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1349,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1353,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
