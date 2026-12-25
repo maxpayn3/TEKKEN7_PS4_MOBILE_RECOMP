@@ -1061,10 +1061,10 @@ index 13733ed..11e218b 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..445b12b
+index 0000000..3d3f412
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,232 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1200,6 +1200,16 @@ index 0000000..445b12b
 +    return true;
 +}
 +
++namespace {
++std::atomic<u64> g_texture_cache_bytes{0};
++std::atomic<u64> g_buffer_cache_bytes{0};
++} // namespace
++
++void NoteCacheMemory(u64 texture_bytes, u64 buffer_bytes) {
++    g_texture_cache_bytes.store(texture_bytes, std::memory_order_relaxed);
++    g_buffer_cache_bytes.store(buffer_bytes, std::memory_order_relaxed);
++}
++
 +void OnGameFrame() {
 +    {
 +        const s64 now_ns = NowNs();
@@ -1240,9 +1250,13 @@ index 0000000..445b12b
 +        }
 +        std::fclose(statm);
 +    }
-+    LOG_INFO(Render_Vulkan, "CATONIX_PERF fps={:.1f} worst_frame_ms={:.1f} memory_mb={} thermal={}",
++    LOG_INFO(Render_Vulkan,
++             "CATONIX_PERF fps={:.1f} worst_frame_ms={:.1f} memory_mb={} thermal={} "
++             "gpu_textures_mb={} gpu_buffers_mb={}",
 +             frames / seconds, worst_ms, resident_pages * sysconf(_SC_PAGESIZE) / (1024 * 1024),
-+             thermal != nullptr ? static_cast<int>(AThermal_getCurrentThermalStatus(thermal)) : -1);
++             thermal != nullptr ? static_cast<int>(AThermal_getCurrentThermalStatus(thermal)) : -1,
++             g_texture_cache_bytes.load(std::memory_order_relaxed) / (1024 * 1024),
++             g_buffer_cache_bytes.load(std::memory_order_relaxed) / (1024 * 1024));
 +    window_start = now;
 +    frames = 0;
 +    worst_ms = 0.0;
@@ -1285,16 +1299,18 @@ index 0000000..445b12b
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.h b/src/platform/catonix/catonix_android.h
 new file mode 100644
-index 0000000..8ec3eff
+index 0000000..b14ed6a
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,37 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
 +
 +#include <string_view>
++
++#include "common/types.h"
 +
 +/// Glue between the PS4 core and the Android app that hosts it.
 +namespace Platform::Catonix {
@@ -1311,6 +1327,9 @@ index 0000000..8ec3eff
 +/// Called once for every new picture the game shows. Logs the measured frame rate, memory and
 +/// thermal state every few seconds, so a test run leaves numbers behind instead of impressions.
 +void OnGameFrame();
++
++/// Bytes the texture and buffer caches hold, written by the renderer for the CATONIX_PERF line.
++void NoteCacheMemory(u64 texture_bytes, u64 buffer_bytes);
 +
 +/// Frames per second of the pictures the game itself handed over, for the on-screen counter.
 +/// False while the game hasn't shown a picture yet; seconds_waiting is then the time since start.
@@ -1884,6 +1903,38 @@ index 57060ee..74b6df2 100644
  }
  
  /// GpuComm EOP flips call PrepareFrame while Process() is inside task.resume().
+diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
+index 7e83c4c..7767cd3 100644
+--- a/src/video_core/buffer_cache/buffer_cache.cpp
++++ b/src/video_core/buffer_cache/buffer_cache.cpp
+@@ -60,6 +60,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+     if (!instance.CanReportMemoryUsage()) {
+         trigger_gc_memory = DEFAULT_TRIGGER_GC_MEMORY;
+         critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
++#ifdef ENABLE_CATONIX_ANDROID
++        // Same reason as the texture cache: the GPU memory is the phone's RAM.
++        trigger_gc_memory = 384_MB;
++        critical_gc_memory = 768_MB;
++#endif
+         return;
+     }
+ 
+diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
+index fce109a..6329abd 100644
+--- a/src/video_core/buffer_cache/buffer_cache.h
++++ b/src/video_core/buffer_cache/buffer_cache.h
+@@ -168,6 +168,11 @@ public:
+     /// Runs the garbage collector.
+     void RunGarbageCollector();
+ 
++    /// Bytes of GPU memory the cache holds now.
++    u64 GetUsedMemory() const {
++        return total_used_memory;
++    }
++
+ private:
+     template <typename Func>
+     void ForEachBufferInRange(VAddr device_addr, u64 size, Func&& func) {
 diff --git a/src/video_core/buffer_cache/region_manager.h b/src/video_core/buffer_cache/region_manager.h
 index 7422687..677469d 100644
 --- a/src/video_core/buffer_cache/region_manager.h
@@ -2554,7 +2605,7 @@ index afcd3d8..e1e0db3 100644
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..e16584c 100644
+index 99db695..7d86a4e 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,6 +1,10 @@
@@ -2568,7 +2619,17 @@ index 99db695..e16584c 100644
  #include "common/debug.h"
  #include "core/emulator_settings.h"
  #include "core/memory.h"
-@@ -66,27 +70,219 @@ void Rasterizer::CpSync() {
+@@ -20,6 +24,9 @@
+ #include <vk_mem_alloc.h>
+ #include "video_core/texture_cache/image_view.h"
+ #include "video_core/texture_cache/texture_cache.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/catonix_android.h"
++#endif
+ 
+ #ifdef MemoryBarrier
+ #undef MemoryBarrier
+@@ -66,27 +73,219 @@ void Rasterizer::CpSync() {
                             vk::DependencyFlagBits::eByRegion, ib_barrier, {}, {});
  }
  
@@ -2788,7 +2849,7 @@ index 99db695..e16584c 100644
          return false;
      }
  
-@@ -107,6 +303,7 @@ bool Rasterizer::FilterDraw() {
+@@ -107,6 +306,7 @@ bool Rasterizer::FilterDraw() {
          // We need to detect this case and perform the copy, otherwise it will have no effect.
          LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
          DepthStencilCopy(depth_copy, stencil_copy);
@@ -2796,7 +2857,7 @@ index 99db695..e16584c 100644
          return false;
      }
  
-@@ -197,6 +394,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -197,6 +397,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      scheduler.PopPendingOperations();
  
@@ -2808,7 +2869,7 @@ index 99db695..e16584c 100644
      if (!FilterDraw()) {
          return;
      }
-@@ -204,14 +406,37 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -204,14 +409,37 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
@@ -2846,7 +2907,18 @@ index 99db695..e16584c 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -804,6 +1029,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -386,6 +614,10 @@ void Rasterizer::OnSubmit() {
+     texture_cache.ProcessDownloadImages();
+     texture_cache.RunGarbageCollector();
+     buffer_cache.RunGarbageCollector();
++#ifdef ENABLE_CATONIX_ANDROID
++    Platform::Catonix::NoteCacheMemory(texture_cache.GetUsedMemory(),
++                                       buffer_cache.GetUsedMemory());
++#endif
+ }
+ 
+ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -804,6 +1036,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                  image->binding.force_general |= image_desc.is_written;
              }
              image->binding.is_bound = 1u;
@@ -2859,7 +2931,7 @@ index 99db695..e16584c 100644
          }
  
          image_descriptor_array_sizes.push_back(num_bindings);
-@@ -1321,8 +1552,12 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1321,8 +1559,12 @@ void Rasterizer::UpdateDepthStencilState() const {
      const auto& regs = liverpool->regs;
      auto& dynamic_state = scheduler.GetDynamicState();
  
@@ -3064,3 +3136,36 @@ index 826705d..491bb46 100644
      bool needs_hdr = false;    // The game requested HDR swapchain
      bool supports_hdr = false; // SC supports HDR output
  };
+diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
+index d653c83..f63c676 100644
+--- a/src/video_core/texture_cache/texture_cache.cpp
++++ b/src/video_core/texture_cache/texture_cache.cpp
+@@ -109,6 +109,12 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
+         trigger_gc_memory = 0;
+         pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
+         critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
++#ifdef ENABLE_CATONIX_ANDROID
++        // A phone's driver may not report memory use, and its GPU memory is the phone's RAM.
++        // Desktop defaults let textures reach 3 GB before clearing hard; keep far below that.
++        pressure_gc_memory = 512_MB;
++        critical_gc_memory = 1_GB;
++#endif
+         return;
+     }
+ 
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index aed0c94..ed0c02e 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -214,6 +214,11 @@ public:
+     /// Runs the garbage collector.
+     void RunGarbageCollector();
+ 
++    /// Bytes of GPU memory the cache holds now.
++    u64 GetUsedMemory() const {
++        return total_used_memory;
++    }
++
+     template <typename Func>
+     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
+         using FuncReturn = typename std::invoke_result<Func, ImageId, Image&>::type;
