@@ -2672,10 +2672,10 @@ index afcd3d8..e1e0db3 100644
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..7d86a4e 100644
+index 99db695..2773edb 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,14 @@
  // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
@@ -2683,10 +2683,14 @@ index 99db695..7d86a4e 100644
 +#include <string>
 +#include <cstdlib>
 +#include <chrono>
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <limits>
  #include "common/debug.h"
  #include "core/emulator_settings.h"
  #include "core/memory.h"
-@@ -20,6 +24,9 @@
+@@ -20,6 +28,9 @@
  #include <vk_mem_alloc.h>
  #include "video_core/texture_cache/image_view.h"
  #include "video_core/texture_cache/texture_cache.h"
@@ -2696,7 +2700,7 @@ index 99db695..7d86a4e 100644
  
  #ifdef MemoryBarrier
  #undef MemoryBarrier
-@@ -66,27 +73,219 @@ void Rasterizer::CpSync() {
+@@ -66,27 +77,387 @@ void Rasterizer::CpSync() {
                             vk::DependencyFlagBits::eByRegion, ib_barrier, {}, {});
  }
  
@@ -2761,7 +2765,19 @@ index 99db695..7d86a4e 100644
 +    u32 draws = 0, depth_on = 0;
 +    std::string cbs_desc;
 +    std::vector<CatonixTexRec> tex;
++    std::vector<u64> targets;
++    std::string pixels;
 +};
++// One pixel readback: where it sits in the readback buffer, its format and which pass it is for.
++struct CatonixPeek {
++    size_t pass;
++    u64 addr;
++    vk::Format format;
++    u64 offset;
++    u32 count;
++};
++std::vector<CatonixPeek> g_peeks;
++bool g_pass_dump_pending = false;
 +std::vector<CatonixPassRec> g_passes;
 +std::vector<CatonixTexRec> g_pending_tex;
 +bool g_pass_recording = false;
@@ -2813,12 +2829,17 @@ index 99db695..7d86a4e 100644
 +                 "targets{} reads{}",
 +                 index++, p.cb0, p.cb0_w, p.cb0_h, p.cb0_fmt, p.num_cb, p.db, p.draws, p.depth_on,
 +                 p.cbs_desc, tex);
++        if (!p.pixels.empty()) {
++            LOG_INFO(Render_Vulkan, "CATONIX_PIXELS {}{}", index - 1, p.pixels);
++        }
 +        if (index >= 160) {
 +            LOG_INFO(Render_Vulkan, "CATONIX_PASSES cut at 160");
 +            break;
 +        }
 +    }
 +    LOG_INFO(Render_Vulkan, "CATONIX_PASSES end");
++    g_peeks.clear();
++    g_pass_dump_pending = false;
 +    g_passes.clear();
 +    g_pass_recording = false;
 +    g_pass_last = std::chrono::steady_clock::now();
@@ -2858,6 +2879,15 @@ index 99db695..7d86a4e 100644
 +        rec.num_cb = n;
 +        rec.db = db;
 +        rec.cbs_desc = std::move(desc);
++        for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
++            const auto& cb = regs.color_buffers[i];
++            if (cb && regs.color_target_mask.GetMask(i)) {
++                rec.targets.push_back(cb.Address());
++            }
++        }
++        if (db != 0) {
++            rec.targets.push_back(db);
++        }
 +        g_passes.push_back(std::move(rec));
 +    }
 +    auto& p = g_passes.back();
@@ -2879,7 +2909,149 @@ index 99db695..7d86a4e 100644
 +    }
 +    g_pending_tex.clear();
 +    if (++g_pass_draws >= 1500) {
-+        CatonixPassDump();
++        // Dumped at the start of the next draw, outside a render pass, after the pixel readback.
++        g_pass_dump_pending = true;
++    }
++}
++
++// True when this draw starts a new pass while recording, so the pass before it has ended.
++bool CatonixPassBoundary(const AmdGpu::Regs& regs) {
++    if (!g_pass_recording || g_passes.empty() || g_pass_dump_pending) {
++        return false;
++    }
++    u64 cb0 = 0;
++    u32 n = 0;
++    for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
++        const auto& cb = regs.color_buffers[i];
++        if (!cb || !regs.color_target_mask.GetMask(i)) {
++            continue;
++        }
++        if (n == 0) {
++            cb0 = cb.Address();
++        }
++        ++n;
++    }
++    const u64 db = regs.depth_buffer.DepthValid() ? regs.depth_buffer.DepthAddress() : 0;
++    const auto& b = g_passes.back();
++    return b.cb0 != cb0 || b.db != db || b.num_cb != n;
++}
++
++u32 CatonixTexelSize(vk::Format f) {
++    switch (f) {
++    case vk::Format::eR8G8B8A8Unorm:
++    case vk::Format::eR8G8B8A8Srgb:
++    case vk::Format::eB8G8R8A8Unorm:
++    case vk::Format::eB8G8R8A8Srgb:
++    case vk::Format::eB10G11R11UfloatPack32:
++    case vk::Format::eA2B10G10R10UnormPack32:
++    case vk::Format::eA2R10G10B10UnormPack32:
++    case vk::Format::eR32Sfloat:
++    case vk::Format::eR32Uint:
++    case vk::Format::eR16G16Sfloat:
++    case vk::Format::eD32Sfloat:
++    case vk::Format::eD32SfloatS8Uint:
++        return 4;
++    case vk::Format::eR16G16B16A16Sfloat:
++    case vk::Format::eR32G32Sfloat:
++        return 8;
++    case vk::Format::eR16Sfloat:
++    case vk::Format::eR16Uint:
++    case vk::Format::eR16Unorm:
++    case vk::Format::eD16Unorm:
++        return 2;
++    case vk::Format::eR32G32B32A32Sfloat:
++        return 16;
++    default:
++        return 0;
++    }
++}
++
++float CatonixHalf(u16 h) {
++    const u32 s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
++    float v;
++    if (e == 0) {
++        v = std::ldexp(static_cast<float>(m), -24);
++    } else if (e == 31) {
++        v = m ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
++    } else {
++        v = std::ldexp(static_cast<float>(m + 1024), static_cast<int>(e) - 25);
++    }
++    return s ? -v : v;
++}
++
++float CatonixSmallFloat(u32 bits, u32 mbits) {
++    const u32 e = bits >> mbits, m = bits & ((1u << mbits) - 1);
++    if (e == 31) {
++        return m ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
++    }
++    if (e == 0) {
++        return std::ldexp(static_cast<float>(m), -14 - static_cast<int>(mbits));
++    }
++    return std::ldexp(static_cast<float>(m + (1u << mbits)), static_cast<int>(e) - 15 -
++                                                                  static_cast<int>(mbits));
++}
++
++std::string CatonixDecode(vk::Format f, const u8* p) {
++    u32 w32;
++    std::memcpy(&w32, p, 4);
++    switch (f) {
++    case vk::Format::eR8G8B8A8Unorm:
++    case vk::Format::eR8G8B8A8Srgb:
++    case vk::Format::eB8G8R8A8Unorm:
++    case vk::Format::eB8G8R8A8Srgb:
++        return fmt::format("({},{},{},{})", p[0], p[1], p[2], p[3]);
++    case vk::Format::eB10G11R11UfloatPack32:
++        return fmt::format("({:.3g},{:.3g},{:.3g})", CatonixSmallFloat(w32 & 0x7ff, 6),
++                           CatonixSmallFloat((w32 >> 11) & 0x7ff, 6),
++                           CatonixSmallFloat((w32 >> 22) & 0x3ff, 5));
++    case vk::Format::eA2B10G10R10UnormPack32:
++    case vk::Format::eA2R10G10B10UnormPack32:
++        return fmt::format("({},{},{},{})", w32 & 1023, (w32 >> 10) & 1023, (w32 >> 20) & 1023,
++                           w32 >> 30);
++    case vk::Format::eR32Sfloat:
++    case vk::Format::eD32Sfloat:
++    case vk::Format::eD32SfloatS8Uint: {
++        float v;
++        std::memcpy(&v, p, 4);
++        return fmt::format("({:.4g})", v);
++    }
++    case vk::Format::eR32Uint:
++        return fmt::format("({})", w32);
++    case vk::Format::eR16G16Sfloat: {
++        u16 h[2];
++        std::memcpy(h, p, 4);
++        return fmt::format("({:.3g},{:.3g})", CatonixHalf(h[0]), CatonixHalf(h[1]));
++    }
++    case vk::Format::eR16G16B16A16Sfloat: {
++        u16 h[4];
++        std::memcpy(h, p, 8);
++        return fmt::format("({:.3g},{:.3g},{:.3g},{:.3g})", CatonixHalf(h[0]), CatonixHalf(h[1]),
++                           CatonixHalf(h[2]), CatonixHalf(h[3]));
++    }
++    case vk::Format::eR32G32Sfloat: {
++        float v[2];
++        std::memcpy(v, p, 8);
++        return fmt::format("({:.4g},{:.4g})", v[0], v[1]);
++    }
++    case vk::Format::eR32G32B32A32Sfloat: {
++        float v[4];
++        std::memcpy(v, p, 16);
++        return fmt::format("({:.3g},{:.3g},{:.3g},{:.3g})", v[0], v[1], v[2], v[3]);
++    }
++    case vk::Format::eR16Sfloat: {
++        u16 h;
++        std::memcpy(&h, p, 2);
++        return fmt::format("({:.3g})", CatonixHalf(h));
++    }
++    case vk::Format::eR16Uint:
++    case vk::Format::eR16Unorm:
++    case vk::Format::eD16Unorm: {
++        u16 h;
++        std::memcpy(&h, p, 2);
++        return fmt::format("({})", h);
++    }
++    default:
++        return "(?)";
 +    }
 +}
 +} // namespace
@@ -2916,7 +3088,7 @@ index 99db695..7d86a4e 100644
          return false;
      }
  
-@@ -107,6 +306,7 @@ bool Rasterizer::FilterDraw() {
+@@ -107,6 +478,7 @@ bool Rasterizer::FilterDraw() {
          // We need to detect this case and perform the copy, otherwise it will have no effect.
          LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
          DepthStencilCopy(depth_copy, stencil_copy);
@@ -2924,25 +3096,44 @@ index 99db695..7d86a4e 100644
          return false;
      }
  
-@@ -197,6 +397,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -123,6 +495,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+ 
+     const bool skip_cb_binding =
+         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
++#ifdef ENABLE_CATONIX_ANDROID
++    catonix_last_mrt_count = static_cast<u32>(std::bit_width(key.mrt_mask));
++#endif
+     for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
+         auto& [image_id, desc] = cb_descs[cb];
+         const auto& col_buf = regs.color_buffers[cb];
+@@ -197,6 +572,15 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      scheduler.PopPendingOperations();
  
 +#ifdef ENABLE_CATONIX_ANDROID
 +    CatonixReportDraws();
 +    CatonixPassArm();
++    if (g_pass_dump_pending) {
++        CatonixFlushPeeks();
++        CatonixPassDump();
++    }
 +#endif
 +    CATONIX_DRAW_STAT(calls);
      if (!FilterDraw()) {
          return;
      }
-@@ -204,14 +409,37 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -204,14 +588,42 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
 +        CATONIX_DRAW_STAT(no_pipeline);
          return;
      }
++#ifdef ENABLE_CATONIX_ANDROID
++    if (CatonixPassBoundary(regs)) {
++        CatonixPeekTargets();
++    }
++#endif
  
      PrepareRenderState(pipeline);
      if (!BindResources(pipeline)) {
@@ -2974,7 +3165,7 @@ index 99db695..7d86a4e 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -386,6 +614,10 @@ void Rasterizer::OnSubmit() {
+@@ -386,8 +798,110 @@ void Rasterizer::OnSubmit() {
      texture_cache.ProcessDownloadImages();
      texture_cache.RunGarbageCollector();
      buffer_cache.RunGarbageCollector();
@@ -2984,8 +3175,108 @@ index 99db695..7d86a4e 100644
 +#endif
  }
  
++#ifdef ENABLE_CATONIX_ANDROID
++void Rasterizer::CatonixPeekTargets() {
++    static constexpr u64 PeekBufferSize = 256_KB;
++    if (g_passes.empty() || g_passes.size() > 160) {
++        return;
++    }
++    if (!catonix_peek_buffer) {
++        catonix_peek_buffer = std::make_unique<VideoCore::Buffer>(
++            instance, scheduler, VideoCore::MemoryUsage::Download, 0,
++            vk::BufferUsageFlagBits::eTransferDst, PeekBufferSize);
++    }
++    if (g_peeks.empty()) {
++        catonix_peek_used = 0;
++    }
++    const size_t pass_index = g_passes.size() - 1;
++    const auto& targets = g_passes.back().targets;
++    const auto peek = [&](VideoCore::ImageId id, vk::ImageAspectFlags aspect) {
++        if (!id) {
++            return;
++        }
++        auto& image = texture_cache.GetImage(id);
++        if (std::find(targets.begin(), targets.end(), image.info.guest_address) ==
++            targets.end()) {
++            return;
++        }
++        for (const auto& p : g_peeks) {
++            if (p.pass == pass_index && p.addr == image.info.guest_address) {
++                return;
++            }
++        }
++        const u32 texel = CatonixTexelSize(image.info.pixel_format);
++        if (texel == 0 || image.info.num_samples > 1) {
++            g_peeks.push_back({pass_index, image.info.guest_address, image.info.pixel_format, 0, 0});
++            return;
++        }
++        // Centre, four points halfway to the corners, and the top-left pixel.
++        const s32 w = static_cast<s32>(image.info.size.width);
++        const s32 h = static_cast<s32>(image.info.size.height);
++        const std::array<std::pair<s32, s32>, 6> points{{{w / 2, h / 2},
++                                                         {w / 4, h / 4},
++                                                         {3 * w / 4, h / 4},
++                                                         {w / 4, 3 * h / 4},
++                                                         {3 * w / 4, 3 * h / 4},
++                                                         {0, 0}}};
++        const u64 need = Common::AlignUp(points.size() * 16, 64);
++        if (catonix_peek_used + need > PeekBufferSize) {
++            return;
++        }
++        boost::container::static_vector<vk::BufferImageCopy, 6> copies;
++        for (u32 i = 0; i < points.size(); ++i) {
++            copies.push_back(vk::BufferImageCopy{
++                .bufferOffset = catonix_peek_used + i * 16,
++                .bufferRowLength = 0,
++                .bufferImageHeight = 0,
++                .imageSubresource = {aspect, 0, 0, 1},
++                .imageOffset = {std::max(points[i].first, 0), std::max(points[i].second, 0), 0},
++                .imageExtent = {1, 1, 1},
++            });
++        }
++        scheduler.EndRendering();
++        image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
++                      {});
++        scheduler.CommandBuffer().copyImageToBuffer(image.GetImage(),
++                                                    vk::ImageLayout::eTransferSrcOptimal,
++                                                    catonix_peek_buffer->Handle(), copies);
++        g_peeks.push_back({pass_index, image.info.guest_address, image.info.pixel_format,
++                           catonix_peek_used, static_cast<u32>(points.size())});
++        catonix_peek_used += need;
++    };
++    // Only the entries the last draw set: later ones may name images freed since.
++    for (u32 cb = 0; cb < std::min<u32>(catonix_last_mrt_count, cb_descs.size()); ++cb) {
++        peek(cb_descs[cb].first, vk::ImageAspectFlagBits::eColor);
++    }
++    peek(db_desc.first, vk::ImageAspectFlagBits::eDepth);
++}
++
++void Rasterizer::CatonixFlushPeeks() {
++    if (g_peeks.empty() || !catonix_peek_buffer) {
++        return;
++    }
++    scheduler.Finish();
++    const u8* base = catonix_peek_buffer->mapped_data.data();
++    for (const auto& p : g_peeks) {
++        if (p.pass >= g_passes.size()) {
++            continue;
++        }
++        std::string s = fmt::format(" {:#x}:{}", p.addr, vk::to_string(p.format));
++        if (p.count == 0) {
++            s += "=not-read";
++        }
++        for (u32 i = 0; i < p.count; ++i) {
++            s += CatonixDecode(p.format, base + p.offset + i * 16);
++        }
++        g_passes[p.pass].pixels += s;
++    }
++}
++#endif
++
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -804,6 +1036,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+         IsComputeImageClear(pipeline)) {
+@@ -804,6 +1318,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                  image->binding.force_general |= image_desc.is_written;
              }
              image->binding.is_bound = 1u;
@@ -2998,7 +3289,7 @@ index 99db695..7d86a4e 100644
          }
  
          image_descriptor_array_sizes.push_back(num_bindings);
-@@ -1321,8 +1559,12 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1321,8 +1841,12 @@ void Rasterizer::UpdateDepthStencilState() const {
      const auto& regs = liverpool->regs;
      auto& dynamic_state = scheduler.GetDynamicState();
  
@@ -3013,6 +3304,26 @@ index 99db695..7d86a4e 100644
      dynamic_state.SetDepthTestEnabled(depth_test_enabled);
      if (depth_test_enabled) {
          dynamic_state.SetDepthWriteEnabled(regs.depth_control.depth_write_enable &&
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index a1dc5fd..ae8524a 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -88,6 +88,15 @@ public:
+     }
+ 
+ private:
++#ifdef ENABLE_CATONIX_ANDROID
++    /// Copies a few real pixels of the pass that just ended into a readback buffer.
++    void CatonixPeekTargets();
++    /// Waits for the GPU, reads those pixels back and attaches them to the pass record.
++    void CatonixFlushPeeks();
++    std::unique_ptr<VideoCore::Buffer> catonix_peek_buffer;
++    u64 catonix_peek_used = 0;
++    u32 catonix_last_mrt_count = 0;
++#endif
+     void PrepareRenderState(const GraphicsPipeline* pipeline);
+     RenderState BeginRendering(const GraphicsPipeline* pipeline);
+     void Resolve();
 diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
 index 97d222a..f31bda3 100644
 --- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
