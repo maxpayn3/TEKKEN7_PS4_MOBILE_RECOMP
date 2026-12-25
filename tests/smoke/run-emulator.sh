@@ -52,6 +52,7 @@ for i in 1 2 3 4 5 6 7 8; do
     adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1; adb pull /sdcard/ui.xml out/ > /dev/null 2>&1
     if grep -q 'text="Wait"' out/ui.xml; then tap Wait
     elif grep -q 'text="PLAY"' out/ui.xml; then tap PLAY
+    else adb shell input swipe 540 1700 540 500 400 # PLAY is below the screen: scroll down
     fi
     sleep 5; adb shell "ps -A | grep -q $P:game" && break
 done

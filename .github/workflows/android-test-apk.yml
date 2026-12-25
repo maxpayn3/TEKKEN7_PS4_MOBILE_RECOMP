@@ -91,6 +91,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
@@ -108,6 +110,18 @@ jobs:
       - if: always()
         name: Results
         run: tests/smoke/print-results.sh
+      # Job logs and artifacts can't be read from where the fixes are made, so a failed check
+      # leaves its results on the branch "ci-logs-sc6".
+      - if: failure()
+        name: Leave results on a branch
+        run: |
+          mkdir -p ../ci && tests/smoke/print-results.sh > ../ci/results.txt 2>&1 || true
+          cp out/*.txt out/*.xml ../ci/ 2>/dev/null || true; cp -r out/log ../ci/ 2>/dev/null || true
+          cd ../ci && git init -q -b ci-logs-sc6 && git add . 
+          git -c user.name=CATONIX -c user.email=maxpayn3@users.noreply.github.com commit -q -m "Emulator check results for ${GITHUB_SHA::7}"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" push -q -f "https://github.com/$GITHUB_REPOSITORY" ci-logs-sc6
+        env:
+          TOKEN: ${{ github.token }}
       - if: always()
         continue-on-error: true
         uses: actions/upload-artifact@v4
