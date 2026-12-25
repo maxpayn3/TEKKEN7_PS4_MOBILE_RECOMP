@@ -1366,19 +1366,120 @@ index 74526c6..06d5756 100644
  
      void WaitEvent();
 diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
-index 6aeedcf..13eabcc 100644
+index 6aeedcf..f8d3427 100644
 --- a/src/video_core/amdgpu/liverpool.cpp
 +++ b/src/video_core/amdgpu/liverpool.cpp
-@@ -148,7 +148,7 @@ void Liverpool::Process(std::stop_token stoken) {
+@@ -2,6 +2,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <string>
++#include <thread>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -54,6 +58,55 @@ static_assert(Liverpool::NumComputeRings <= MAX_NAMES);
+ 
+ static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
+ 
++#if defined(ENABLE_CATONIX_ANDROID)
++// Who wrote GPU memory labels last. When a WAIT_REG_MEM never ends, the log can then say whether
++// any GPU packet ever wrote the waited address, and which queue wrote the labels next to it.
++namespace {
++struct LabelWrite {
++    std::atomic<std::uintptr_t> address{0};
++    std::atomic<u32> value{0};
++    std::atomic<u32> source{0}; // queue tag << 8 | opcode
++};
++constexpr u32 LabelWriteCount = 64;
++LabelWrite label_writes[LabelWriteCount];
++std::atomic<u32> label_write_next{0};
++
++void RecordLabelWrite(const void* address, u32 value, u32 queue_tag, u32 opcode) {
++    auto& slot = label_writes[label_write_next.fetch_add(1, std::memory_order_relaxed) %
++                              LabelWriteCount];
++    slot.address.store(reinterpret_cast<std::uintptr_t>(address), std::memory_order_relaxed);
++    slot.value.store(value, std::memory_order_relaxed);
++    slot.source.store(queue_tag << 8 | opcode, std::memory_order_relaxed);
++}
++
++void DumpLabelWrites(const void* waited) {
++    const auto target = reinterpret_cast<std::uintptr_t>(waited);
++    bool seen = false;
++    for (const auto& slot : label_writes) {
++        seen |= slot.address.load(std::memory_order_relaxed) == target;
++    }
++    LOG_WARNING(Render_Vulkan, "CATONIX_LABELS waited={:#x} written_recently={} total_writes={}",
++                target, seen, label_write_next.load(std::memory_order_relaxed));
++    for (const auto& slot : label_writes) {
++        const auto address = slot.address.load(std::memory_order_relaxed);
++        const auto distance = address > target ? address - target : target - address;
++        if (address != 0 && distance <= 0x100) {
++            const auto source = slot.source.load(std::memory_order_relaxed);
++            LOG_WARNING(Render_Vulkan, "CATONIX_LABELS near addr={:#x} value={:#x} queue={} op={:#x}",
++                        address, slot.value.load(std::memory_order_relaxed),
++                        (source >> 8) == 0xff ? std::string{"gfx"}
++                                              : "asc" + std::to_string(source >> 8),
++                        source & 0xff);
++        }
++    }
++}
++} // namespace
++#define CATONIX_RECORD_LABEL(address, value, queue_tag, opcode)                                    \
++    RecordLabelWrite(address, value, queue_tag, opcode)
++#else
++#define CATONIX_RECORD_LABEL(address, value, queue_tag, opcode)
++#endif
++
+ #define YIELD(name)                                                                                \
+     FIBER_EXIT;                                                                                    \
+     co_yield {};                                                                                   \
+@@ -129,6 +182,9 @@ void Liverpool::Process(std::stop_token stoken) {
+         VideoCore::StartCapture();
+ 
+         curr_qid = -1;
++#if defined(ENABLE_CATONIX_ANDROID)
++        u32 waiting_resumes = 0;
++#endif
+ 
+         while (num_submits || num_commands) {
+             ProcessCommands();
+@@ -148,14 +204,30 @@ void Liverpool::Process(std::stop_token stoken) {
              in_gfx_task.store(true, std::memory_order_relaxed);
              task.resume();
              in_gfx_task.store(false, std::memory_order_relaxed);
 -#ifdef ENABLE_BACHATA_RUNTIME
+-            if (++debug_resume_count % 1'000 == 0) {
 +#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
-             if (++debug_resume_count % 1'000 == 0) {
++            ++debug_resume_count;
++            if (debug_resume_count % 10 == 0 && ShouldLogStallIteration(debug_resume_count / 10)) {
                  LOG_WARNING(Render_Vulkan,
                              "GPU coroutine active resumes={} queue={} opcode={:#x} submits={}",
-@@ -230,7 +230,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+                             debug_resume_count, curr_qid, debug_last_opcode, num_submits.load());
+             }
+ #endif
+ 
++#if defined(ENABLE_CATONIX_ANDROID)
++            // A queue parked in WAIT_REG_MEM or MEM_SEMAPHORE yields on every check. With nothing
++            // else to run, the loop resumed it about 47 million times in a few minutes on a phone,
++            // keeping one core at 100% and heating the chip. When every resume in a full round only
++            // re-checked a wait, rest for a moment; any real work resets the count.
++            const bool parked_in_wait =
++                !task.done() && (debug_last_opcode == static_cast<u32>(PM4ItOpcode::WaitRegMem) ||
++                                 debug_last_opcode == static_cast<u32>(PM4ItOpcode::MemSemaphore));
++            if (!parked_in_wait) {
++                waiting_resumes = 0;
++            } else if (++waiting_resumes >= 2 * num_mapped_queues && num_commands == 0) {
++                std::this_thread::sleep_for(std::chrono::microseconds(100));
++            }
++#endif
++
+             if (task.done()) {
+                 task.destroy();
+ 
+@@ -230,7 +302,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
          }
  
          const PM4ItOpcode opcode = header->type3.opcode;
@@ -1387,7 +1488,7 @@ index 6aeedcf..13eabcc 100644
          debug_last_opcode = static_cast<u32>(opcode);
  #endif
          const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
-@@ -260,7 +260,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+@@ -260,7 +332,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
              u64 wdecd_iters = 0;
              while ((cblock.de_count - cblock.ce_count) >= diff) {
                  YIELD_CE();
@@ -1396,7 +1497,7 @@ index 6aeedcf..13eabcc 100644
                  if (ShouldLogStallIteration(++wdecd_iters)) {
                      LOG_WARNING(Render_Vulkan,
                                  "PM4 WAIT_ON_DE_COUNTER_DIFF stalled (CE) iterations={} diff={} "
-@@ -370,7 +370,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -370,7 +442,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
          case 3:
              const u32 count = header->type3.NumWords();
              const PM4ItOpcode opcode = header->type3.opcode;
@@ -1405,7 +1506,25 @@ index 6aeedcf..13eabcc 100644
              debug_last_opcode = static_cast<u32>(opcode);
  #endif
              switch (opcode) {
-@@ -905,7 +905,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -829,6 +901,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+             }
+             case PM4ItOpcode::EventWriteEop: {
+                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
++                CATONIX_RECORD_LABEL(event_eop->Address<u32>(), static_cast<u32>(event_eop->DataQWord()),
++                                     0xff, static_cast<u32>(PM4ItOpcode::EventWriteEop));
+                 event_eop->SignalFence(
+                     [](void* address, u64 data, u32 num_bytes) {
+                         auto* memory = Core::Memory::Instance();
+@@ -880,6 +954,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
+                 const u32 data_size = (header->type3.count.Value() - 2) * 4;
+                 u64* address = write_data->Address<u64*>();
++                CATONIX_RECORD_LABEL(address, write_data->data[0], 0xff,
++                                     static_cast<u32>(PM4ItOpcode::WriteData));
+                 if (!write_data->wr_one_addr.Value()) {
+                     MaybeRecordVideoOutLabelLock(vo_port, address, write_data->data, data_size);
+                     std::memcpy(address, write_data->data, data_size);
+@@ -905,7 +981,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  } else {
                      u64 sem_iters = 0;
                      while (!mem_semaphore->Signaled()) {
@@ -1414,7 +1533,7 @@ index 6aeedcf..13eabcc 100644
                          if (ShouldLogStallIteration(++sem_iters)) {
                              LOG_WARNING(Render_Vulkan,
                                          "PM4 MEM_SEMAPHORE stalled queue=gfx iterations={}",
-@@ -929,7 +929,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -929,7 +1005,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
                  u64 rewind_iters = 0;
                  while (!rewind->Valid()) {
@@ -1423,7 +1542,7 @@ index 6aeedcf..13eabcc 100644
                      if (ShouldLogStallIteration(++rewind_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 REWIND stalled queue=gfx iterations={}", rewind_iters);
-@@ -965,7 +965,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -965,7 +1041,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  }
                  u64 wait_iterations = 0;
                  while (!wait_reg_mem->Test(regs.reg_array)) {
@@ -1432,7 +1551,7 @@ index 6aeedcf..13eabcc 100644
                      if (ShouldLogStallIteration(++wait_iterations)) {
                          const bool is_memory = wait_reg_mem->mem_space.Value() ==
                                                 PM4CmdWaitRegMem::MemSpace::Memory;
-@@ -1003,7 +1003,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1003,7 +1079,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  while (!task.handle.done()) {
                      YIELD_GFX();
                      RESUME_GFX(task);
@@ -1441,7 +1560,7 @@ index 6aeedcf..13eabcc 100644
                      if (ShouldLogStallIteration(++ib_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 INDIRECT_BUFFER nested gfx stalled iterations={}", ib_iters);
-@@ -1020,7 +1020,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1020,7 +1096,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  u64 woce_iters = 0;
                  while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
                      RESUME_GFX(ce_task);
@@ -1450,7 +1569,7 @@ index 6aeedcf..13eabcc 100644
                      if (ShouldLogStallIteration(++woce_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 WAIT_ON_CE_COUNTER stalled queue=gfx iterations={} "
-@@ -1082,7 +1082,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1082,7 +1158,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
          u64 cedrain_iters = 0;
          while (!ce_task.handle.done()) {
              RESUME_GFX(ce_task);
@@ -1459,7 +1578,7 @@ index 6aeedcf..13eabcc 100644
              if (ShouldLogStallIteration(++cedrain_iters)) {
                  LOG_WARNING(Render_Vulkan,
                              "PM4 CE_DRAIN stalled (post-dcb ce_task) iterations={} "
-@@ -1195,7 +1195,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+@@ -1195,7 +1271,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
          }
  
          const PM4ItOpcode opcode = header->type3.opcode;
@@ -1468,7 +1587,16 @@ index 6aeedcf..13eabcc 100644
          debug_last_opcode = static_cast<u32>(opcode);
  #endif
  
-@@ -1392,7 +1392,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+@@ -1361,6 +1437,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+             const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
+             ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
+             const u32 data_size = (header->type3.count.Value() - 2) * 4;
++            CATONIX_RECORD_LABEL(write_data->Address<void*>(), write_data->data[0], vqid,
++                                 static_cast<u32>(PM4ItOpcode::WriteData));
+             if (!write_data->wr_one_addr.Value()) {
+                 MaybeRecordVideoOutLabelLock(vo_port, write_data->Address<u64*>(),
+                                              write_data->data, data_size);
+@@ -1392,7 +1470,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
              }
              u64 wait_iterations = 0;
              while (!wait_reg_mem->Test(regs.reg_array)) {
@@ -1477,6 +1605,26 @@ index 6aeedcf..13eabcc 100644
                  if (ShouldLogStallIteration(++wait_iterations)) {
                      const bool is_memory = wait_reg_mem->mem_space.Value() ==
                                             PM4CmdWaitRegMem::MemSpace::Memory;
+@@ -1407,6 +1485,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+                                           : wait_reg_mem->Reg(),
+                                 value, wait_reg_mem->ref, wait_reg_mem->mask,
+                                 static_cast<u32>(wait_reg_mem->function.Value()));
++                    if (is_memory && wait_iterations == 1'000'000) {
++                        DumpLabelWrites(wait_reg_mem->Address<const void*>());
++                    }
+                 }
+ #endif
+                 YIELD_ASC(vqid);
+@@ -1415,6 +1496,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+         }
+         case PM4ItOpcode::ReleaseMem: {
+             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
++            CATONIX_RECORD_LABEL(release_mem->Address<const void*>(),
++                                 static_cast<u32>(release_mem->DataDWord()), vqid,
++                                 static_cast<u32>(PM4ItOpcode::ReleaseMem));
+             release_mem->SignalFence(
+                 [pipe_id = queue.pipe_id] {
+                     Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
 diff --git a/src/video_core/amdgpu/liverpool.h b/src/video_core/amdgpu/liverpool.h
 index ba5dbfa..48816cd 100644
 --- a/src/video_core/amdgpu/liverpool.h
@@ -1490,6 +1638,30 @@ index ba5dbfa..48816cd 100644
      u32 debug_last_opcode{};
      u64 debug_resume_count{};
  #endif
+diff --git a/src/video_core/amdgpu/stall_log.h b/src/video_core/amdgpu/stall_log.h
+index 57060ee..74b6df2 100644
+--- a/src/video_core/amdgpu/stall_log.h
++++ b/src/video_core/amdgpu/stall_log.h
+@@ -13,7 +13,19 @@ constexpr u64 STALL_LOG_INTERVAL = 100'000;
+ 
+ /// Returns true if the iteration count is a non-zero exact multiple of the log interval.
+ constexpr bool ShouldLogStallIteration(u64 iteration) {
++#if defined(ENABLE_CATONIX_ANDROID)
++    // 100k, 1M, 10M, then every 100M: a wait that never ends filled the whole 20 MiB log with one
++    // line every 100k iterations and pushed out the end of the run.
++    if (iteration == 0) {
++        return false;
++    }
++    if (iteration >= 100'000'000) {
++        return iteration % 100'000'000 == 0;
++    }
++    return iteration == 100'000 || iteration == 1'000'000 || iteration == 10'000'000;
++#else
+     return iteration != 0 && (iteration % STALL_LOG_INTERVAL == 0);
++#endif
+ }
+ 
+ /// GpuComm EOP flips call PrepareFrame while Process() is inside task.resume().
 diff --git a/src/video_core/buffer_cache/region_manager.h b/src/video_core/buffer_cache/region_manager.h
 index 7422687..677469d 100644
 --- a/src/video_core/buffer_cache/region_manager.h
