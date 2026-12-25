@@ -91,6 +91,8 @@ public final class MainActivity extends Activity {
         test.addView(toggle("Fast CPU mode (quicker, may crash)", prefs.fastCpu(), prefs::fastCpu));
         test.addView(toggle("Test: draw without depth check (wrong overlaps)", prefs.testNoDepth(),
                 prefs::testNoDepth));
+        test.addView(toggle("Test: old memory limits (uses more memory)", prefs.testNormalMemory(),
+                prefs::testNormalMemory));
 
         play = button("PLAY", true, v -> start());
         page.addView(play);

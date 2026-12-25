@@ -113,7 +113,8 @@ final class LogExport {
                 + "\ndriver: " + (p.driver().isEmpty() ? "phone's own" : p.driver())
                 + "\nresolution: " + Prefs.RESOLUTIONS[p.resolution()]
                 + "\nfast cpu: " + p.fastCpu()
-                + "\ntest no depth: " + p.testNoDepth() + "\n";
+                + "\ntest no depth: " + p.testNoDepth()
+                + "\ntest normal memory: " + p.testNormalMemory() + "\n";
     }
 
     static String version(Context c) {

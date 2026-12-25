@@ -1061,10 +1061,10 @@ index 13733ed..11e218b 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..3d3f412
+index 0000000..5a3dbb1
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,240 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1205,6 +1205,14 @@ index 0000000..3d3f412
 +std::atomic<u64> g_buffer_cache_bytes{0};
 +} // namespace
 +
++bool LowMemoryMode() {
++    static const bool on = [] {
++        const char* v = std::getenv("CATONIX_NORMAL_MEMORY");
++        return !(v != nullptr && v[0] == '1');
++    }();
++    return on;
++}
++
 +void NoteCacheMemory(u64 texture_bytes, u64 buffer_bytes) {
 +    g_texture_cache_bytes.store(texture_bytes, std::memory_order_relaxed);
 +    g_buffer_cache_bytes.store(buffer_bytes, std::memory_order_relaxed);
@@ -1299,10 +1307,10 @@ index 0000000..3d3f412
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.h b/src/platform/catonix/catonix_android.h
 new file mode 100644
-index 0000000..b14ed6a
+index 0000000..31b90bf
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.h
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,41 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1330,6 +1338,10 @@ index 0000000..b14ed6a
 +
 +/// Bytes the texture and buffer caches hold, written by the renderer for the CATONIX_PERF line.
 +void NoteCacheMemory(u64 texture_bytes, u64 buffer_bytes);
++
++/// Phone memory savings in the renderer: smaller fixed buffers and caches that clear sooner.
++/// On unless the launcher's test switch sets CATONIX_NORMAL_MEMORY=1.
++bool LowMemoryMode();
 +
 +/// Frames per second of the pictures the game itself handed over, for the on-screen counter.
 +/// False while the game hasn't shown a picture yet; seconds_waiting is then the time since start.
@@ -1904,21 +1916,76 @@ index 57060ee..74b6df2 100644
  
  /// GpuComm EOP flips call PrepareFrame while Process() is inside task.resume().
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 7e83c4c..7767cd3 100644
+index 7e83c4c..e972c12 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
-@@ -60,6 +60,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+@@ -19,14 +19,26 @@
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/staging_diag.h"
+ #include "video_core/texture_cache/texture_cache.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/catonix_android.h"
++#endif
+ 
+ namespace VideoCore {
+ 
+ static constexpr size_t DataShareBufferSize = 64_KB;
++#ifdef ENABLE_CATONIX_ANDROID
++// On a phone these buffers are mapped in its RAM for the whole session. Larger transfers than
++// the staging ring already fall back to a one-time buffer.
++static const size_t StagingBufferSize = Platform::Catonix::LowMemoryMode() ? 128_MB : 512_MB;
++static const size_t DownloadBufferSize = Platform::Catonix::LowMemoryMode() ? 16_MB : 32_MB;
++static const size_t UboStreamBufferSize = Platform::Catonix::LowMemoryMode() ? 32_MB : 64_MB;
++static const size_t DeviceBufferSize = Platform::Catonix::LowMemoryMode() ? 64_MB : 128_MB;
++#else
+ static constexpr size_t StagingBufferSize = 512_MB;
+ static constexpr size_t DownloadBufferSize = 32_MB;
+ static constexpr size_t UboStreamBufferSize = 64_MB;
+ static constexpr size_t DeviceBufferSize = 128_MB;
++#endif
+ 
+ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
+                          AmdGpu::Liverpool* liverpool_, TextureCache& texture_cache_,
+@@ -60,6 +72,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
      if (!instance.CanReportMemoryUsage()) {
          trigger_gc_memory = DEFAULT_TRIGGER_GC_MEMORY;
          critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
 +#ifdef ENABLE_CATONIX_ANDROID
 +        // Same reason as the texture cache: the GPU memory is the phone's RAM.
-+        trigger_gc_memory = 384_MB;
-+        critical_gc_memory = 768_MB;
++        trigger_gc_memory = Platform::Catonix::LowMemoryMode() ? 256_MB : 384_MB;
++        critical_gc_memory = Platform::Catonix::LowMemoryMode() ? 512_MB : 768_MB;
 +#endif
          return;
      }
  
+@@ -687,6 +704,10 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
+     }
+ 
+     // Baseline: CPU copy into shared staging StreamBuffer ring.
++    if (size + 16 >= StagingBufferSize) {
++        // Too big for the ring: Map would return null.
++        return ObtainBuffer(gpu_addr, size, false, false);
++    }
+     const auto [data, offset] = staging_buffer.Map(size, 16);
+     memory->CopySparseMemory(gpu_addr, data, size);
+     staging_buffer.Commit();
+@@ -1127,8 +1148,15 @@ void BufferCache::RunGarbageCollector() {
+         return;
+     }
+     const bool aggressive = total_used_memory >= critical_gc_memory;
+-    const u64 ticks_to_destroy = std::min<u64>(aggressive ? 80 : 160, gc_tick);
++    u64 ticks_to_destroy = std::min<u64>(aggressive ? 80 : 160, gc_tick);
+     int max_deletions = aggressive ? 64 : 32;
++#ifdef ENABLE_CATONIX_ANDROID
++    if (Platform::Catonix::LowMemoryMode()) {
++        // A fight loads hundreds of MB in a few seconds; clear unused data much sooner.
++        ticks_to_destroy = std::min<u64>(aggressive ? 8 : 16, gc_tick);
++        max_deletions = aggressive ? 256 : 128;
++    }
++#endif
+     const auto clean_up = [&](BufferId buffer_id) {
+         if (max_deletions == 0) {
+             return;
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
 index fce109a..6329abd 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
@@ -3137,22 +3204,75 @@ index 826705d..491bb46 100644
      bool supports_hdr = false; // SC supports HDR output
  };
 diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
-index d653c83..f63c676 100644
+index d653c83..3e85c39 100644
 --- a/src/video_core/texture_cache/texture_cache.cpp
 +++ b/src/video_core/texture_cache/texture_cache.cpp
-@@ -109,6 +109,12 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
+@@ -24,6 +24,9 @@
+ #include "video_core/texture_cache/host_compatibility.h"
+ #include "video_core/texture_cache/image_view.h"
+ #include "video_core/texture_cache/texture_cache.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/catonix_android.h"
++#endif
+ #include "video_core/texture_cache/tile_manager.h"
+ 
+ namespace VideoCore {
+@@ -109,6 +112,12 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
          trigger_gc_memory = 0;
          pressure_gc_memory = DEFAULT_PRESSURE_GC_MEMORY;
          critical_gc_memory = DEFAULT_CRITICAL_GC_MEMORY;
 +#ifdef ENABLE_CATONIX_ANDROID
 +        // A phone's driver may not report memory use, and its GPU memory is the phone's RAM.
 +        // Desktop defaults let textures reach 3 GB before clearing hard; keep far below that.
-+        pressure_gc_memory = 512_MB;
-+        critical_gc_memory = 1_GB;
++        pressure_gc_memory = Platform::Catonix::LowMemoryMode() ? 384_MB : 512_MB;
++        critical_gc_memory = Platform::Catonix::LowMemoryMode() ? 768_MB : 1_GB;
 +#endif
          return;
      }
  
+@@ -1134,8 +1143,15 @@ void TextureCache::RunGarbageCollector() {
+         pressured = total_used_memory >= pressure_gc_memory;
+         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
+         ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
+-        ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
+         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
++#ifdef ENABLE_CATONIX_ANDROID
++        if (Platform::Catonix::LowMemoryMode()) {
++            // Loading a fight makes images faster than the desktop pace clears them.
++            ticks_to_destroy = aggresive ? 4 : pressured ? 8 : 16;
++            num_deletions = aggresive ? 512 : pressured ? 128 : 10;
++        }
++#endif
++        ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
+     };
+     const auto clean_up = [&](ImageId image_id) {
+         if (num_deletions == 0) {
+@@ -1170,6 +1186,25 @@ void TextureCache::RunGarbageCollector() {
+         return false;
+     };
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    // Every ~600 submits while over the limit, say what holds the memory, so a log shows
++    // whether it is images the cache may not clear (GPU-written tiled ones) or plain textures.
++    if (total_used_memory >= pressure_gc_memory && gc_tick % 600 == 0) {
++        u64 bytes[3]{};
++        u32 counts[3]{};
++        lru_cache.ForEachItemBelow(gc_tick + 1, [&](ImageId id) {
++            const Image& image = slot_images[id];
++            const int kind = image.SafeToDownload() ? (image.info.IsTiled() ? 0 : 1) : 2;
++            bytes[kind] += image.info.guest_size;
++            ++counts[kind];
++            return false;
++        });
++        LOG_INFO(Render_Vulkan,
++                 "CATONIX_TEXMEM gpu_tiled={}MB/{} gpu_linear={}MB/{} other={}MB/{} total={}MB",
++                 bytes[0] >> 20, counts[0], bytes[1] >> 20, counts[1], bytes[2] >> 20, counts[2],
++                 total_used_memory >> 20);
++    }
++#endif
+     // Try to remove anything old enough and not high priority.
+     configure(false);
+     lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
 index aed0c94..ed0c02e 100644
 --- a/src/video_core/texture_cache/texture_cache.h
