@@ -1431,6 +1431,126 @@ index dcb75bc..05d3025 100644
      const bool needs_clip_distance_emulation = l_stage == LogicalStage::Vertex &&
                                                 stage == Stage::Vertex &&
                                                 profile.needs_clip_distance_emulation;
+diff --git a/src/shader_recompiler/frontend/translate/export.cpp b/src/shader_recompiler/frontend/translate/export.cpp
+index cadef51..08bcb5d 100644
+--- a/src/shader_recompiler/frontend/translate/export.cpp
++++ b/src/shader_recompiler/frontend/translate/export.cpp
+@@ -109,7 +109,7 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
+         if (swizzled_comp.IsEmpty()) {
+             continue;
+         }
+-        auto converted = ApplyWriteNumberConversion(ir, swizzled_comp, color_buffer.num_conversion);
++        auto converted = ApplyWriteNumberConversion(ir, swizzled_comp, color_buffer.num_conversion, i);
+         if (needs_unorm_fixup) {
+             // FIXME: Fix-up for GPUs where float-to-unorm rounding is off from expected.
+             converted = ir.FPSub(converted, ir.Imm32(1.f / 127500.f));
+diff --git a/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp b/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp
+index bb36e27..8ce6c35 100644
+--- a/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp
++++ b/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp
+@@ -97,7 +97,7 @@ static IR::Value LoadBufferFormat(IR::IREmitter& ir, const IR::Value handle, con
+                 IR::F32{format_info.num_components == 1 ? interpreted
+                                                         : ir.CompositeExtract(interpreted, i)};
+             components.push_back(
+-                ApplyReadNumberConversion(ir, component, format_info.num_conversion));
++                ApplyReadNumberConversion(ir, component, format_info.num_conversion, i));
+         } else {
+             components.push_back(ir.Imm32(0.f));
+         }
+@@ -114,7 +114,7 @@ static void StoreBufferFormat(IR::IREmitter& ir, const IR::Value handle, const I
+     boost::container::static_vector<IR::Value, 4> components;
+     for (u32 i = 0; i < format_info.num_components; i++) {
+         const auto component = IR::F32{ir.CompositeExtract(swizzled, i)};
+-        components.push_back(ApplyWriteNumberConversion(ir, component, format_info.num_conversion));
++        components.push_back(ApplyWriteNumberConversion(ir, component, format_info.num_conversion, i));
+     }
+     const auto real_value =
+         components.size() == 1 ? components[0] : ir.CompositeConstruct(components);
+diff --git a/src/shader_recompiler/ir/reinterpret.h b/src/shader_recompiler/ir/reinterpret.h
+index 349ce44..fba3019 100644
+--- a/src/shader_recompiler/ir/reinterpret.h
++++ b/src/shader_recompiler/ir/reinterpret.h
+@@ -43,8 +43,18 @@ inline Value ApplyForceDegamma(IREmitter& ir, const Value& value) {
+ 
+ /// Applies a number conversion in the read direction.
+ inline F32 ApplyReadNumberConversion(IREmitter& ir, const F32& value,
+-                                     const AmdGpu::NumberConversion& conversion) {
++                                     const AmdGpu::NumberConversion& conversion, u32 comp = 0) {
+     switch (conversion) {
++    case AmdGpu::NumberConversion::Snorm1010102AsUnorm: {
++        // UNORM value back to its raw bits, then two's complement to SNORM.
++        const float max = comp == 3 ? 3.f : 1023.f;
++        const float half = comp == 3 ? 2.f : 512.f;
++        const F32 raw = ir.FPRoundEven(ir.FPMul(value, ir.Imm32(max)));
++        const F32 is_neg = raw;
++        const F32 signed_raw = IR::F32{ir.Select(ir.FPGreaterThanEqual(is_neg, ir.Imm32(half)),
++                                                 ir.FPSub(raw, ir.Imm32(max + 1.f)), raw)};
++        return ir.FPMax(ir.FPDiv(signed_raw, ir.Imm32(half - 1.f)), ir.Imm32(-1.f));
++    }
+     case AmdGpu::NumberConversion::None:
+         return value;
+     case AmdGpu::NumberConversion::UintToUscaled:
+@@ -83,17 +93,27 @@ inline Value ApplyReadNumberConversionVec4(IREmitter& ir, const Value& value,
+     if (conversion == AmdGpu::NumberConversion::None) {
+         return value;
+     }
+-    const auto x = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 0)}, conversion);
+-    const auto y = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 1)}, conversion);
+-    const auto z = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 2)}, conversion);
+-    const auto w = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 3)}, conversion);
++    const auto x = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 0)}, conversion, 0);
++    const auto y = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 1)}, conversion, 1);
++    const auto z = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 2)}, conversion, 2);
++    const auto w = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 3)}, conversion, 3);
+     return ir.CompositeConstruct(x, y, z, w);
+ }
+ 
+ /// Applies a number conversion in the write direction.
+ inline F32 ApplyWriteNumberConversion(IREmitter& ir, const F32& value,
+-                                      const AmdGpu::NumberConversion& conversion) {
++                                      const AmdGpu::NumberConversion& conversion, u32 comp = 0) {
+     switch (conversion) {
++    case AmdGpu::NumberConversion::Snorm1010102AsUnorm: {
++        // SNORM value to two's complement bits, stored through the UNORM view.
++        const float max = comp == 3 ? 3.f : 1023.f;
++        const float half = comp == 3 ? 2.f : 512.f;
++        const F32 clamped = ir.FPClamp(value, ir.Imm32(-1.f), ir.Imm32(1.f));
++        const F32 s = ir.FPRoundEven(ir.FPMul(clamped, ir.Imm32(half - 1.f)));
++        const F32 raw = IR::F32{ir.Select(ir.FPLessThan(s, ir.Imm32(0.f)),
++                                          ir.FPAdd(s, ir.Imm32(max + 1.f)), s)};
++        return ir.FPDiv(raw, ir.Imm32(max));
++    }
+     case AmdGpu::NumberConversion::None:
+         return value;
+     case AmdGpu::NumberConversion::UintToUscaled:
+@@ -135,10 +155,10 @@ inline Value ApplyWriteNumberConversionVec4(IREmitter& ir, const Value& value,
+     if (conversion == AmdGpu::NumberConversion::None) {
+         return value;
+     }
+-    const auto x = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 0)}, conversion);
+-    const auto y = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 1)}, conversion);
+-    const auto z = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 2)}, conversion);
+-    const auto w = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 3)}, conversion);
++    const auto x = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 0)}, conversion, 0);
++    const auto y = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 1)}, conversion, 1);
++    const auto z = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 2)}, conversion, 2);
++    const auto w = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 3)}, conversion, 3);
+     return ir.CompositeConstruct(x, y, z, w);
+ }
+ 
+diff --git a/src/shader_recompiler/runtime_info.h b/src/shader_recompiler/runtime_info.h
+index b5110a3..6809d05 100644
+--- a/src/shader_recompiler/runtime_info.h
++++ b/src/shader_recompiler/runtime_info.h
+@@ -166,7 +166,7 @@ static constexpr u32 MaxColorBuffers = 8;
+ struct PsColorBuffer {
+     AmdGpu::DataFormat data_format : 6;
+     AmdGpu::NumberFormat num_format : 4;
+-    AmdGpu::NumberConversion num_conversion : 3;
++    AmdGpu::NumberConversion num_conversion : 4;
+     AmdGpu::ShaderExportFormat export_format : 4;
+     AmdGpu::CompMapping swizzle;
+ 
 diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
 index 6aeedcf..f8d3427 100644
 --- a/src/video_core/amdgpu/liverpool.cpp
@@ -1704,6 +1824,42 @@ index ba5dbfa..48816cd 100644
      u32 debug_last_opcode{};
      u64 debug_resume_count{};
  #endif
+diff --git a/src/video_core/amdgpu/pixel_format.h b/src/video_core/amdgpu/pixel_format.h
+index 7f67a6e..12c4e38 100644
+--- a/src/video_core/amdgpu/pixel_format.h
++++ b/src/video_core/amdgpu/pixel_format.h
+@@ -103,6 +103,9 @@ enum class NumberConversion : u32 {
+     Sint16ToSnormNz = 5,
+     Uint32ToUnorm = 6,
+     SrgbToNorm = 7,
++    // 2_10_10_10 SNORM kept in a 2_10_10_10 UNORM image: many mobile GPUs can neither draw
++    // into nor sample the SNORM format. Shaders convert the bits as two's complement.
++    Snorm1010102AsUnorm = 8,
+ };
+ 
+ union CompMapping {
+@@ -238,6 +241,11 @@ constexpr NumberFormat RemapNumberFormat(const NumberFormat format, const DataFo
+         return NumberFormat::Sint;
+     case NumberFormat::Ubnorm:
+         return NumberFormat::Unorm;
++    case NumberFormat::Snorm:
++        if (data_format == DataFormat::Format2_10_10_10) {
++            return NumberFormat::Unorm;
++        }
++        return format;
+     case NumberFormat::Float:
+         if (data_format == DataFormat::Format8) {
+             // Games may ask for 8-bit float when they want to access the stencil component
+@@ -342,6 +350,9 @@ constexpr NumberConversion MapNumberConversion(const NumberFormat num_fmt,
+         return NumberConversion::SintToSscaled;
+     case NumberFormat::Ubnorm:
+         return NumberConversion::UnormToUbnorm;
++    case NumberFormat::Snorm:
++        return data_fmt == DataFormat::Format2_10_10_10 ? NumberConversion::Snorm1010102AsUnorm
++                                                        : NumberConversion::None;
+     case NumberFormat::SnormNz: {
+         switch (data_fmt) {
+         case DataFormat::Format8:
 diff --git a/src/video_core/amdgpu/stall_log.h b/src/video_core/amdgpu/stall_log.h
 index 57060ee..74b6df2 100644
 --- a/src/video_core/amdgpu/stall_log.h
@@ -2398,7 +2554,7 @@ index afcd3d8..e1e0db3 100644
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..41934b9 100644
+index 99db695..e16584c 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -1,6 +1,10 @@
@@ -2412,7 +2568,7 @@ index 99db695..41934b9 100644
  #include "common/debug.h"
  #include "core/emulator_settings.h"
  #include "core/memory.h"
-@@ -66,27 +70,213 @@ void Rasterizer::CpSync() {
+@@ -66,27 +70,219 @@ void Rasterizer::CpSync() {
                             vk::DependencyFlagBits::eByRegion, ib_barrier, {}, {});
  }
  
@@ -2467,7 +2623,7 @@ index 99db695..41934b9 100644
 +// ever read by the passes that draw into the screen buffer.
 +struct CatonixTexRec {
 +    u64 addr;
-+    u32 w, h, fmt;
++    u32 w, h, fmt, nfmt;
 +    bool gpu_written;
 +};
 +struct CatonixPassRec {
@@ -2475,6 +2631,7 @@ index 99db695..41934b9 100644
 +    u32 cb0_w = 0, cb0_h = 0, cb0_fmt = 0, num_cb = 0;
 +    u64 db = 0;
 +    u32 draws = 0, depth_on = 0;
++    std::string cbs_desc;
 +    std::vector<CatonixTexRec> tex;
 +};
 +std::vector<CatonixPassRec> g_passes;
@@ -2508,7 +2665,8 @@ index 99db695..41934b9 100644
 +    if (g_pending_tex.size() < 6) {
 +        g_pending_tex.push_back({addr, static_cast<u32>(tsharp.width) + 1,
 +                                 static_cast<u32>(tsharp.height) + 1,
-+                                 static_cast<u32>(tsharp.GetDataFmt()), gpu_written});
++                                 static_cast<u32>(tsharp.GetDataFmt()),
++                                 static_cast<u32>(tsharp.num_format), gpu_written});
 +    }
 +}
 +
@@ -2519,14 +2677,14 @@ index 99db695..41934b9 100644
 +    for (const auto& p : g_passes) {
 +        std::string tex;
 +        for (const auto& t : p.tex) {
-+            tex += fmt::format(" {:#x}:{}x{}:f{}:{}", t.addr, t.w, t.h, t.fmt,
++            tex += fmt::format(" {:#x}:{}x{}:f{}/n{}:{}", t.addr, t.w, t.h, t.fmt, t.nfmt,
 +                               t.gpu_written ? "gpu" : "cpu");
 +        }
 +        LOG_INFO(Render_Vulkan,
 +                 "CATONIX_PASS {} rt={:#x} {}x{} f{} cbs={} depth={:#x} draws={} depth_on={} "
-+                 "reads{}",
++                 "targets{} reads{}",
 +                 index++, p.cb0, p.cb0_w, p.cb0_h, p.cb0_fmt, p.num_cb, p.db, p.draws, p.depth_on,
-+                 tex);
++                 p.cbs_desc, tex);
 +        if (index >= 160) {
 +            LOG_INFO(Render_Vulkan, "CATONIX_PASSES cut at 160");
 +            break;
@@ -2545,11 +2703,14 @@ index 99db695..41934b9 100644
 +    }
 +    u64 cb0 = 0;
 +    u32 w = 0, h = 0, f = 0, n = 0;
++    std::string desc;
 +    for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
 +        const auto& cb = regs.color_buffers[i];
 +        if (!cb || !regs.color_target_mask.GetMask(i)) {
 +            continue;
 +        }
++        desc += fmt::format(" {:#x}:f{}/n{}", cb.Address(), static_cast<u32>(cb.GetDataFmt()),
++                            static_cast<u32>(cb.GetFixedNumberFormat()));
 +        if (n == 0) {
 +            cb0 = cb.Address();
 +            w = cb.Pitch();
@@ -2568,6 +2729,7 @@ index 99db695..41934b9 100644
 +        rec.cb0_fmt = f;
 +        rec.num_cb = n;
 +        rec.db = db;
++        rec.cbs_desc = std::move(desc);
 +        g_passes.push_back(std::move(rec));
 +    }
 +    auto& p = g_passes.back();
@@ -2626,7 +2788,7 @@ index 99db695..41934b9 100644
          return false;
      }
  
-@@ -107,6 +297,7 @@ bool Rasterizer::FilterDraw() {
+@@ -107,6 +303,7 @@ bool Rasterizer::FilterDraw() {
          // We need to detect this case and perform the copy, otherwise it will have no effect.
          LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
          DepthStencilCopy(depth_copy, stencil_copy);
@@ -2634,7 +2796,7 @@ index 99db695..41934b9 100644
          return false;
      }
  
-@@ -197,6 +388,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -197,6 +394,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      scheduler.PopPendingOperations();
  
@@ -2646,7 +2808,7 @@ index 99db695..41934b9 100644
      if (!FilterDraw()) {
          return;
      }
-@@ -204,14 +400,37 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -204,14 +406,37 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
@@ -2684,7 +2846,7 @@ index 99db695..41934b9 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -804,6 +1023,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -804,6 +1029,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                  image->binding.force_general |= image_desc.is_written;
              }
              image->binding.is_bound = 1u;
@@ -2697,7 +2859,7 @@ index 99db695..41934b9 100644
          }
  
          image_descriptor_array_sizes.push_back(num_bindings);
-@@ -1321,8 +1546,12 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -1321,8 +1552,12 @@ void Rasterizer::UpdateDepthStencilState() const {
      const auto& regs = liverpool->regs;
      auto& dynamic_state = scheduler.GetDynamicState();
  
