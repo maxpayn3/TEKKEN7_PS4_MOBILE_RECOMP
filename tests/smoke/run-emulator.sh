@@ -32,12 +32,12 @@ adb logcat -c
 ("$ADB" logcat > out/logcat.txt 2>&1 &)
 (while sleep 5; do date +%T; T=4 adb shell "cat /proc/meminfo | head -3; ps -A -o PID,RSS,PCPU,NAME | grep catonix"; free -m | sed -n 2p; T=6 adb pull /data/data/$P/files/run out/ > /dev/null 2>&1; T=6 adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null 2>&1; done > out/watch.txt 2>&1 &)
 shot() { adb exec-out screencap -p > "out/$1.png"; }
-adb shell am start -W -n $P/.MainActivity; sleep 6; shot 1-launcher
+adb shell am start -W -n $P/com.catonix.tekken7.MainActivity; sleep 6; shot 1-launcher
 adb root > /dev/null; sleep 3; adb wait-for-device
 ("$ADB" logcat >> out/logcat.txt 2>&1 &) # restarting adb as root ended the first one
 # The folder picker belongs to Android; set its result directly.
 adb shell "mkdir -p /data/data/$P/shared_prefs; echo '<?xml version=\"1.0\" encoding=\"utf-8\"?><map><string name=\"folder\">/storage/emulated/0/Games/testcard</string></map>' > /data/data/$P/shared_prefs/launcher.xml; chown -R \$(stat -c %u:%g /data/data/$P) /data/data/$P/shared_prefs; restorecon -R /data/data/$P/shared_prefs; D=/data/data/$P/files/core/shadPS4; mkdir -p \$D; echo 40 > \$D/auto_shot_every; chown -R \$(stat -c %u:%g /data/data/$P) /data/data/$P/files; restorecon -R /data/data/$P/files; am force-stop $P"
-adb shell am start -W -n $P/.MainActivity; sleep 5; shot 2-folder
+adb shell am start -W -n $P/com.catonix.tekken7.MainActivity; sleep 5; shot 2-folder
 adb shell uiautomator dump /sdcard/ui.xml > /dev/null; adb pull /sdcard/ui.xml out/ > /dev/null
 tap() { # text
     local b; b=$(python3 - "$1" <<'PY'
@@ -62,7 +62,7 @@ gone() { grep -a "surfaceDestroyed()" out/logcat.txt | wc -l; }; G0=$(gone)
 for i in 1 2 3; do adb shell am start -a android.settings.SETTINGS > /dev/null; sleep 9; [ "$(gone)" -gt "$G0" ] && break; done; shot 4-away
 echo "game surface went away: $G0 to $(gone)"
 G=$(adb shell "ps -A | grep $P:game | awk '{print \$2}'"); echo "game process while away: $G"
-adb shell am start --activity-reorder-to-front -n $P/.GameActivity > /dev/null 2>&1 || adb shell input keyevent APP_SWITCH; sleep 15; shot 5-back-in-game
+adb shell am start --activity-reorder-to-front -n $P/com.catonix.tekken7.GameActivity > /dev/null 2>&1 || adb shell input keyevent APP_SWITCH; sleep 15; shot 5-back-in-game
 echo "game process after coming back: $(adb shell "ps -A | grep $P:game | awk '{print \$2}'")"
 adb shell input keyevent BACK; sleep 3; shot 6-close-question
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
@@ -71,4 +71,5 @@ adb pull /data/data/$P/files/core/shadPS4/screenshots out/ > /dev/null 2>&1; adb
 for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
 grep -h CATONIX_PERF -r out/log | tail -5
 grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
+[ -s out/status.txt ] || { echo "no run status: the game never started"; exit 1; }
 exit 0
