@@ -2373,19 +2373,21 @@ index afcd3d8..e1e0db3 100644
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..eaa9437 100644
+index 99db695..41934b9 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,10 @@
  // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
  // SPDX-License-Identifier: GPL-2.0-or-later
  
++#include <vector>
++#include <string>
 +#include <cstdlib>
 +#include <chrono>
  #include "common/debug.h"
  #include "core/emulator_settings.h"
  #include "core/memory.h"
-@@ -66,27 +68,82 @@ void Rasterizer::CpSync() {
+@@ -66,27 +70,213 @@ void Rasterizer::CpSync() {
                             vk::DependencyFlagBits::eByRegion, ib_barrier, {}, {});
  }
  
@@ -2434,6 +2436,137 @@ index 99db695..eaa9437 100644
 +    st = CatonixDrawStats{};
 +    st.last = now;
 +}
++
++// Every 20 s, records the next 1500 draws as a list of render passes: what each pass
++// draws into and which textures it reads. This shows whether the 3D scene's picture is
++// ever read by the passes that draw into the screen buffer.
++struct CatonixTexRec {
++    u64 addr;
++    u32 w, h, fmt;
++    bool gpu_written;
++};
++struct CatonixPassRec {
++    u64 cb0 = 0;
++    u32 cb0_w = 0, cb0_h = 0, cb0_fmt = 0, num_cb = 0;
++    u64 db = 0;
++    u32 draws = 0, depth_on = 0;
++    std::vector<CatonixTexRec> tex;
++};
++std::vector<CatonixPassRec> g_passes;
++std::vector<CatonixTexRec> g_pending_tex;
++bool g_pass_recording = false;
++u32 g_pass_draws = 0;
++std::chrono::steady_clock::time_point g_pass_last = std::chrono::steady_clock::now();
++
++void CatonixPassArm() {
++    if (g_pass_recording) {
++        return;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - g_pass_last >= std::chrono::seconds(20)) {
++        g_pass_recording = true;
++        g_pass_draws = 0;
++        g_passes.clear();
++    }
++}
++
++void CatonixPassNoteTexture(const AmdGpu::Image& tsharp, bool gpu_written) {
++    if (!g_pass_recording) {
++        return;
++    }
++    const u64 addr = tsharp.Address();
++    for (const auto& t : g_pending_tex) {
++        if (t.addr == addr) {
++            return;
++        }
++    }
++    if (g_pending_tex.size() < 6) {
++        g_pending_tex.push_back({addr, static_cast<u32>(tsharp.width) + 1,
++                                 static_cast<u32>(tsharp.height) + 1,
++                                 static_cast<u32>(tsharp.GetDataFmt()), gpu_written});
++    }
++}
++
++void CatonixPassDump() {
++    LOG_INFO(Render_Vulkan, "CATONIX_PASSES begin passes={} draws={}", g_passes.size(),
++             g_pass_draws);
++    u32 index = 0;
++    for (const auto& p : g_passes) {
++        std::string tex;
++        for (const auto& t : p.tex) {
++            tex += fmt::format(" {:#x}:{}x{}:f{}:{}", t.addr, t.w, t.h, t.fmt,
++                               t.gpu_written ? "gpu" : "cpu");
++        }
++        LOG_INFO(Render_Vulkan,
++                 "CATONIX_PASS {} rt={:#x} {}x{} f{} cbs={} depth={:#x} draws={} depth_on={} "
++                 "reads{}",
++                 index++, p.cb0, p.cb0_w, p.cb0_h, p.cb0_fmt, p.num_cb, p.db, p.draws, p.depth_on,
++                 tex);
++        if (index >= 160) {
++            LOG_INFO(Render_Vulkan, "CATONIX_PASSES cut at 160");
++            break;
++        }
++    }
++    LOG_INFO(Render_Vulkan, "CATONIX_PASSES end");
++    g_passes.clear();
++    g_pass_recording = false;
++    g_pass_last = std::chrono::steady_clock::now();
++}
++
++void CatonixPassNoteDraw(const AmdGpu::Regs& regs) {
++    if (!g_pass_recording) {
++        g_pending_tex.clear();
++        return;
++    }
++    u64 cb0 = 0;
++    u32 w = 0, h = 0, f = 0, n = 0;
++    for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
++        const auto& cb = regs.color_buffers[i];
++        if (!cb || !regs.color_target_mask.GetMask(i)) {
++            continue;
++        }
++        if (n == 0) {
++            cb0 = cb.Address();
++            w = cb.Pitch();
++            h = cb.Height();
++            f = static_cast<u32>(cb.GetDataFmt());
++        }
++        ++n;
++    }
++    const u64 db = regs.depth_buffer.DepthValid() ? regs.depth_buffer.DepthAddress() : 0;
++    if (g_passes.empty() || g_passes.back().cb0 != cb0 || g_passes.back().db != db ||
++        g_passes.back().num_cb != n) {
++        CatonixPassRec rec;
++        rec.cb0 = cb0;
++        rec.cb0_w = w;
++        rec.cb0_h = h;
++        rec.cb0_fmt = f;
++        rec.num_cb = n;
++        rec.db = db;
++        g_passes.push_back(std::move(rec));
++    }
++    auto& p = g_passes.back();
++    ++p.draws;
++    if (regs.depth_control.depth_enable && db != 0) {
++        ++p.depth_on;
++    }
++    for (const auto& t : g_pending_tex) {
++        bool seen = false;
++        for (const auto& o : p.tex) {
++            if (o.addr == t.addr) {
++                seen = true;
++                break;
++            }
++        }
++        if (!seen && p.tex.size() < 6) {
++            p.tex.push_back(t);
++        }
++    }
++    g_pending_tex.clear();
++    if (++g_pass_draws >= 1500) {
++        CatonixPassDump();
++    }
++}
 +} // namespace
 +#define CATONIX_DRAW_STAT(field) (++g_draw_stats.field)
 +#else
@@ -2468,7 +2601,7 @@ index 99db695..eaa9437 100644
          return false;
      }
  
-@@ -107,6 +164,7 @@ bool Rasterizer::FilterDraw() {
+@@ -107,6 +297,7 @@ bool Rasterizer::FilterDraw() {
          // We need to detect this case and perform the copy, otherwise it will have no effect.
          LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
          DepthStencilCopy(depth_copy, stencil_copy);
@@ -2476,18 +2609,19 @@ index 99db695..eaa9437 100644
          return false;
      }
  
-@@ -197,6 +255,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -197,6 +388,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      scheduler.PopPendingOperations();
  
 +#ifdef ENABLE_CATONIX_ANDROID
 +    CatonixReportDraws();
++    CatonixPassArm();
 +#endif
 +    CATONIX_DRAW_STAT(calls);
      if (!FilterDraw()) {
          return;
      }
-@@ -204,14 +266,36 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -204,14 +400,37 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
@@ -2502,6 +2636,7 @@ index 99db695..eaa9437 100644
      }
      const auto state = BeginRendering(pipeline);
 +#ifdef ENABLE_CATONIX_ANDROID
++    CatonixPassNoteDraw(regs);
 +    {
 +        auto& st = g_draw_stats;
 +        ++st.drawn;
@@ -2524,7 +2659,20 @@ index 99db695..eaa9437 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -1321,8 +1405,12 @@ void Rasterizer::UpdateDepthStencilState() const {
+@@ -804,6 +1023,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+                 image->binding.force_general |= image_desc.is_written;
+             }
+             image->binding.is_bound = 1u;
++#ifdef ENABLE_CATONIX_ANDROID
++            if (i == 0) {
++                CatonixPassNoteTexture(
++                    tsharp, True(image->flags & VideoCore::ImageFlagBits::GpuModified));
++            }
++#endif
+         }
+ 
+         image_descriptor_array_sizes.push_back(num_bindings);
+@@ -1321,8 +1546,12 @@ void Rasterizer::UpdateDepthStencilState() const {
      const auto& regs = liverpool->regs;
      auto& dynamic_state = scheduler.GetDynamicState();
  
