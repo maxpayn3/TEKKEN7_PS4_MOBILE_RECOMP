@@ -803,7 +803,7 @@ index 199f1ac..5285ecf 100644
                   sceNpMatching2Initialize);
      LIB_FUNCTION("Mqp3lJ+sjy4", "libSceNpMatching2", 1, "libSceNpMatching2",
 diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
-index df6df10..244bd0e 100644
+index df6df10..bf95ced 100644
 --- a/src/core/libraries/videoout/driver.cpp
 +++ b/src/core/libraries/videoout/driver.cpp
 @@ -16,6 +16,9 @@
@@ -832,6 +832,19 @@ index df6df10..244bd0e 100644
      if (present_traces.load(std::memory_order_relaxed) <= 32) {
          LOG_INFO(Lib_VideoOut, "BACHATA_FLIP_TRACE stage=present_returned index={} arg={}",
                   req.index, req.flip_arg);
+@@ -312,7 +323,11 @@ void VideoOutDriver::Flip(const Request& req) {
+ }
+ 
+ void VideoOutDriver::DrawBlankFrame() {
+-    const auto empty_frame = presenter->PrepareBlankFrame(false);
++    // This runs on the present thread. The draw scheduler belongs to the GPU thread,
++    // which records the game's frames into it, so recording blank frames there from
++    // this thread corrupted its command buffer when the game's first frames began
++    // (Soulcalibur VI: crash in vkCmdPipelineBarrier2 on the present thread).
++    const auto empty_frame = presenter->PrepareBlankFrame(true);
+     if (empty_frame) {
+         presenter->Present(empty_frame);
+     }
 diff --git a/src/core/signals.cpp b/src/core/signals.cpp
 index 7d14259..44f4673 100644
 --- a/src/core/signals.cpp
