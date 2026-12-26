@@ -1,0 +1,4 @@
+Soulcalibur6_CATONIX_0.1_b49.apk
+Soulcalibur6_CATONIX_0.1_b49.apk.idsig
+caae1cc5d30642105e913928b101f0e28f5b0b87
+de84cdc964f4eaf587b8da73f59e0df78bd5d6e4fc9acba2dd145ba13e3b9c8b  Soulcalibur6_CATONIX_test.apk
