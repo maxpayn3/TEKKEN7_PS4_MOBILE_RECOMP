@@ -47,14 +47,22 @@ m=re.search(r'text="'+re.escape(sys.argv[1])+r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\
 print((int(m[1])+int(m[3]))//2,(int(m[2])+int(m[4]))//2) if m else print("")
 PY
 ); [ -n "$b" ] && adb shell input tap $b || echo "no button $1"; }
-# The busy emulator may put its own "System UI isn't responding" box on top: choose Wait and go on.
-for i in 1 2 3 4 5 6 7 8; do
-    adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1; adb pull /sdcard/ui.xml out/ > /dev/null 2>&1
-    if grep -q 'text="Wait"' out/ui.xml; then tap Wait
-    elif grep -q 'text="PLAY"' out/ui.xml; then tap PLAY
-    fi
-    sleep 5; adb shell "ps -A | grep -q $P:game" && break
-done
+dump() { rm -f out/ui.xml; adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1; adb pull /sdcard/ui.xml out/ > /dev/null 2>&1; touch out/ui.xml; }
+# Presses PLAY until the game's process is there. The busy emulator may put its own "System UI isn't
+# responding" box on top: choose Wait and go on.
+play() {
+    local i
+    for i in 1 2 3 4 5 6 7 8; do
+        dump
+        if grep -q 'text="Wait"' out/ui.xml; then tap Wait
+        elif grep -q 'text="PLAY"' out/ui.xml; then tap PLAY
+        else adb shell input swipe 540 1700 540 700 300
+        fi
+        sleep 5; adb shell "ps -A | grep -q $P:game" && return 0
+    done
+    echo "the game's process never came"; return 1
+}
+play
 for i in 1 2 3 4 5 6; do sleep 10; kill -0 $EMU 2>/dev/null || break; shot "3-game-$i"; done
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
@@ -70,5 +78,6 @@ adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/
 adb pull /data/data/$P/files/core/shadPS4/screenshots out/ > /dev/null 2>&1; adb pull /data/anr out/ > /dev/null 2>&1; adb pull /data/tombstones out/ > /dev/null 2>&1
 for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
 grep -h CATONIX_PERF -r out/log | tail -5
+source tests/smoke/drives.sh
 grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
-exit 0
+exit $FAILED

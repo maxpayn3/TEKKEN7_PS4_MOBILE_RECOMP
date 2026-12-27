@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.Intent;
+import android.content.UriPermission;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -12,6 +13,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -45,7 +47,9 @@ public final class MainActivity extends Activity {
     private TextView game, lastRun;
     private Button play;
     private Spinner driverBox;
-    private GameCheck check;
+    private GameSource source;
+    private int search; // the newest look at the game folder; answers to older ones are dropped
+    private boolean starting;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -90,6 +94,11 @@ public final class MainActivity extends Activity {
         test.addView(toggle("Touch controls", prefs.touch(), prefs::touch));
         test.addView(toggle("Fast CPU mode (quicker, may crash)", prefs.fastCpu(), prefs::fastCpu));
 
+        test.addView(toggle("Test: read the drive through Android's file access (slower)", prefs.testPicker(), on -> {
+            prefs.testPicker(on);
+            refresh();
+        }));
+
         play = button("PLAY", true, v -> start());
         page.addView(play);
 
@@ -113,20 +122,34 @@ public final class MainActivity extends Activity {
     }
 
     private void refresh() {
-        String path = prefs.gameFolder();
-        if (path.isEmpty()) {
-            check = null;
-            game.setText("Pick the folder that holds eboot.bin.");
+        source = null;
+        int mine = ++search;
+        if (prefs.gameFolder().isEmpty() && prefs.gameTree().isEmpty()) {
+            game.setText("Pick the folder that holds eboot.bin. It can be in phone storage, on an SD card or on a "
+                    + "USB pendrive.");
         } else if (!Environment.isExternalStorageManager()) {
-            check = null;
             game.setText("File access is off. Tap Pick folder and allow it.");
         } else {
-            check = GameCheck.inspect(new File(path));
-            game.setText(check.describe());
+            game.setText("Looking at the game folder…");
+            new Thread(() -> {
+                GameSource found = GameSource.find(this, prefs);
+                runOnUiThread(() -> {
+                    if (mine == search && !isDestroyed()) show(found);
+                });
+            }, "look").start();
         }
-        play.setAlpha(check != null && check.canStart() ? 1f : 0.45f);
+        play.setAlpha(0.45f);
         refreshDrivers();
         lastRun.setText(describeLastRun());
+    }
+
+    private void show(GameSource found) {
+        source = found;
+        prefs.sourceNote(found.way + (found.tried.isEmpty() ? "" : " (" + found.tried + ")") + ", check "
+                + found.check.problem);
+        String where = found.label();
+        game.setText(found.check.describe() + (where.isEmpty() ? "" : "\n" + where));
+        play.setAlpha(found.check.canStart() ? 1f : 0.45f);
     }
 
     private void refreshDrivers() {
@@ -172,13 +195,7 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request == PICK_FOLDER) {
-            String path = StoragePath.of(DocumentsContract.getTreeDocumentId(data.getData()));
-            if (path == null) {
-                toast("Pick a folder in the phone's storage or on an SD card.");
-                return;
-            }
-            prefs.gameFolder(path);
-            refresh();
+            pickedFolder(data);
         } else if (request == PICK_DRIVER) {
             try (InputStream in = getContentResolver().openInputStream(data.getData())) {
                 if (in == null) throw new IOException("the file could not be opened");
@@ -192,11 +209,32 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void pickedFolder(Intent data) {
+        Uri tree = data.getData();
+        try {
+            for (UriPermission old : getContentResolver().getPersistedUriPermissions()) {
+                if (!old.getUri().equals(tree)) {
+                    getContentResolver().releasePersistableUriPermission(old.getUri(),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                }
+            }
+            getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            // A real path still works without it.
+            Log.w("CATONIX", "the folder's permission could not be kept");
+        }
+        prefs.gameTree(tree.toString());
+        prefs.gameFolder("");
+        refresh();
+    }
+
     // --- playing ---------------------------------------------------------------------------------
 
     private void start() {
-        if (check == null || !check.canStart()) {
-            toast(check == null ? "Pick your game folder first." : check.describe());
+        if (starting) return;
+        GameSource from = source;
+        if (from == null || !from.check.canStart()) {
+            toast(from == null ? "Pick your game folder first." : from.check.describe());
             return;
         }
         File run = Prefs.runDir(this);
@@ -211,8 +249,35 @@ public final class MainActivity extends Activity {
             toast("Settings could not be saved: " + e.getMessage());
             return;
         }
-        prefs.gameFolder(check.root.getPath());
-        startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.EXTRA_ROOT, check.root.getPath()));
+        Intent go = new Intent(this, GameActivity.class).putExtra(GameActivity.EXTRA_SOURCE, from.way.name());
+        if (from.way != GameSource.Way.USB_PICKER) {
+            startActivity(go.putExtra(GameActivity.EXTRA_ROOT, from.check.root.getPath()));
+            return;
+        }
+        String tree = prefs.gameTree();
+        File mirror = Prefs.mirrorDir(this);
+        starting = true;
+        play.setText("Reading the drive…");
+        new Thread(() -> {
+            String problem = null;
+            try {
+                new PickedTree(this, Uri.parse(tree)).mirror(from.check.inside, mirror, Prefs.mirrorIndex(this));
+            } catch (IOException e) {
+                problem = e.getMessage();
+            }
+            String failed = problem;
+            runOnUiThread(() -> {
+                starting = false;
+                play.setText("PLAY");
+                if (isDestroyed()) return;
+                if (failed != null) {
+                    toast("The drive can't be read: " + failed);
+                    return;
+                }
+                startActivity(go.putExtra(GameActivity.EXTRA_ROOT, mirror.getPath())
+                        .putExtra(GameActivity.EXTRA_TREE, tree));
+            });
+        }, "read drive").start();
     }
 
     /** What really happened, from the core's own status lines and Android's record of the process. */

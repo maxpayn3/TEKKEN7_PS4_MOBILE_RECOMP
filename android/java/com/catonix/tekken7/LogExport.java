@@ -9,6 +9,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import java.io.BufferedReader;
 import java.io.File;
@@ -47,7 +48,7 @@ final class LogExport {
         if (uri == null) throw new IOException("Download is not available");
         try (OutputStream out = resolver.openOutputStream(uri);
              ZipOutputStream zip = new ZipOutputStream(out)) {
-            Scrubber scrub = new Scrubber(new Prefs(c).gameFolder());
+            Scrubber scrub = new Scrubber(gameNames(new Prefs(c)));
             add(zip, "device.txt", device(c));
             add(zip, "how_it_ended.txt", exits(c));
             addFile(zip, scrub, "status.txt", Prefs.statusFile(c));
@@ -67,16 +68,30 @@ final class LogExport {
 
     /** Removes the game folder's own path and any other shared-storage path from a text. */
     static final class Scrubber {
-        private final String folder;
+        private final List<String> folders;
 
-        Scrubber(String folder) {
-            this.folder = folder == null ? "" : folder;
+        Scrubber(List<String> folders) {
+            this.folders = folders;
         }
 
         String clean(String text) {
-            String s = folder.length() > 1 ? text.replace(folder, "<game>") : text;
-            return s.replaceAll("/(?:storage|sdcard|mnt/user)/[^\\s\"',)\\]]*", "<storage>");
+            String s = text;
+            for (String folder : folders) if (folder.length() > 1) s = s.replace(folder, "<game>");
+            return s.replaceAll("content://[^\\s\"',)\\]]*", "<document>")
+                    .replaceAll("/(?:storage|sdcard|mnt/user|mnt/media_rw)/[^\\s\"',)\\]]*", "<storage>");
         }
+    }
+
+    /** Everything the game folder may be called in a log. */
+    private static List<String> gameNames(Prefs p) {
+        List<String> names = new java.util.ArrayList<>();
+        names.add(p.gameFolder());
+        if (!p.gameTree().isEmpty()) {
+            String id = DocumentsContract.getTreeDocumentId(Uri.parse(p.gameTree()));
+            names.addAll(StoragePath.of(id));
+            names.add(id);
+        }
+        return names;
     }
 
     private static void add(ZipOutputStream zip, String name, String text) throws IOException {
@@ -112,6 +127,7 @@ final class LogExport {
                 + "\nram: " + (m.totalMem >> 20) + " MB, free now " + (m.availMem >> 20) + " MB"
                 + "\ndriver: " + (p.driver().isEmpty() ? "phone's own" : p.driver())
                 + "\nresolution: " + Prefs.RESOLUTIONS[p.resolution()]
+                + "\ngame folder: " + (p.sourceNote().isEmpty() ? "not picked" : p.sourceNote())
                 + "\nfast cpu: " + p.fastCpu() + "\n";
     }
 

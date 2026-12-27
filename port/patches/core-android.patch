@@ -156,6 +156,136 @@ index e96132b..91e0704 100644
      Common::Singleton<Core::Emulator>::Instance()->Shutdown();
      Crash();
  }
+diff --git a/src/common/io_file.cpp b/src/common/io_file.cpp
+index 249d0e0..7016e77 100644
+--- a/src/common/io_file.cpp
++++ b/src/common/io_file.cpp
+@@ -139,8 +139,30 @@ namespace {
+     }
+ }
+ 
++// Set once at start-up, before any other thread exists.
++std::string host_root;
++HostOpener host_opener = nullptr;
++ReadErrorHandler read_error_handler = nullptr;
++
+ } // Anonymous namespace
+ 
++void SetHostOpener(const fs::path& root, HostOpener opener) {
++    host_root = root.lexically_normal().string();
++    while (host_root.ends_with('/')) {
++        host_root.pop_back();
++    }
++    host_root.push_back('/');
++    host_opener = opener;
++}
++
++bool IsHostOpened(const fs::path& path) {
++    return host_opener != nullptr && path.lexically_normal().string().starts_with(host_root);
++}
++
++void SetReadErrorHandler(ReadErrorHandler handler) {
++    read_error_handler = handler;
++}
++
+ IOFile::IOFile() = default;
+ 
+ IOFile::IOFile(const std::string& path, FileAccessMode mode, FileType type, FileShareFlag flag) {
+@@ -192,8 +214,15 @@ int IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, FileS
+         result = _wfopen_s(&file, path.c_str(), AccessModeToWStr(mode, type));
+     }
+ #else
+-    file = std::fopen(path.c_str(), AccessModeToStr(mode, type));
+-    result = errno;
++    if (mode == FileAccessMode::Read && IsHostOpened(path)) {
++        const int fd =
++            host_opener(path.lexically_normal().string().substr(host_root.size()).c_str());
++        file = fd >= 0 ? fdopen(fd, AccessModeToStr(mode, type)) : nullptr;
++        result = file != nullptr ? 0 : (fd < 0 ? -fd : errno);
++    } else {
++        file = std::fopen(path.c_str(), AccessModeToStr(mode, type));
++        result = errno;
++    }
+ #endif
+ 
+     if (!IsOpen()) {
+@@ -229,6 +258,18 @@ void IOFile::Close() {
+ #endif
+ }
+ 
++void IOFile::CheckReadError() const {
++    if (file == nullptr || std::ferror(file) == 0) {
++        return;
++    }
++    const int error = errno;
++    // The next read gets a fresh try.
++    std::clearerr(file);
++    if (read_error_handler != nullptr) {
++        read_error_handler(error);
++    }
++}
++
+ void IOFile::Unlink() {
+     if (!IsOpen()) {
+         return;
+diff --git a/src/common/io_file.h b/src/common/io_file.h
+index d4e4b2e..2fec226 100644
+--- a/src/common/io_file.h
++++ b/src/common/io_file.h
+@@ -168,7 +168,11 @@ public:
+ 
+     template <typename T>
+     size_t ReadRaw(void* data, size_t size) const {
+-        return std::fread(data, sizeof(T), size, file);
++        const size_t done = std::fread(data, sizeof(T), size, file);
++        if (done != size) [[unlikely]] {
++            CheckReadError();
++        }
++        return done;
+     }
+ 
+     template <typename T>
+@@ -191,7 +195,11 @@ public:
+             return false;
+         }
+ 
+-        return std::fread(&object, sizeof(T), 1, file) == 1;
++        if (std::fread(&object, sizeof(T), 1, file) != 1) [[unlikely]] {
++            CheckReadError();
++            return false;
++        }
++        return true;
+     }
+ 
+     template <typename T>
+@@ -226,6 +234,9 @@ public:
+     std::FILE* file = nullptr;
+ 
+ private:
++    /// Tells the read error handler when a short read was an error and not the end of the file.
++    void CheckReadError() const;
++
+     std::filesystem::path file_path;
+     FileAccessMode file_access_mode{};
+     FileType file_type{};
+@@ -233,6 +244,17 @@ private:
+     uintptr_t file_mapping = 0;
+ };
+ 
++/// Files below `root` are opened by the host app instead of by path. `root` then holds stand-ins with
++/// the right names and sizes, so everything but opening works on it as on a normal folder. The opener
++/// gets the path relative to `root` and returns a file descriptor, or a negative errno.
++using HostOpener = int (*)(const char* relative_path);
++void SetHostOpener(const std::filesystem::path& root, HostOpener opener);
++bool IsHostOpened(const std::filesystem::path& path);
++
++/// Called with errno when reading a file fails, for example because the drive was pulled out.
++using ReadErrorHandler = void (*)(int error);
++void SetReadErrorHandler(ReadErrorHandler handler);
++
+ u64 GetDirectorySize(const std::filesystem::path& path);
+ 
+ } // namespace Common::FS
 diff --git a/src/common/logging/log.cpp b/src/common/logging/log.cpp
 index a50090f..69b8ece 100644
 --- a/src/common/logging/log.cpp
@@ -306,6 +436,121 @@ index 2271f97..52294fc 100644
        FexBlockTraceCount.store(0, std::memory_order_relaxed);
        LogMan::Msg::InstallHandler(FexMessageHandler);
      }
+diff --git a/src/core/libraries/avplayer/avplayer_file_streamer.cpp b/src/core/libraries/avplayer/avplayer_file_streamer.cpp
+index 976de45..67e3b0f 100644
+--- a/src/core/libraries/avplayer/avplayer_file_streamer.cpp
++++ b/src/core/libraries/avplayer/avplayer_file_streamer.cpp
+@@ -98,4 +98,46 @@ s64 AvPlayerFileStreamer::Seek(void* opaque, s64 offset, int whence) {
+     return -1;
+ }
+ 
++AvPlayerHostFileStreamer::AvPlayerHostFileStreamer(const std::filesystem::path& host_path)
++    : m_file(host_path, Common::FS::FileAccessMode::Read) {}
++
++AvPlayerHostFileStreamer::~AvPlayerHostFileStreamer() {
++    if (m_avio_context != nullptr) {
++        av_freep(&m_avio_context->buffer);
++        avio_context_free(&m_avio_context);
++    }
++}
++
++bool AvPlayerHostFileStreamer::Init(std::string_view) {
++    if (!m_file.IsOpen()) {
++        return false;
++    }
++    const auto avio_buffer = reinterpret_cast<u8*>(av_malloc(AVPLAYER_AVIO_BUFFER_SIZE));
++    m_avio_context = avio_alloc_context(avio_buffer, AVPLAYER_AVIO_BUFFER_SIZE, 0, this,
++                                        &AvPlayerHostFileStreamer::ReadPacket, nullptr,
++                                        &AvPlayerHostFileStreamer::Seek);
++    return m_avio_context != nullptr;
++}
++
++void AvPlayerHostFileStreamer::Reset() {
++    m_file.Seek(0);
++}
++
++s32 AvPlayerHostFileStreamer::ReadPacket(void* opaque, u8* buffer, s32 size) {
++    const auto self = reinterpret_cast<AvPlayerHostFileStreamer*>(opaque);
++    const auto done = self->m_file.ReadRaw<u8>(buffer, size);
++    return done == 0 ? AVERROR_EOF : static_cast<s32>(done);
++}
++
++s64 AvPlayerHostFileStreamer::Seek(void* opaque, s64 offset, int whence) {
++    const auto self = reinterpret_cast<AvPlayerHostFileStreamer*>(opaque);
++    if (whence & AVSEEK_SIZE) {
++        return self->m_file.GetSize();
++    }
++    const auto origin = whence == SEEK_CUR   ? Common::FS::SeekOrigin::CurrentPosition
++                        : whence == SEEK_END ? Common::FS::SeekOrigin::End
++                                             : Common::FS::SeekOrigin::SetOrigin;
++    return self->m_file.Seek(offset, origin) ? self->m_file.Tell() : -1;
++}
++
+ } // namespace Libraries::AvPlayer
+diff --git a/src/core/libraries/avplayer/avplayer_file_streamer.h b/src/core/libraries/avplayer/avplayer_file_streamer.h
+index 8e9b6bf..549a8c2 100644
+--- a/src/core/libraries/avplayer/avplayer_file_streamer.h
++++ b/src/core/libraries/avplayer/avplayer_file_streamer.h
+@@ -3,7 +3,9 @@
+ 
+ #pragma once
+ 
++#include <filesystem>
+ #include <string_view>
++#include "common/io_file.h"
+ #include "core/libraries/avplayer/avplayer.h"
+ #include "core/libraries/avplayer/avplayer_data_streamer.h"
+ 
+@@ -35,4 +37,25 @@ private:
+     AVIOContext* m_avio_context{};
+ };
+ 
++/// Plays a file that only the host app can open.
++class AvPlayerHostFileStreamer : public IDataStreamer {
++public:
++    explicit AvPlayerHostFileStreamer(const std::filesystem::path& host_path);
++    ~AvPlayerHostFileStreamer();
++
++    bool Init(std::string_view path) override;
++    void Reset() override;
++
++    AVIOContext* GetContext() override {
++        return m_avio_context;
++    }
++
++private:
++    static s32 ReadPacket(void* opaque, u8* buffer, s32 size);
++    static s64 Seek(void* opaque, s64 offset, int whence);
++
++    Common::FS::IOFile m_file;
++    AVIOContext* m_avio_context{};
++};
++
+ } // namespace Libraries::AvPlayer
+diff --git a/src/core/libraries/avplayer/avplayer_source.cpp b/src/core/libraries/avplayer/avplayer_source.cpp
+index b204dff..c2c12b2 100644
+--- a/src/core/libraries/avplayer/avplayer_source.cpp
++++ b/src/core/libraries/avplayer/avplayer_source.cpp
+@@ -56,7 +56,18 @@ bool AvPlayerSource::Init(const AvPlayerInitData& init_data, std::string_view pa
+     } else {
+         const auto mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
+         const auto filepath = mnt->GetHostPath(path);
+-        if (AVPLAYER_IS_ERROR(
++        if (Common::FS::IsHostOpened(filepath)) {
++            m_up_data_streamer = std::make_unique<AvPlayerHostFileStreamer>(filepath);
++            if (!m_up_data_streamer->Init(path)) {
++                LOG_ERROR(Lib_AvPlayer, "The host app could not open {}", path);
++                avformat_free_context(context);
++                return false;
++            }
++            context->pb = m_up_data_streamer->GetContext();
++            if (AVPLAYER_IS_ERROR(avformat_open_input(&context, nullptr, nullptr, nullptr))) {
++                return false;
++            }
++        } else if (AVPLAYER_IS_ERROR(
+                 avformat_open_input(&context, filepath.string().c_str(), nullptr, nullptr))) {
+             LOG_ERROR(Lib_AvPlayer, "avformat_open_input failed for {}", filepath.string());
+             return false;
 diff --git a/src/core/libraries/kernel/kernel.cpp b/src/core/libraries/kernel/kernel.cpp
 index e819b8f..76e0182 100644
 --- a/src/core/libraries/kernel/kernel.cpp
@@ -477,7 +722,7 @@ index fcaab28..682901d 100644
  #else
                  TransferOption user_choice = AskMigrationOption();
 diff --git a/src/emulator.cpp b/src/emulator.cpp
-index 6266e48..c93d15a 100644
+index 6266e48..792c578 100644
 --- a/src/emulator.cpp
 +++ b/src/emulator.cpp
 @@ -10,6 +10,9 @@
@@ -490,7 +735,22 @@ index 6266e48..c93d15a 100644
  #include "common/debug.h"
  #include "common/logging/log.h"
  #include "common/thread.h"
-@@ -386,11 +389,11 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+@@ -222,7 +225,13 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+     // Certain games may use /hostapp as well such as CUSA001100
+     mnt->Mount(game_folder, "/hostapp", true);
+ 
+-    const auto param_sfo_path = mnt->GetHostPath("/app0/sce_sys/param.sfo");
++    auto param_sfo_path = mnt->GetHostPath("/app0/sce_sys/param.sfo");
++#ifdef ENABLE_CATONIX_ANDROID
++    // Some copies keep it next to eboot.bin.
++    if (!std::filesystem::exists(param_sfo_path)) {
++        param_sfo_path = mnt->GetHostPath("/app0/param.sfo");
++    }
++#endif
+     const auto param_sfo_exists = std::filesystem::exists(param_sfo_path);
+ 
+     // Load param.sfo details if it exists
+@@ -386,11 +395,11 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
      Common::Singleton<FileSys::HandleTable>::Instance()->CreateStdHandles();
  
      // Initialize components
@@ -504,7 +764,7 @@ index 6266e48..c93d15a 100644
      linker = Common::Singleton<Core::Linker>::Instance();
  #endif
  
-@@ -438,7 +441,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
+@@ -438,7 +447,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
      std::filesystem::path icon_path = mnt->GetHostPath("/app0/sce_sys/icon0.png");
      window->SetIcon(icon_path);
  
@@ -513,7 +773,7 @@ index 6266e48..c93d15a 100644
      memory = Core::Memory::Instance();
      linker = Common::Singleton<Core::Linker>::Instance();
  #endif
-@@ -603,7 +606,12 @@ void Emulator::Restart(std::filesystem::path eboot_path,
+@@ -603,7 +612,12 @@ void Emulator::Restart(std::filesystem::path eboot_path,
              std::this_thread::sleep_for(std::chrono::minutes(1));
          }
      }
@@ -528,7 +788,7 @@ index 6266e48..c93d15a 100644
      // Emulator executable
      cmdline += "\"";
 diff --git a/src/main.cpp b/src/main.cpp
-index 13733ed..11e218b 100644
+index 13733ed..dd2a15b 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
 @@ -10,6 +10,10 @@
@@ -542,18 +802,19 @@ index 13733ed..11e218b 100644
  
  #include "common/arch.h"
  #include "common/key_manager.h"
-@@ -185,6 +189,10 @@ static void InstallBachataSigsysTrap() {
+@@ -185,6 +189,11 @@ static void InstallBachataSigsysTrap() {
  
  int main(int argc, char* argv[]) {
      InstallBachataSigsysTrap();
 +#ifdef ENABLE_CATONIX_ANDROID
 +    Platform::Catonix::RedirectStdio();
 +    Platform::Catonix::ReportStage("STARTING");
++    Platform::Catonix::OpenGameSource();
 +#endif
  #ifdef _WIN32
      SetConsoleOutputCP(CP_UTF8);
  #endif
-@@ -461,6 +469,18 @@ int main(int argc, char* argv[]) {
+@@ -461,6 +470,18 @@ int main(int argc, char* argv[]) {
          }
      }
  
@@ -572,7 +833,7 @@ index 13733ed..11e218b 100644
  #ifdef ENABLE_BACHATA_RUNTIME
      Core::Loader::Elf executable;
      executable.Open(ebootPath);
-@@ -524,6 +544,15 @@ int main(int argc, char* argv[]) {
+@@ -524,6 +545,15 @@ int main(int argc, char* argv[]) {
      emulator->onRuntimeStopped = [&runtime_client](int exit_code) {
          runtime_client.SendStopped(exit_code);
      };
@@ -590,28 +851,35 @@ index 13733ed..11e218b 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..743fa80
+index 0000000..167d256
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,265 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <algorithm>
++#include <atomic>
 +#include <chrono>
++#include <condition_variable>
 +#include <cstdio>
 +#include <cstdlib>
++#include <cstring>
 +#include <mutex>
 +#include <string>
++#include <thread>
 +#include <dlfcn.h>
 +#include <fcntl.h>
++#include <jni.h>
 +#include <pthread.h>
 +#include <unistd.h>
 +
 +#include <adrenotools/driver.h>
 +#include <android/log.h>
 +#include <android/thermal.h>
++#include <SDL3/SDL_system.h>
 +
++#include "common/io_file.h"
 +#include "common/logging/log.h"
 +#include "common/types.h"
 +#include "platform/catonix/catonix_android.h"
@@ -664,7 +932,86 @@ index 0000000..743fa80
 +    close(fd);
 +}
 +
++/// Asks GameActivity to open a game file. The call into Java always comes from this one thread,
++/// because the threads of the game run on stacks that Java does not accept.
++class AppFileOpener {
++public:
++    void Start() {
++        std::thread{[this] { Serve(); }}.detach();
++    }
++
++    int Open(const char* relative_path) {
++        std::scoped_lock turn{callers};
++        std::unique_lock lock{mutex};
++        path = relative_path;
++        waiting = true;
++        changed.notify_all();
++        changed.wait(lock, [this] { return !waiting; });
++        return result;
++    }
++
++private:
++    void Serve() {
++        auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
++        const jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
++        const jclass type = env->GetObjectClass(activity);
++        const jmethodID open_file =
++            env->GetMethodID(type, "openGameFile", "(Ljava/lang/String;)I");
++        std::unique_lock lock{mutex};
++        while (true) {
++            changed.wait(lock, [this] { return waiting; });
++            const jstring name = env->NewStringUTF(path.c_str());
++            result = name != nullptr ? env->CallIntMethod(activity, open_file, name) : -ENOMEM;
++            if (env->ExceptionCheck()) {
++                env->ExceptionClear();
++                result = -EIO;
++            }
++            env->DeleteLocalRef(name);
++            waiting = false;
++            changed.notify_all();
++        }
++    }
++
++    std::mutex callers;
++    std::mutex mutex;
++    std::condition_variable changed;
++    std::string path;
++    bool waiting = false;
++    int result = -1;
++};
++
++int OpenThroughApp(const char* relative_path) {
++    static AppFileOpener* const opener = [] {
++        auto* o = new AppFileOpener; // lives as long as the process
++        o->Start();
++        return o;
++    }();
++    const int fd = opener->Open(relative_path);
++    if (fd < 0 && fd != -ENOENT) {
++        static std::atomic<int> reported{0};
++        if (reported.fetch_add(1) < 20) {
++            ReportError("GAME_OPEN_FAILED", std::strerror(-fd));
++        }
++    }
++    return fd;
++}
++
++void OnReadError(int error) {
++    static std::atomic<int> reported{0};
++    if (reported.fetch_add(1) < 20) {
++        ReportError("GAME_READ_FAILED", std::strerror(error));
++    }
++}
++
 +} // namespace
++
++void OpenGameSource() {
++    ReportStage("SOURCE_" + Env("CATONIX_GAME_SOURCE"));
++    Common::FS::SetReadErrorHandler(&OnReadError);
++    if (const std::string mirror = Env("CATONIX_GAME_MIRROR"); !mirror.empty()) {
++        Common::FS::SetHostOpener(mirror, &OpenThroughApp);
++    }
++}
 +
 +void RedirectStdio() {
 +    const std::string path = Env("CATONIX_STDIO_FILE");
@@ -775,10 +1122,10 @@ index 0000000..743fa80
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.h b/src/platform/catonix/catonix_android.h
 new file mode 100644
-index 0000000..916542e
+index 0000000..24e9bf0
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,33 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -797,6 +1144,11 @@ index 0000000..916542e
 +void ReportStage(std::string_view stage);
 +void ReportError(std::string_view code, std::string_view detail);
 +void ReportStopped(int exit_code);
++
++/// Reads CATONIX_GAME_SOURCE and CATONIX_GAME_MIRROR. With a mirror the game folder is only reachable
++/// through Android's file access: its files are opened by the app and handed over as descriptors.
++/// Also puts read errors of game files into the status file and the log.
++void OpenGameSource();
 +
 +/// Called once for every new picture the game shows. Logs the measured frame rate, memory and
 +/// thermal state every few seconds, so a test run leaves numbers behind instead of impressions.

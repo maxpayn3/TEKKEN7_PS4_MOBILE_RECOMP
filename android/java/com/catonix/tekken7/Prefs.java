@@ -25,6 +25,14 @@ final class Prefs {
 
     String gameFolder() { return p.getString("folder", ""); }
     void gameFolder(String v) { p.edit().putString("folder", v).apply(); }
+    /** The folder as Android's picker gave it. Empty when only a path was set. */
+    String gameTree() { return p.getString("tree", ""); }
+    void gameTree(String v) { p.edit().putString("tree", v).apply(); }
+    boolean testPicker() { return p.getBoolean("test_picker", false); }
+    void testPicker(boolean v) { p.edit().putBoolean("test_picker", v).apply(); }
+    /** How the folder was read last time, for the log. */
+    String sourceNote() { return p.getString("source_note", ""); }
+    void sourceNote(String v) { p.edit().putString("source_note", v).apply(); }
     String driver() { return p.getString("driver", ""); }
     void driver(String v) { p.edit().putString("driver", v).apply(); }
     int resolution() { return Math.min(p.getInt("resolution", DEFAULT_RESOLUTION), RESOLUTIONS.length - 1); }
@@ -40,6 +48,8 @@ final class Prefs {
     static File dataHome(Context c) { return new File(c.getFilesDir(), "core"); }
     static File coreDir(Context c) { return new File(dataHome(c), "shadPS4"); }
     static File runDir(Context c) { return new File(c.getFilesDir(), "run"); }
+    static File mirrorDir(Context c) { return new File(c.getFilesDir(), "drive/game"); }
+    static File mirrorIndex(Context c) { return new File(c.getFilesDir(), "drive/index.txt"); }
     static File statusFile(Context c) { return new File(runDir(c), "status.txt"); }
     static File stdioFile(Context c) { return new File(runDir(c), "stdio.txt"); }
 

@@ -2,7 +2,7 @@
 # Puts the emulator results in the job log, small pictures included, for when artifacts can't be stored.
 cd out || exit 0
 P=com.catonix.tekken7
-echo "== status"; cat status.txt 2>/dev/null
+echo "== status"; for s in status*.txt; do echo "-- $s"; cat "$s"; done; echo "== picker"; cat picker.txt 2>/dev/null
 echo "== undefined instructions"; grep -aE "Undefined|Unsupported|undefined|nimplemented" logcat.txt | grep -a translation | cut -c1-200 | head; grep -a "Undefined instruction" logcat.txt | grep -oE "0x[0-9a-f]{8} " | sort | uniq -c
 echo "== crashes"; grep -aE "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|Fatal signal|DEBUG   :|CATONIX|SDL|libmain|ndk_translation|berberis|avc: denied.*catonix" logcat.txt | cut -c1-240 | tail -150
 echo "== everything the game process logged"
@@ -23,6 +23,12 @@ from PIL import Image
 for f in glob.glob('*.png'):
     try:
         im = Image.open(f).convert('RGB'); im.thumbnail((560, 560)); im.save('small/' + f[:-4] + '.jpg', quality=60)
+    except Exception as e:
+        print(f, e)
+for f in sorted(glob.glob('*.png')):
+    try:
+        px = list(Image.open(f).convert('RGB').resize((320, 144)).getdata())
+        print('screen', f, 'lime', sum(a < 190 and b > 170 and c < 60 for a, b, c in px), 'red', sum(a > 180 and b < 80 and c < 80 for a, b, c in px))
     except Exception as e:
         print(f, e)
 for f in sorted(glob.glob('screenshots/**/*.png', recursive=True))[-6:]:

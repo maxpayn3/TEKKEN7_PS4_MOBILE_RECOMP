@@ -3,16 +3,22 @@
 package com.catonix.tekken7;
 
 import android.app.AlertDialog;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.provider.DocumentsContract;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
+import android.util.Log;
 import android.view.KeyEvent;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import java.io.File;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import org.libsdl.app.CatonixVirtualPad;
@@ -20,7 +26,30 @@ import org.libsdl.app.SDLActivity;
 
 /** Runs the PS4 core full screen. SDL owns the surface, the input and the native main thread. */
 public final class GameActivity extends SDLActivity {
-    static final String EXTRA_ROOT = "root";
+    static final String EXTRA_ROOT = "root", EXTRA_SOURCE = "source", EXTRA_TREE = "tree";
+
+    private Map<String, String> pickedFiles;
+    private Uri pickedTree;
+
+    /**
+     * Called by the core for a game folder that has no path, with a file's name inside it. Returns a
+     * descriptor that the core closes, or a negative errno.
+     */
+    @SuppressWarnings("unused")
+    public int openGameFile(String name) {
+        try {
+            if (pickedFiles == null) pickedFiles = PickedTree.readIndex(Prefs.mirrorIndex(this));
+            String id = pickedFiles.get(name);
+            if (id == null) return -OsConstants.ENOENT;
+            ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(
+                    DocumentsContract.buildDocumentUriUsingTree(pickedTree, id), "r");
+            return fd == null ? -OsConstants.EIO : fd.detachFd();
+        } catch (IOException | RuntimeException e) {
+            // Not the message: it can hold the file's name.
+            Log.w("CATONIX", "a game file could not be opened: " + e.getClass().getSimpleName());
+            return -OsConstants.EIO;
+        }
+    }
 
     @Override
     protected String[] getLibraries() {
@@ -57,6 +86,12 @@ public final class GameActivity extends SDLActivity {
         env("CATONIX_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir);
         env("BACHATA_CRASH_REGISTERS", "1");
         env("CATONIX_FEX_TSO", prefs.fastCpu() ? "0" : "1");
+        env("CATONIX_GAME_SOURCE", String.valueOf(getIntent().getStringExtra(EXTRA_SOURCE)));
+        String tree = getIntent().getStringExtra(EXTRA_TREE);
+        if (tree != null) {
+            pickedTree = Uri.parse(tree);
+            env("CATONIX_GAME_MIRROR", getIntent().getStringExtra(EXTRA_ROOT));
+        }
         DriverStore.Driver driver = new DriverStore(getFilesDir()).find(prefs.driver());
         if (driver != null) {
             env("CATONIX_DRIVER_DIR", driver.dir.getPath());

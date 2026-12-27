@@ -4,7 +4,7 @@
 
 Usage: make_game.py <out-dir>      (needs an x86-64 gcc or $CC, and binutils)
 """
-import os, struct, subprocess, sys, tempfile
+import os, random, struct, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -12,7 +12,9 @@ TEXT, DATA = 0x4000, 0x10000
 # Order of struct imports: (name hash, library). Names are in testcard.c.
 IMPORTS = [("Up36PTk687E", "libSceVideoOut"), ("w3BY+tAEiQY", "libSceVideoOut"),
            ("CBiu4mCE1DA", "libSceVideoOut"), ("U46NwOiJpys", "libSceVideoOut"),
-           ("1jfXLRVzisc", "libkernel"), ("rTXw65xmLIA", "libkernel"), ("L-Q3LEjIbgA", "libkernel")]
+           ("1jfXLRVzisc", "libkernel"), ("rTXw65xmLIA", "libkernel"), ("L-Q3LEjIbgA", "libkernel"),
+           ("1G3lF1Gg1k8", "libkernel"), ("Cg4srZ6TKbU", "libkernel"), ("+r3rMFwItV4", "libkernel"),
+           ("UK2Tl2DWUns", "libkernel")]
 LIBS = ["libkernel", "libSceVideoOut"]
 PROC = DATA + 0x100
 SCRIPT = f"""
@@ -95,6 +97,18 @@ def eboot() -> bytes:
     return bytes(file)
 
 
+def pattern() -> bytes:
+    """Bytes that repeat nowhere near a page, then their sum forwards and backwards for testcard.c."""
+    data = random.Random(7).randbytes(24 * 0x10000)
+    sums = []
+    for order in (data, reversed(data)):
+        total = 0
+        for b in order:
+            total = (total * 31 + b) & 0xFFFFFFFFFFFFFFFF
+        sums.append(total)
+    return data + struct.pack("<QQ", *sums)
+
+
 def sfo(entries: dict) -> bytes:
     keys, values, table = bytearray(), bytearray(), bytearray()
     for key in sorted(entries):
@@ -114,6 +128,8 @@ if __name__ == "__main__":
     out = Path(sys.argv[1])
     (out / "sce_module").mkdir(parents=True, exist_ok=True)
     (out / "sce_module/empty.txt").write_text("copy tools skip empty folders\n")
+    (out / "data").mkdir(exist_ok=True)
+    (out / "data/pattern.bin").write_bytes(pattern())
     (out / "sce_sys").mkdir(exist_ok=True)
     (out / "eboot.bin").write_bytes(eboot())
     (out / "sce_sys/param.sfo").write_bytes(sfo({

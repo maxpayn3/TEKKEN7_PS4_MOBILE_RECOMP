@@ -15,6 +15,10 @@ final class RunReport {
         if (s.contains("\nerror=VULKAN_MISSING")) return "This phone's Vulkan driver couldn't be opened.";
         if (s.contains("\nerror=CONTENT_INVALID")) return "The core refused eboot.bin: it isn't a PS4 program it can read.";
         if (s.contains("\nerror=RESTART_REQUESTED")) return "The game asked to restart itself. This build can't do that yet.";
+        if (s.contains("\nerror=GAME_READ_FAILED") || s.contains("\nerror=GAME_OPEN_FAILED")) {
+            return "A game file couldn't be read. If the game is on a pendrive, it may have come loose."
+                    + "\nSave the logs if you want this looked at.";
+        }
         boolean running = s.contains("\nstage=RUNNING");
         boolean frames = s.contains("\nstage=FIRST_FRAME");
         String got = frames ? "The game drew its first picture"
@@ -22,7 +26,9 @@ final class RunReport {
                 : "The core stopped before the game's code started";
         String end;
         if (reason == REASON_LOW_MEMORY || reason == REASON_SIGNALED) {
-            end = ". Android closed it, most likely because memory ran out.";
+            boolean drive = s.contains("\nstage=SOURCE_USB") || s.contains("\nstage=SOURCE_SD");
+            end = reason == REASON_SIGNALED && drive ? ". Android closed it: memory ran out, or the drive came loose."
+                    : ". Android closed it, most likely because memory ran out.";
         } else if (reason == REASON_CRASH_NATIVE || reason == REASON_CRASH) {
             end = ". Then it crashed.";
         } else if (reason == REASON_ANR) {
