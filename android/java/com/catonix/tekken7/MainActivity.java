@@ -11,6 +11,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.util.Log;
@@ -57,6 +59,22 @@ public final class MainActivity extends Activity {
         prefs = new Prefs(this);
         drivers = new DriverStore(getFilesDir());
         setContentView(build());
+        // Looks again when a drive is plugged in or pulled out while this screen is open.
+        StorageManager storage = getSystemService(StorageManager.class);
+        storage.registerStorageVolumeCallback(getMainExecutor(), volumes);
+    }
+
+    private final StorageManager.StorageVolumeCallback volumes = new StorageManager.StorageVolumeCallback() {
+        @Override
+        public void onStateChanged(StorageVolume volume) {
+            if (!starting && hasWindowFocus()) refresh();
+        }
+    };
+
+    @Override
+    protected void onDestroy() {
+        getSystemService(StorageManager.class).unregisterStorageVolumeCallback(volumes);
+        super.onDestroy();
     }
 
     @Override
@@ -235,6 +253,8 @@ public final class MainActivity extends Activity {
         GameSource from = source;
         if (from == null || !from.check.canStart()) {
             toast(from == null ? "Pick your game folder first." : from.check.describe());
+            // A drive may have been plugged in since the last look.
+            if (from != null) refresh();
             return;
         }
         File run = Prefs.runDir(this);

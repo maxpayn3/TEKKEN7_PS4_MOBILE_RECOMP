@@ -1,4 +1,4 @@
-# Sourced by run-emulator.sh, with adb as root: the same test program from drives. A virtual SD card
+# Sourced by run-emulator.sh, with adb as root: the same test program from drives. The emulator's SD card
 # is picked in Android's own folder picker and read by path, then through the picker's permission.
 # Then a FAT drive is mounted the way Android mounts a USB pendrive: no /storage path, only
 # /mnt/media_rw for apps that may manage all files.
@@ -42,14 +42,12 @@ PY
 fresh() { adb shell "am force-stop $P; input keyevent HOME"; sleep 2; adb shell am start -W -n $P/.MainActivity > /dev/null; sleep 5; }
 
 echo "== drives"
-fresh_disk() {
-    adb shell sm set-virtual-disk true; sleep 5
-    DISK=$(adb shell sm list-disks adoptable | tr -d '\r' | head -1); echo "disk: $DISK"
-    adb shell sm partition "$DISK" public; sleep 10
-    VOLUME=$(adb shell sm list-volumes public | tr -d '\r' | grep mounted | head -1); echo "volume: $VOLUME"
-    CARD=${VOLUME##* }
-}
-fresh_disk
+for i in 1 2 3 4 5 6; do
+    VOLUME=$(adb shell sm list-volumes public | tr -d '\r' | grep " mounted " | head -1); [ -n "$VOLUME" ] && break; sleep 5
+done
+echo "volumes: $(adb shell sm list-volumes all | tr '\r\n' '  ')"
+CARD=${VOLUME##* }
+[ -n "$CARD" ] || { echo "CHECK FAIL no SD card in the emulator"; FAILED=1; }
 adb shell "mkdir -p /mnt/media_rw/$CARD/PS4"; adb push testcard "/mnt/media_rw/$CARD/PS4/" | tail -1
 {
     adb shell "am force-stop $P; input keyevent HOME"; sleep 2; adb shell am start -W -n $P/.MainActivity > /dev/null; sleep 5
@@ -74,8 +72,9 @@ echo "game after the pull: $(adb shell "ps -A | grep $P:game")"
 fresh; shot 13-after-pull; dump; seen
 
 # A USB pendrive as Android's volume service mounts one: group external_storage, nothing in /storage.
-adb shell "dd if=/dev/zero of=/data/local/usb.img bs=1048576 count=40 2>/dev/null; newfs_msdos -F 16 -A /data/local/usb.img > /dev/null 2>&1 || newfs_msdos -F 16 /data/local/usb.img; \
-    L=\$(losetup -f -s /data/local/usb.img); mkdir -p /mnt/media_rw/ABCD-1234; mount -t vfat -o rw,nosuid,nodev,noexec,uid=0,gid=1077,fmask=0007,dmask=0007 \$L /mnt/media_rw/ABCD-1234; ls -ldZ /mnt/media_rw /mnt/media_rw/ABCD-1234"
+dd if=/dev/zero of=out/usb.img bs=1M count=40 2> /dev/null; mkfs.vfat -F 16 out/usb.img > /dev/null
+adb push out/usb.img /data/local/usb.img | tail -1; rm out/usb.img
+adb shell "L=\$(losetup -f -s /data/local/usb.img); mkdir -p /mnt/media_rw/ABCD-1234; mount -t vfat -o rw,nosuid,nodev,noexec,uid=0,gid=1077,fmask=0007,dmask=0007 \$L /mnt/media_rw/ABCD-1234; ls -ldZ /mnt/media_rw /mnt/media_rw/ABCD-1234"
 adb push testcard /mnt/media_rw/ABCD-1234/ | tail -1
 adb shell "am force-stop $P; echo '<?xml version=\"1.0\" encoding=\"utf-8\"?><map><string name=\"tree\">content://com.android.externalstorage.documents/tree/ABCD-1234%3Atestcard</string></map>' > $D/shared_prefs/launcher.xml; chown \$(stat -c %u:%g $D) $D/shared_prefs/launcher.xml; restorecon $D/shared_prefs/launcher.xml"
 fresh; shot 14-usb; dump; seen
