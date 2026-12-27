@@ -53,7 +53,7 @@ adb shell "mkdir -p /mnt/media_rw/$CARD/PS4"; adb push testcard "/mnt/media_rw/$
     adb shell "am force-stop $P; input keyevent HOME"; sleep 2; adb shell am start -W -n $P/.MainActivity > /dev/null; sleep 5
     tap_like "Pick folder"; seen
     tap_like "Show roots"; seen; shot 7-picker-roots
-    tap_like ".*(sd card|virtual|usb).*"; seen
+    tap_like ".*(sd ?card|virtual|usb).*"; seen
     tap_like "PS4"; tap_like "testcard"; shot 8-picker-folder
     tap_like "Use this folder"; tap_like "Allow"
     sleep 5; dump; seen
