@@ -67,6 +67,12 @@ jobs:
           cd "$RUNNER_TEMP/work/fex-build"
           ninja -t commands fexcore-guest-harness | tail -1 | sed 's/^: && //; s/ && :$//; s#-o Bin/fexcore-guest-harness#-static -o Bin/harness-static#' > link.sh
           bash link.sh && qemu-aarch64-static -cpu cortex-a710 Bin/harness-static | grep -E "^(FEXCORE|HLE)"
+      - name: Crash report test on a simulated phone CPU
+        if: steps.apk.outputs.cache-hit != 'true'
+        run: |
+          S="$RUNNER_TEMP/work/core/src"; CXX=$(ls "$ANDROID_HOME/ndk/$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++)
+          "$CXX" -std=c++20 -O1 -fno-omit-frame-pointer -static -I "$S" tests/crash/crash_test.cpp "$S/platform/catonix/crash_report.cpp" -o "$RUNNER_TEMP/crash_test"
+          qemu-aarch64-static -cpu cortex-a710 "$RUNNER_TEMP/crash_test"
       - name: Pack the APK
         if: steps.apk.outputs.cache-hit != 'true'
         run: |

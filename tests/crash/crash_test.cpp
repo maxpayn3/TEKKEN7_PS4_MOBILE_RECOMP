@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Crashes on purpose, four calls deep, and lets the core's own crash report describe it. Build it
+// static for arm64 with frame pointers and run it with qemu-aarch64-static: it prints PASS or FAIL.
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "platform/catonix/catonix_android.h"
+#include "platform/catonix/crash_report.h"
+
+namespace Platform::Catonix {
+void ReportError(std::string_view code, std::string_view detail) {
+    std::printf("status error=%.*s detail=%.*s\n", int(code.size()), code.data(), int(detail.size()),
+                detail.data());
+    std::fflush(stdout);
+}
+} // namespace Platform::Catonix
+
+__attribute__((noinline)) int Inner(volatile int* p) {
+    return p[0xbc / 4] + 1;
+}
+__attribute__((noinline)) int Middle(volatile int* p) {
+    const int r = Inner(p);
+    asm volatile("");
+    return r + 2;
+}
+__attribute__((noinline)) int Outer(volatile int* p) {
+    const int r = Middle(p);
+    asm volatile("");
+    return r + 3;
+}
+
+static void OnSignal(int signal, siginfo_t* info, void* context) {
+    Platform::Catonix::ReportFatalSignal(signal, info, context);
+    Platform::Catonix::ReportFatalSignal(signal, info, context); // a second one must stay silent
+    _exit(7);
+}
+
+static void* Crash(void*) {
+    pthread_setname_np(pthread_self(), "present");
+    std::printf("%d", Outer(nullptr));
+    return nullptr;
+}
+
+int main() {
+    int pipes[2];
+    if (pipe(pipes) != 0) {
+        return 1;
+    }
+    const pid_t child = fork();
+    if (child == 0) {
+        dup2(pipes[1], STDOUT_FILENO);
+        struct sigaction action{};
+        action.sa_sigaction = OnSignal;
+        action.sa_flags = SA_SIGINFO;
+        sigaction(SIGSEGV, &action, nullptr);
+        pthread_t thread;
+        pthread_create(&thread, nullptr, Crash, nullptr);
+        pthread_join(thread, nullptr);
+        _exit(0);
+    }
+    close(pipes[1]);
+    std::string text;
+    char buffer[512];
+    ssize_t got;
+    while ((got = read(pipes[0], buffer, sizeof(buffer))) > 0) {
+        text.append(buffer, static_cast<std::size_t>(got));
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    std::fputs(text.c_str(), stdout);
+
+    // The first three places must be in Inner, then just after the calls in Middle and Outer.
+    unsigned long at[3]{};
+    for (int i = 0; i < 3; ++i) {
+        const auto line = text.find("CATONIX_CRASH #" + std::to_string(i) + " ");
+        const auto plus = line == std::string::npos ? line : text.find('+', line);
+        if (plus != std::string::npos) {
+            at[i] = std::stoul(text.substr(plus + 1), nullptr, 16);
+        }
+    }
+    const auto distance = [](auto* a, auto* b) {
+        return static_cast<long>(reinterpret_cast<std::intptr_t>(a) - reinterpret_cast<std::intptr_t>(b));
+    };
+    const long from_inner_1 = static_cast<long>(at[1] - at[0]) - distance(&Middle, &Inner);
+    const long from_inner_2 = static_cast<long>(at[2] - at[0]) - distance(&Outer, &Inner);
+    const bool right = status == 7 << 8 && at[0] != 0 && from_inner_1 >= -64 && from_inner_1 <= 64 &&
+                       from_inner_2 >= -64 && from_inner_2 <= 64 &&
+                       text.find("thread present, address 0xbc") != std::string::npos &&
+                       text.find("status error=CRASH", 1) == std::string::npos;
+    std::puts(right ? "PASS crash report" : "FAIL crash report");
+    return right ? 0 : 1;
+}

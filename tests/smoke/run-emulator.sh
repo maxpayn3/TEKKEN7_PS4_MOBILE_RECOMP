@@ -98,7 +98,9 @@ fresh; play; sleep 30
 V=$(adb shell pidof $P:game | tr -d '\r'); adb shell kill -11 "$V"; sleep 6
 adb pull $D/files/run out/run-crash > /dev/null; cat out/run-crash/status.txt
 grep -ah "CATONIX_CRASH" -r out/run-crash | grep -v " x[0-9]" | head -12
-if grep -q "error=CRASH detail=SIGSEGV in " out/run-crash/status.txt && [ "$(grep -ac "CATONIX_CRASH #" out/run-crash/stdio.txt)" -gt 1 ]; then echo "CHECK PASS crash report"; else echo "CHECK FAIL crash report"; FAILED=1; fi
-fresh; shot 16-after-crash; dump; seen
+fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; sleep 1; shot 16-after-crash; dump
+# The translator hands over no registers here; tests/crash checks the list of calls.
+if grep -q "error=CRASH detail=SIGSEGV in .*, thread " out/run-crash/status.txt && grep -q "the emulator crashed" out/ui.xml; then echo "CHECK PASS crash report"; else echo "CHECK FAIL crash report"; FAILED=1; fi
+seen
 grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
 exit $FAILED
