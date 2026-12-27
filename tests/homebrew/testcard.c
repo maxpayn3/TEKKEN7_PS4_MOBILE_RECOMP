@@ -2,6 +2,8 @@
 // Our own tiny PS4 program: reads a data file from the game folder, opens the screen and draws sixteen
 // pictures of a moving bar, then flips through them at 60 Hz. The bar is lime when every byte of the
 // file was right, and red when it wasn't.
+// Before that it loads for a few seconds the way big games do: it starts threads and gives the GPU work
+// while the screen isn't open yet, so the app is drawing its own black pictures at the same time.
 // It lets the whole chain be tested (loader, code translation, system calls, Vulkan, the Android
 // surface) without anybody's game. Built freestanding, linked by make_game.py.
 typedef unsigned int u32;
@@ -20,6 +22,11 @@ struct imports {
     s64 (*read)(int file, void* to, u64 bytes);
     s64 (*pread)(int file, void* to, u64 bytes, s64 offset);
     int (*close)(int file);
+    int (*submit)(u32 count, const u32** lists, u32* sizes, const u32** ccbs, u32* ccb_sizes);
+    int (*submit_done)(void);
+    int (*thread_create)(void** thread, const void* attr, void* (*entry)(void*), void* arg, const char* name);
+    int (*thread_join)(void* thread, void** result);
+    u64 (*time)(void); // microseconds
 };
 
 extern volatile struct imports imports __attribute__((visibility("hidden")));
@@ -50,6 +57,54 @@ static int file_is_right(unsigned char* room) {
     return ok;
 }
 
+enum { THREADS = 6, FILLS = 200 };
+
+static void* worker(void* ran) {
+    __atomic_add_fetch((u32*)ran, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+// Opens a file that isn't there. The core's log then holds the name, and with it the number.
+static void say(char tag, u64 number) {
+    char name[] = "/app0/say_?_000000";
+    name[10] = tag;
+    for (int i = 17; i >= 12; --i, number /= 10) name[i] = '0' + (char)(number % 10);
+    imports.open(name, 0, 0);
+}
+
+static void load(void* room) {
+    void* threads[THREADS];
+    volatile u32* ran = room;
+    *ran = 0;
+    const u64 begun = imports.time();
+    for (int i = 0; i < THREADS; ++i) imports.thread_create(&threads[i], 0, worker, room, "worker");
+    for (int i = 0; i < THREADS; ++i) imports.thread_join(threads[i], 0);
+    say('t', (imports.time() - begun) / 1000); // how long the threads took, in ms
+    say('n', *ran);
+
+    // Fills of the GPU's small own memory: no picture, but each one records barriers and a copy.
+    u32* const list = (u32*)room + 0x4000;
+    for (u32 i = 0; i < FILLS; ++i) {
+        u32* p = list + 7 * i;
+        p[0] = 0xC0055000u;             // DMA_DATA, 7 words
+        p[1] = 1u << 20 | 2u << 29;     // to that memory, from the value in the packet
+        p[2] = i, p[3] = 0;
+        p[4] = (i % 64) * 256, p[5] = 0;
+        p[6] = 256;
+    }
+    u64 lists = 0;
+    const u64 until = imports.time() + 12000000;
+    while (imports.time() < until) {
+        const u32* lists_at[1] = {list};
+        u32 sizes[1] = {FILLS * 7 * 4};
+        imports.submit(1, lists_at, sizes, 0, 0);
+        imports.submit_done();
+        imports.usleep(500);
+        ++lists;
+    }
+    say('g', lists);
+}
+
 __attribute__((section(".text.start"), noreturn, force_align_arg_pointer)) void start(void) {
     void* buffers[COUNT];
     s64 phys = 0;
@@ -59,6 +114,8 @@ __attribute__((section(".text.start"), noreturn, force_align_arg_pointer)) void 
     for (int i = 0; i < COUNT; ++i) buffers[i] = (char*)base + (u64)i * SIZE;
 
     const u32 bar_colour = file_is_right(base) ? 0x97D700u : 0xE02020u;
+
+    load(base);
 
     u32 attr[10] = {0x80000000u, 1 /* linear */, 0, W, H, W, 0, 0, 0, 0};
     const int video = imports.video_open(0xFF, 0, 0, 0);

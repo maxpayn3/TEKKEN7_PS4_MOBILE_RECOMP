@@ -59,10 +59,10 @@ put "/mnt/media_rw/$CARD/PS4"
     sleep 5; dump; seen
 } > out/picker.txt 2>&1
 shot 9-picked
-play; sleep 30; shot 10-game-card; verdict card SD_CARD
+play; sleep 50; shot 10-game-card; verdict card SD_CARD
 
 fresh; for i in 1 2 3; do tap_like "Test: read the drive.*" && break; adb shell input swipe 540 1700 540 900 300; done
-sleep 5; play; sleep 40; shot 11-game-picker; verdict picker USB_PICKER
+sleep 5; play; sleep 60; shot 11-game-picker; verdict picker USB_PICKER
 echo "stand-ins: $(adb shell "du -s $D/files/drive/game | cut -f1") KB used"
 
 # Pull the card out while the game runs.
@@ -78,5 +78,5 @@ adb shell "chcon u:object_r:media_rw_data_file:s0 /data/local/usb.img; L=\$(lose
 put /mnt/media_rw/ABCD-1234
 adb shell "am force-stop $P; echo '<?xml version=\"1.0\" encoding=\"utf-8\"?><map><string name=\"tree\">content://com.android.externalstorage.documents/tree/ABCD-1234%3Atestcard</string></map>' > $D/shared_prefs/launcher.xml; chown \$(stat -c %u:%g $D) $D/shared_prefs/launcher.xml; restorecon $D/shared_prefs/launcher.xml"
 fresh; shot 14-usb; dump; seen
-play; sleep 30; shot 15-game-usb; verdict usb USB_DIRECT
+play; sleep 50; shot 15-game-usb; verdict usb USB_DIRECT
 adb pull $D/shared_prefs/launcher.xml out/ > /dev/null

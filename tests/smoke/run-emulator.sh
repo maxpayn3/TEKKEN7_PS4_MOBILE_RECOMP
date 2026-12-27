@@ -89,6 +89,16 @@ adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/
 adb pull /data/data/$P/files/core/shadPS4/screenshots out/ > /dev/null 2>&1; adb pull /data/anr out/ > /dev/null 2>&1; adb pull /data/tombstones out/ > /dev/null 2>&1
 for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
 grep -h CATONIX_PERF -r out/log | tail -5
+echo "test program: $(grep -ahoE "say_[a-z]_[0-9]+" -r out/log | sort -u | tr '\n' ' ') (t = ms for its threads, n = threads that ran, g = GPU lists before the screen opened)"
+grep -ah "CATONIX_GUEST_START" -r out/run | head -5
 source tests/smoke/drives.sh
+
+echo "== crash report"
+fresh; play; sleep 30
+V=$(adb shell pidof $P:game | tr -d '\r'); adb shell kill -11 "$V"; sleep 6
+adb pull $D/files/run out/run-crash > /dev/null; cat out/run-crash/status.txt
+grep -ah "CATONIX_CRASH" -r out/run-crash | grep -v " x[0-9]" | head -12
+if grep -q "error=CRASH detail=SIGSEGV in " out/run-crash/status.txt && [ "$(grep -ac "CATONIX_CRASH #" out/run-crash/stdio.txt)" -gt 1 ]; then echo "CHECK PASS crash report"; else echo "CHECK FAIL crash report"; FAILED=1; fi
+fresh; shot 16-after-crash; dump; seen
 grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
 exit $FAILED
