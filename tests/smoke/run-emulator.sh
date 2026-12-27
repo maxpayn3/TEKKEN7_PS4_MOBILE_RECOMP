@@ -26,7 +26,18 @@ adb shell getprop ro.product.cpu.abilist
 P=com.catonix.tekken7
 T=180 adb install --abi arm64-v8a apk/*.apk || exit 1
 adb shell appops set $P MANAGE_EXTERNAL_STORAGE allow
-adb shell mkdir -p /sdcard/Games; adb push testcard /sdcard/Games/ > /dev/null
+# adb can't always write to shared storage itself, so the files take a stop inside the phone.
+put() { # folder: puts testcard in it and compares every file
+    local i
+    for i in 1 2 3; do
+        adb push testcard /data/local/tmp/ | tail -1
+        adb shell "mkdir -p '$1' && cp -r /data/local/tmp/testcard '$1/' && cd /data/local/tmp && find testcard -type f | while read f; do cmp \$f '$1'/\$f || echo differs; done; ls '$1/testcard'" > out/put.txt 2>&1
+        grep -q eboot.bin out/put.txt && ! grep -qE "differs|rror|denied|No such|not permitted" out/put.txt && { echo "test program is in $1"; return 0; }
+        cat out/put.txt; sleep 5
+    done
+    echo "CHECK FAIL the test program did not get into $1"
+}
+put /sdcard/Games
 adb shell settings put secure immersive_mode_confirmations confirmed; sleep 25 # a fresh boot is busy for a while
 adb logcat -c
 ("$ADB" logcat > out/logcat.txt 2>&1 &)
