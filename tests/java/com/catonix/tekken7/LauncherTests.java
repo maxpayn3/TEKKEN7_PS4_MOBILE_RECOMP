@@ -85,6 +85,7 @@ public final class LauncherTests {
 
         check("read error is named", true, RunReport.describe("stage=STARTING\nstage=RUNNING\nerror=GAME_READ_FAILED detail=I/O error\n", 5).contains("pendrive"));
         check("a pulled pendrive is named", true, RunReport.describe("stage=STARTING\nstage=SOURCE_USB_DIRECT\nstage=RUNNING\n", 2).contains("came loose"));
+        check("a crash is not called a memory kill", true, RunReport.describe("stage=STARTING\nstage=SOURCE_USB_PICKER\nstage=RUNNING\nerror=CRASH detail=SIGSEGV in a.so+0x1\nerror=CORE_STOPPED detail=see the end of the core log\n", 2).contains("the emulator crashed"));
         check("memory kill is named", true, RunReport.describe("stage=STARTING\nstage=RUNNING\nstage=FIRST_FRAME\n", 3).contains("memory"));
         check("no false success", true, RunReport.describe("stage=STARTING\n", 5).startsWith("The core stopped before"));
         check("driver failure", true, RunReport.describe("stage=STARTING\nerror=DRIVER_LOAD_FAILED detail=x.so\n", 5).contains("driver didn't load"));

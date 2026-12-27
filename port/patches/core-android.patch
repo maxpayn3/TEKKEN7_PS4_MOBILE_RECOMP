@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..9169e57 100644
+index e56c54a..b3ec378 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -34,14 +34,15 @@ index e56c54a..9169e57 100644
  
  # Set Version
  set(EMULATOR_VERSION_MAJOR "0")
-@@ -1253,7 +1261,19 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1261,20 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
 -add_executable(shadps4
 +if (ENABLE_CATONIX_ANDROID)
 +    # SDLActivity loads libmain.so and calls SDL_main in it.
-+    add_library(shadps4 SHARED src/platform/catonix/catonix_android.cpp)
++    add_library(shadps4 SHARED src/platform/catonix/catonix_android.cpp
++        src/platform/catonix/crash_report.cpp)
 +    set_target_properties(shadps4 PROPERTIES OUTPUT_NAME main)
 +    target_compile_definitions(shadps4 PRIVATE ENABLE_CATONIX_ANDROID)
 +    target_link_libraries(shadps4 PRIVATE adrenotools android log)
@@ -55,7 +56,7 @@ index e56c54a..9169e57 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1289,13 @@ add_executable(shadps4
+@@ -1269,6 +1290,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -69,7 +70,7 @@ index e56c54a..9169e57 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1353,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1354,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -424,11 +425,213 @@ index ad64271..f233202 100644
      return reserved_regions;
  #endif
  }
+diff --git a/src/core/devtools/layer.cpp b/src/core/devtools/layer.cpp
+index ccee9e9..425c4d8 100644
+--- a/src/core/devtools/layer.cpp
++++ b/src/core/devtools/layer.cpp
+@@ -15,6 +15,9 @@
+ #include "imgui/imgui_std.h"
+ #include "imgui_internal.h"
+ #include "options.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/catonix_android.h"
++#endif
+ #include "video_core/renderer_vulkan/vk_presenter.h"
+ #include "widget/frame_dump.h"
+ #include "widget/frame_graph.h"
+@@ -272,7 +275,16 @@ void L::DrawAdvanced() {
+ }
+ 
+ void L::DrawSimple() {
++#ifdef ENABLE_CATONIX_ANDROID
++    // The presenter's own rate also counts the black frames it draws while the game loads.
++    const float frameRate = Platform::Catonix::GameFps();
++    if (frameRate <= 0.0f) {
++        TextUnformatted(frameRate < 0.0f ? "Loading: no game picture yet" : "0 FPS");
++        return;
++    }
++#else
+     const float frameRate = DebugState.Framerate;
++#endif
+     if (frameRate < 10) {
+         PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.0f, 0.0f, 1.0f)); // Red
+     } else if (frameRate >= 10 && frameRate < 20) {
 diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
-index 2271f97..52294fc 100644
+index 2271f97..3d22ccb 100644
 --- a/src/core/fex/fex_guest_engine.cpp
 +++ b/src/core/fex/fex_guest_engine.cpp
-@@ -262,6 +262,18 @@ public:
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include "fex_guest_engine.h"
++#include "host_mappings.h"
+ 
+ // Ucontext layout only — do not include pthread.h here. pthread → semaphore →
+ // assert → log → spdlog, which the FEXCore-only guest harness does not provide.
+@@ -25,6 +26,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cerrno>
++#include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+ #include <cstdio>
+@@ -140,68 +142,46 @@ bool Contains(const GuestExecutionRange& range, std::uintptr_t address, std::siz
+   return rangeEnd >= range.Begin && addressEnd >= address && addressEnd <= rangeEnd;
+ }
+ 
+-bool RangesOverlap(const GuestExecutionRange& lhs, const GuestExecutionRange& rhs) {
+-  const auto lhsEnd = lhs.Begin + lhs.Size;
+-  const auto rhsEnd = rhs.Begin + rhs.Size;
+-  return lhsEnd >= lhs.Begin && rhsEnd >= rhs.Begin && lhs.Begin < rhsEnd && rhs.Begin < lhsEnd;
+-}
+-
+-EngineResult<bool> ValidateHostMapping(const GuestExecutionRange& range) {
+-  std::ifstream maps {"/proc/self/maps"};
+-  if (!maps.is_open()) {
+-    const auto error = errno == 0 ? EACCES : errno;
+-    std::fprintf(stderr,
+-                 "BACHATA_FEX_MAPPING_FAIL reason=proc_maps_open error=%d begin=%#lx size=%#lx "
+-                 "executable=%d writable=%d\n",
+-                 error, static_cast<unsigned long>(range.Begin),
+-                 static_cast<unsigned long>(range.Size), range.Executable, range.Writable);
+-    return Failure(EngineStage::Mapping, error);
++EngineResult<bool> ReportMapping(const HostMappings::Check& check, const GuestExecutionRange& range) {
++  const char* reason = "host_mapping_gap";
++  int error = EFAULT;
++  if (check.problem == HostMappings::Problem::CodePermission) {
++    reason = "host_guest_code_permission";
++    error = EACCES;
++  } else if (check.problem == HostMappings::Problem::WritePermission) {
++    reason = "host_write_permission";
++    error = EACCES;
+   }
++  std::fprintf(stderr,
++               "BACHATA_FEX_MAPPING_FAIL reason=%s error=%d begin=%#lx size=%#lx executable=%d "
++               "writable=%d host_begin=%#lx host_end=%#lx\n",
++               reason, error, static_cast<unsigned long>(range.Begin),
++               static_cast<unsigned long>(range.Size), range.Executable, range.Writable,
++               static_cast<unsigned long>(check.begin), static_cast<unsigned long>(check.end));
++  return Failure(EngineStage::Mapping, error);
++}
+ 
+-  const auto rangeEnd = range.Begin + range.Size;
+-  std::uintptr_t covered = range.Begin;
+-  std::string line;
+-  while (std::getline(maps, line)) {
+-    unsigned long mapBegin {};
+-    unsigned long mapEnd {};
+-    char permissions[5] {};
+-    if (std::sscanf(line.c_str(), "%lx-%lx %4s", &mapBegin, &mapEnd, permissions) != 3) continue;
+-    const auto begin = static_cast<std::uintptr_t>(mapBegin);
+-    const auto end = static_cast<std::uintptr_t>(mapEnd);
+-    if (end <= covered) continue;
+-    if (begin > covered) break;
+-    // FEX translates guest instructions into its own executable code cache. Guest code only
+-    // needs to be readable on the host, and must be sealed against writes before translation.
+-    if (range.Executable && (permissions[0] != 'r' || permissions[1] == 'w')) {
+-      std::fprintf(stderr,
+-                   "BACHATA_FEX_MAPPING_FAIL reason=host_guest_code_permission error=%d "
+-                   "begin=%#lx size=%#lx executable=%d writable=%d host_begin=%#lx "
+-                   "host_end=%#lx host_permissions=%s\n",
+-                   EACCES, static_cast<unsigned long>(range.Begin),
+-                   static_cast<unsigned long>(range.Size), range.Executable, range.Writable,
+-                   static_cast<unsigned long>(begin), static_cast<unsigned long>(end), permissions);
+-      return Failure(EngineStage::Mapping, EACCES);
++EngineResult<bool> CheckHostMappings(const std::vector<GuestExecutionRange>& ranges) {
++  HostMappings mappings;
++  // Other threads map and unmap memory while the kernel writes the list, so one reading can miss a
++  // mapping that is there. A range is only refused when a second reading says the same.
++  for (int attempt = 0;; ++attempt) {
++    if (const int error = mappings.Read()) {
++      std::fprintf(stderr, "BACHATA_FEX_MAPPING_FAIL reason=proc_maps_open error=%d\n", error);
++      return Failure(EngineStage::Mapping, error);
+     }
+-    if (range.Writable && (permissions[1] != 'w' || permissions[2] == 'x')) {
+-      std::fprintf(stderr,
+-                   "BACHATA_FEX_MAPPING_FAIL reason=host_write_permission error=%d begin=%#lx "
+-                   "size=%#lx executable=%d writable=%d host_begin=%#lx host_end=%#lx "
+-                   "host_permissions=%s\n",
+-                   EACCES, static_cast<unsigned long>(range.Begin),
+-                   static_cast<unsigned long>(range.Size), range.Executable, range.Writable,
+-                   static_cast<unsigned long>(begin), static_cast<unsigned long>(end), permissions);
+-      return Failure(EngineStage::Mapping, EACCES);
++    const GuestExecutionRange* refused = nullptr;
++    HostMappings::Check check;
++    for (const auto& range : ranges) {
++      check = mappings.Examine(range.Begin, range.Size, range.Executable, range.Writable);
++      if (check.problem != HostMappings::Problem::None) {
++        refused = &range;
++        break;
++      }
+     }
+-    covered = std::min(end, rangeEnd);
+-    if (covered == rangeEnd) return true;
++    if (refused == nullptr) return true;
++    if (attempt != 0) return ReportMapping(check, *refused);
+   }
+-  std::fprintf(stderr,
+-               "BACHATA_FEX_MAPPING_FAIL reason=host_mapping_gap error=%d begin=%#lx size=%#lx "
+-               "executable=%d writable=%d covered=%#lx\n",
+-               EFAULT, static_cast<unsigned long>(range.Begin),
+-               static_cast<unsigned long>(range.Size), range.Executable, range.Writable,
+-               static_cast<unsigned long>(covered));
+-  return Failure(EngineStage::Mapping, EFAULT);
+ }
+ 
+ EngineResult<bool> ValidateRequest(const GuestExecutionRequest& request) {
+@@ -225,24 +205,35 @@ EngineResult<bool> ValidateRequest(const GuestExecutionRequest& request) {
+                    static_cast<unsigned long>(range.Size));
+       return Failure(EngineStage::Mapping, EACCES);
+     }
+-    for (size_t previous = 0; previous < index; ++previous) {
+-      if (RangesOverlap(range, request.MappedRanges[previous])) {
+-        const auto& prior = request.MappedRanges[previous];
+-        std::fprintf(stderr,
+-                     "BACHATA_FEX_MAPPING_FAIL reason=guest_overlap error=%d previous=%zu "
+-                     "previous_begin=%#lx previous_size=%#lx index=%zu begin=%#lx size=%#lx\n",
+-                     EACCES, previous, static_cast<unsigned long>(prior.Begin),
+-                     static_cast<unsigned long>(prior.Size), index,
+-                     static_cast<unsigned long>(range.Begin),
+-                     static_cast<unsigned long>(range.Size));
+-        return Failure(EngineStage::Mapping, EACCES);
+-      }
+-    }
+-    const auto hostMapping = ValidateHostMapping(range);
+-    if (const auto* failure = std::get_if<EngineFailure>(&hostMapping)) return *failure;
+     executableRip |= range.Executable && Contains(range, request.Rip, 1);
+     writableStack |= range.Writable && Contains(range, request.Rsp, 1);
+   }
++
++  // In address order an overlap can only be with the range just before.
++  auto sorted = request.MappedRanges;
++  std::ranges::sort(sorted, {}, &GuestExecutionRange::Begin);
++  for (size_t index = 1; index < sorted.size(); ++index) {
++    const auto& prior = sorted[index - 1];
++    const auto& range = sorted[index];
++    if (range.Begin < prior.Begin + prior.Size) {
++      std::fprintf(stderr,
++                   "BACHATA_FEX_MAPPING_FAIL reason=guest_overlap error=%d previous_begin=%#lx "
++                   "previous_size=%#lx begin=%#lx size=%#lx\n",
++                   EACCES, static_cast<unsigned long>(prior.Begin),
++                   static_cast<unsigned long>(prior.Size), static_cast<unsigned long>(range.Begin),
++                   static_cast<unsigned long>(range.Size));
++      return Failure(EngineStage::Mapping, EACCES);
++    }
++  }
++
++  const auto started = std::chrono::steady_clock::now();
++  const auto hostMapping = CheckHostMappings(sorted);
++  const auto spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
++  static std::atomic<int> logged {0};
++  if (logged.fetch_add(1, std::memory_order_relaxed) < 4 || spent > 100.0) {
++    std::fprintf(stderr, "CATONIX_GUEST_START ranges=%zu checked_in_ms=%.1f\n", sorted.size(), spent);
++  }
++  if (const auto* failure = std::get_if<EngineFailure>(&hostMapping)) return *failure;
+   if (!executableRip || !writableStack) {
+     return Failure(EngineStage::Request, EFAULT);
+   }
+@@ -262,6 +253,18 @@ public:
        const bool traceEnabled = std::getenv("BACHATA_FEX_TRACE") != nullptr;
        FEXCore::Config::Set(FEXCore::Config::CONFIG_X86DISASSEMBLE,
                             traceEnabled ? "1" : "0");
@@ -447,6 +650,123 @@ index 2271f97..52294fc 100644
        FexBlockTraceCount.store(0, std::memory_order_relaxed);
        LogMan::Msg::InstallHandler(FexMessageHandler);
      }
+diff --git a/src/core/fex/host_mappings.h b/src/core/fex/host_mappings.h
+new file mode 100644
+index 0000000..d931edc
+--- /dev/null
++++ b/src/core/fex/host_mappings.h
+@@ -0,0 +1,111 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <algorithm>
++#include <cerrno>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++namespace Core::Fex {
++
++/// One reading of /proc/self/maps. Starting a guest thread checks more than a thousand ranges, and
++/// reading the list again for each of them cost about two seconds per thread on a phone.
++class HostMappings final {
++public:
++    struct Mapping {
++        std::uintptr_t begin;
++        std::uintptr_t end;
++        bool readable;
++        bool writable;
++        bool executable;
++    };
++
++    enum class Problem { None, Gap, CodePermission, WritePermission };
++
++    struct Check {
++        Problem problem = Problem::None;
++        /// Where the check stopped: the first address with nothing mapped, or the refused mapping.
++        std::uintptr_t begin = 0;
++        std::uintptr_t end = 0;
++    };
++
++    /// Reads the list of this process. Returns 0 or an errno value.
++    int Read() {
++        entries.clear();
++        FILE* const maps = std::fopen("/proc/self/maps", "re");
++        if (maps == nullptr) {
++            return errno == 0 ? EACCES : errno;
++        }
++        char* line = nullptr;
++        std::size_t capacity = 0;
++        while (getline(&line, &capacity, maps) > 0) {
++            Add(line);
++        }
++        std::free(line);
++        std::fclose(maps);
++        return 0;
++    }
++
++    /// Adds one line of the list. The kernel writes them in address order.
++    void Add(const char* line) {
++        char* next = nullptr;
++        const auto begin = static_cast<std::uintptr_t>(std::strtoull(line, &next, 16));
++        if (next == line || *next != '-') {
++            return;
++        }
++        const char* const end_text = next + 1;
++        const auto end = static_cast<std::uintptr_t>(std::strtoull(end_text, &next, 16));
++        if (next == end_text || *next != ' ' || end <= begin) {
++            return;
++        }
++        const char* const permissions = next + 1;
++        if (permissions[0] == '\0' || permissions[1] == '\0' || permissions[2] == '\0') {
++            return;
++        }
++        entries.push_back({begin, end, permissions[0] == 'r', permissions[1] == 'w',
++                           permissions[2] == 'x'});
++    }
++
++    /// Guest code only has to be readable and sealed against writes, because FEX runs its own
++    /// translation of it. Writable guest memory must never be executable on the host.
++    [[nodiscard]] Check Examine(std::uintptr_t begin, std::size_t size, bool guest_code,
++                                bool guest_writable) const {
++        const auto range_end = begin + size;
++        auto covered = begin;
++        auto it = std::upper_bound(entries.begin(), entries.end(), begin,
++                                   [](std::uintptr_t address, const Mapping& mapping) {
++                                       return address < mapping.end;
++                                   });
++        for (; it != entries.end() && covered < range_end; ++it) {
++            if (it->begin > covered) {
++                break;
++            }
++            if (guest_code && (!it->readable || it->writable)) {
++                return {Problem::CodePermission, it->begin, it->end};
++            }
++            if (guest_writable && (!it->writable || it->executable)) {
++                return {Problem::WritePermission, it->begin, it->end};
++            }
++            covered = std::min(it->end, range_end);
++        }
++        if (covered < range_end) {
++            return {Problem::Gap, covered, range_end};
++        }
++        return {};
++    }
++
++    [[nodiscard]] std::size_t Size() const {
++        return entries.size();
++    }
++
++private:
++    std::vector<Mapping> entries;
++};
++
++} // namespace Core::Fex
 diff --git a/src/core/libraries/avplayer/avplayer_file_streamer.cpp b/src/core/libraries/avplayer/avplayer_file_streamer.cpp
 index 976de45..67e3b0f 100644
 --- a/src/core/libraries/avplayer/avplayer_file_streamer.cpp
@@ -690,7 +1010,7 @@ index a67e8a0..e417b2f 100644
      // an AF_INET socket. Keep PS4 offline services functional without entering the host network.
      if (!EmulatorSettings.IsConnectedToNetwork() && family != ORBIS_NET_AF_UNIX) {
 diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
-index df6df10..244bd0e 100644
+index df6df10..75a482a 100644
 --- a/src/core/libraries/videoout/driver.cpp
 +++ b/src/core/libraries/videoout/driver.cpp
 @@ -16,6 +16,9 @@
@@ -703,7 +1023,15 @@ index df6df10..244bd0e 100644
  
  extern std::unique_ptr<Vulkan::Presenter> presenter;
  extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
-@@ -259,7 +262,15 @@ void VideoOutDriver::Flip(const Request& req) {
+@@ -71,6 +74,7 @@ int VideoOutDriver::Open(const ServiceThreadParams* params) {
+ }
+ 
+ void VideoOutDriver::Close(s32 handle) {
++    LOG_INFO(Lib_VideoOut, "handle={}", handle);
+     std::scoped_lock lock{mutex};
+ 
+     // Mark as closed
+@@ -259,7 +263,15 @@ void VideoOutDriver::Flip(const Request& req) {
  
      // Present the frame.
      presenter->Present(req.frame);
@@ -719,6 +1047,63 @@ index df6df10..244bd0e 100644
      if (present_traces.load(std::memory_order_relaxed) <= 32) {
          LOG_INFO(Lib_VideoOut, "BACHATA_FLIP_TRACE stage=present_returned index={} arg={}",
                   req.index, req.flip_arg);
+@@ -312,7 +324,9 @@ void VideoOutDriver::Flip(const Request& req) {
+ }
+ 
+ void VideoOutDriver::DrawBlankFrame() {
+-    const auto empty_frame = presenter->PrepareBlankFrame(false);
++    // This runs on the presenting thread. The draw scheduler belongs to the thread that runs the
++    // game's GPU work, and two threads must never record into the same command buffer.
++    const auto empty_frame = presenter->PrepareBlankFrame(true);
+     if (empty_frame) {
+         presenter->Present(empty_frame);
+     }
+diff --git a/src/core/signals.cpp b/src/core/signals.cpp
+index 7d14259..8084b8d 100644
+--- a/src/core/signals.cpp
++++ b/src/core/signals.cpp
+@@ -12,6 +12,9 @@
+ #include "core/fex/fex_guest_engine.h"
+ #endif
+ #include "emulator.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/crash_report.h"
++#endif
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -101,7 +104,9 @@ static std::string DisassembleInstruction(void* code_address) {
+ }
+ 
+ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
++#ifndef ENABLE_CATONIX_ANDROID
+     Common::ReportCrash(raw_context, sig, info);
++#endif
+     const auto* signals = Signals::Instance();
+ 
+     auto* code_address = Common::GetRip(raw_context);
+@@ -130,6 +135,10 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+                 LOG_CRITICAL(Debug, "FEX guest state at fault: rip={:#x} rax={:#x}", guest_rip,
+                              guest_rax);
+             }
++#endif
++#ifdef ENABLE_CATONIX_ANDROID
++            // Faults that are part of normal work never get here, so this names the real one.
++            Platform::Catonix::ReportFatalSignal(sig, info, raw_context);
+ #endif
+             UNREACHABLE_MSG("Unhandled access violation at code address {}: {} address {}",
+                             fmt::ptr(code_address), is_write ? "Write to" : "Read from",
+@@ -144,6 +153,10 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+                                                     reinterpret_cast<ucontext_t*>(raw_context));
+                 return;
+             }
++#ifdef ENABLE_CATONIX_ANDROID
++            // Faults that are part of normal work never get here, so this names the real one.
++            Platform::Catonix::ReportFatalSignal(sig, info, raw_context);
++#endif
+             UNREACHABLE_MSG("Unhandled illegal instruction at code address {}: {}",
+                             fmt::ptr(code_address), DisassembleInstruction(code_address));
+         }
 diff --git a/src/core/user_manager.cpp b/src/core/user_manager.cpp
 index fcaab28..682901d 100644
 --- a/src/core/user_manager.cpp
@@ -862,14 +1247,15 @@ index 13733ed..dd2a15b 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..167d256
+index 0000000..e39db1e
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,303 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <algorithm>
++#include <array>
 +#include <atomic>
 +#include <chrono>
 +#include <condition_variable>
@@ -1058,8 +1444,44 @@ index 0000000..167d256
 +    AppendStatus("stopped=" + std::to_string(exit_code));
 +}
 +
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++/// Times of the last pictures of the game. Only the presenting thread touches it.
++struct RecentPictures {
++    std::array<Clock::time_point, 32> times{};
++    std::size_t count = 0;
++
++    void Add(Clock::time_point now) {
++        times[count++ % times.size()] = now;
++    }
++
++    float Fps(Clock::time_point now) const {
++        if (count < 2) {
++            return count == 0 ? -1.0f : 0.0f;
++        }
++        const std::size_t kept = std::min(count, times.size());
++        const auto newest = times[(count - 1) % times.size()];
++        const auto oldest = times[(count - kept) % times.size()];
++        const double average =
++            std::chrono::duration<double>(newest - oldest).count() / static_cast<double>(kept - 1);
++        // A game that stops showing pictures must not keep its last good number.
++        const double waiting = std::chrono::duration<double>(now - newest).count();
++        const double seconds = waiting > 2.0 * average ? waiting : average;
++        return seconds > 0.0 ? static_cast<float>(1.0 / seconds) : 0.0f;
++    }
++};
++
++RecentPictures recent_pictures;
++
++} // namespace
++
++float GameFps() {
++    return recent_pictures.Fps(Clock::now());
++}
++
 +void OnGameFrame() {
-+    using Clock = std::chrono::steady_clock;
 +    static Clock::time_point window_start{};
 +    static Clock::time_point last_frame{};
 +    static u32 frames = 0;
@@ -1068,6 +1490,7 @@ index 0000000..167d256
 +
 +    // Only the presenting thread calls this.
 +    const auto now = Clock::now();
++    recent_pictures.Add(now);
 +    if (last_frame == Clock::time_point{}) {
 +        ReportStage("FIRST_FRAME");
 +        window_start = last_frame = now;
@@ -1133,10 +1556,10 @@ index 0000000..167d256
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.h b/src/platform/catonix/catonix_android.h
 new file mode 100644
-index 0000000..24e9bf0
+index 0000000..71d0643
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,37 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1165,9 +1588,212 @@ index 0000000..24e9bf0
 +/// thermal state every few seconds, so a test run leaves numbers behind instead of impressions.
 +void OnGameFrame();
 +
++/// Pictures per second the game itself has shown lately. Negative while it has shown none.
++/// Call it on the presenting thread.
++float GameFps();
++
 +/// Opens the Vulkan loader, with the player's own driver when CATONIX_DRIVER_DIR and
 +/// CATONIX_DRIVER_NAME are set. Returns vkGetInstanceProcAddr, or null.
 +void* LoadVulkan();
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/crash_report.cpp b/src/platform/catonix/crash_report.cpp
+new file mode 100644
+index 0000000..4b57a61
+--- /dev/null
++++ b/src/platform/catonix/crash_report.cpp
+@@ -0,0 +1,173 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <fcntl.h>
++#include <sys/prctl.h>
++#include <sys/ucontext.h>
++#include <unistd.h>
++
++#include "platform/catonix/catonix_android.h"
++#include "platform/catonix/crash_report.h"
++
++namespace Platform::Catonix {
++namespace {
++
++// Runs inside a signal handler, so everything here uses fixed memory and plain system calls.
++constexpr int MaxFrames = 24;
++
++struct Place {
++    std::uintptr_t begin = 0;
++    std::uintptr_t end = 0;
++    std::uintptr_t file_offset = 0;
++    bool readable = false;
++    bool executable = false;
++    char name[96] = "nothing mapped";
++};
++
++void Say(const char* text) {
++    [[maybe_unused]] const auto written = write(STDOUT_FILENO, text, std::strlen(text));
++}
++
++bool ParseLine(const char* line, std::uintptr_t address, Place& place) {
++    unsigned long begin{};
++    unsigned long end{};
++    unsigned long offset{};
++    char permissions[5]{};
++    int path_at = 0;
++    if (std::sscanf(line, "%lx-%lx %4s %lx %*s %*s %n", &begin, &end, permissions, &offset,
++                    &path_at) != 4 ||
++        address < begin || address >= end) {
++        return false;
++    }
++    place.begin = begin;
++    place.end = end;
++    place.file_offset = offset;
++    place.readable = permissions[0] == 'r';
++    place.executable = permissions[2] == 'x';
++    const char* path = path_at > 0 ? line + path_at : "";
++    // The folder says nothing useful and can hold the name of the drive.
++    if (const char* slash = std::strrchr(path, '/'); slash != nullptr && path[0] == '/') {
++        path = slash + 1;
++    }
++    std::snprintf(place.name, sizeof(place.name), "%s", path[0] != '\0' ? path : "unnamed memory");
++    return true;
++}
++
++Place Locate(std::uintptr_t address) {
++    static char buffer[4096];
++    static char line[512];
++    Place place;
++    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return place;
++    }
++    std::size_t length = 0;
++    bool found = false;
++    ssize_t got = 0;
++    while (!found && (got = read(fd, buffer, sizeof(buffer))) > 0) {
++        for (ssize_t i = 0; i < got && !found; ++i) {
++            if (buffer[i] != '\n') {
++                if (length + 1 < sizeof(line)) {
++                    line[length++] = buffer[i];
++                }
++                continue;
++            }
++            line[length] = '\0';
++            length = 0;
++            found = ParseLine(line, address, place);
++        }
++    }
++    close(fd);
++    return place;
++}
++
++void Describe(std::uintptr_t address, char* out, std::size_t size) {
++    const Place place = Locate(address);
++    if (place.end == 0) {
++        std::snprintf(out, size, "%#lx (nothing mapped)", static_cast<unsigned long>(address));
++        return;
++    }
++    std::snprintf(out, size, "%s+%#lx", place.name,
++                  static_cast<unsigned long>(address - place.begin + place.file_offset));
++}
++
++} // namespace
++
++void ReportFatalSignal(int signal, const siginfo_t* info, const void* raw_context) {
++    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
++    if (raw_context == nullptr || reported.test_and_set()) {
++        return;
++    }
++    const auto& state = static_cast<const ucontext_t*>(raw_context)->uc_mcontext;
++#if defined(__aarch64__)
++    const auto pc = static_cast<std::uintptr_t>(state.pc);
++    const auto lr = static_cast<std::uintptr_t>(state.regs[30]);
++    auto frame = static_cast<std::uintptr_t>(state.regs[29]);
++#else
++    const auto pc = static_cast<std::uintptr_t>(state.gregs[REG_RIP]);
++    const std::uintptr_t lr = 0;
++    auto frame = static_cast<std::uintptr_t>(state.gregs[REG_RBP]);
++#endif
++    char thread[17]{};
++    prctl(PR_GET_NAME, thread);
++    const char* const name = signal == SIGSEGV  ? "SIGSEGV"
++                             : signal == SIGBUS ? "SIGBUS"
++                             : signal == SIGILL ? "SIGILL"
++                                                : "signal";
++    static char where[160];
++    static char text[400];
++    Describe(pc, where, sizeof(where));
++    std::snprintf(text, sizeof(text), "%s in %s, thread %s, address %#lx", name, where, thread,
++                  static_cast<unsigned long>(
++                      info != nullptr ? reinterpret_cast<std::uintptr_t>(info->si_addr) : 0));
++    ReportError("CRASH", text);
++    Say("\nCATONIX_CRASH ");
++    Say(text);
++    Say("\n");
++
++#if defined(__aarch64__)
++    for (int i = 0; i < 31; ++i) {
++        std::snprintf(text, sizeof(text), "%sx%d=%#lx", i % 6 == 0 ? "\nCATONIX_CRASH " : " ", i,
++                      static_cast<unsigned long>(state.regs[i]));
++        Say(text);
++    }
++    std::snprintf(text, sizeof(text), " sp=%#lx\n", static_cast<unsigned long>(state.sp));
++    Say(text);
++#endif
++
++    // The return address first: a function that just called something may have no frame yet.
++    int count = 0;
++    const auto call = [&](std::uintptr_t address) {
++        Describe(address, where, sizeof(where));
++        std::snprintf(text, sizeof(text), "CATONIX_CRASH #%d %s\n", count++, where);
++        Say(text);
++    };
++    call(pc);
++    if (lr != 0) {
++        call(lr);
++    }
++    Place stack;
++    while (count < MaxFrames && frame != 0 && frame % sizeof(std::uintptr_t) == 0) {
++        if (frame < stack.begin || frame + 16 > stack.end) {
++            stack = Locate(frame);
++            if (!stack.readable || frame + 16 > stack.end) {
++                break;
++            }
++        }
++        const auto* const record = reinterpret_cast<const std::uintptr_t*>(frame);
++        if (record[1] == 0) {
++            break;
++        }
++        call(record[1]);
++        if (record[0] <= frame) {
++            break;
++        }
++        frame = record[0];
++    }
++}
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/crash_report.h b/src/platform/catonix/crash_report.h
+new file mode 100644
+index 0000000..0ffd7bf
+--- /dev/null
++++ b/src/platform/catonix/crash_report.h
+@@ -0,0 +1,14 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <csignal>
++
++namespace Platform::Catonix {
++
++/// Names the thread, the library and the offset of a fault nothing could handle, with the calls
++/// that led there. Goes to stdout, and in one line to the status file. Only the first one counts.
++void ReportFatalSignal(int signal, const siginfo_t* info, const void* raw_context);
 +
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/exports.map b/src/platform/catonix/exports.map

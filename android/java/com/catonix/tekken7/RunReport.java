@@ -25,7 +25,10 @@ final class RunReport {
                 : running ? "The game's code started, but no picture came"
                 : "The core stopped before the game's code started";
         String end;
-        if (reason == REASON_LOW_MEMORY || reason == REASON_SIGNALED) {
+        if (s.contains("\nerror=CRASH") || s.contains("\nerror=CORE_STOPPED")) {
+            // The core stops itself after a fault. Android calls that a signal, not a crash.
+            end = ". Then the emulator crashed.";
+        } else if (reason == REASON_LOW_MEMORY || reason == REASON_SIGNALED) {
             boolean drive = s.contains("\nstage=SOURCE_USB") || s.contains("\nstage=SOURCE_SD");
             end = reason == REASON_SIGNALED && drive ? ". Android closed it: memory ran out, or the drive came loose."
                     : ". Android closed it, most likely because memory ran out.";
