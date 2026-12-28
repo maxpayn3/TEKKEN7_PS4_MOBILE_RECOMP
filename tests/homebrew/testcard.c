@@ -36,6 +36,7 @@ struct imports {
     int (*fiber_return)(u64 value, u64* arg_when_back);
     int (*sound_create)(const void* options, const void* allocator, u64* handle);
     int (*not_there)(void); // a library function that doesn't exist: answers with an error
+    int (*load_module)(int id);
 };
 
 extern volatile struct imports imports __attribute__((visibility("hidden")));
@@ -170,6 +171,7 @@ static int take_memory(struct sound_buffer* buffer) {
 
 static int sound_works(void* room) {
     *(u64*)room = 0;
+    if (imports.load_module(0xB) != 0) return 2; // the sound library is only there once a game asks for it
     const struct { int (*give)(struct sound_buffer*); int (*take)(struct sound_buffer*); u64 user; } allocator =
         {give_memory, take_memory, (u64)room};
     u64 handle = 0;

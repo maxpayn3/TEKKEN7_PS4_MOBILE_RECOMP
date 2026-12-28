@@ -77,6 +77,8 @@ s32 ThreadJoin(void* thread, void**) {
     return 0;
 }
 
+s32 LoadModule(s32) { return 0; }
+
 struct Allocator { u64 give, take, user; };
 struct Buffer { void* at; u64 size, reserved[5], user; };
 /// As the sound library does it: the memory comes from a function of the game.
@@ -127,6 +129,7 @@ int main(int argc, char** argv) {
     imports[21] = Veneer(sceFiberReturnToThread, "sceFiberReturnToThread");
     imports[22] = Veneer(SoundCreate, "sceNgs2SystemCreateWithAllocator");
     imports[23] = GuestCpu::AddGuestEntryPoint(GuestCpu::MakeUnsupportedHleCallAdapter(), "not_there");
+    imports[24] = Veneer(LoadModule, "sceSysmoduleLoadModule");
     __builtin___clear_cache(reinterpret_cast<char*>(at), reinterpret_cast<char*>(at + Size));
     mprotect(at, Size, PROT_READ);
     code = {reinterpret_cast<std::uintptr_t>(at), Size, true, false};
