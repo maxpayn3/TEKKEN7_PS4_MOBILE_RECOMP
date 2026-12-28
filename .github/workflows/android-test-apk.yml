@@ -82,6 +82,12 @@ jobs:
           S="$RUNNER_TEMP/work/core"; CXX=$(ls "$ANDROID_HOME/ndk/$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++)
           "$CXX" -std=c++20 -O1 -fno-omit-frame-pointer -static -DSTATIC_TEST -DFMT_HEADER_ONLY -I "$S/src" -I "$S/externals/fmt/include" tests/profile/profile_test.cpp "$S/src/platform/catonix/work_profile.cpp" -o "$RUNNER_TEMP/profile_test"
           timeout 120 qemu-aarch64-static -cpu cortex-a710 "$RUNNER_TEMP/profile_test"
+      - name: Pendrive test on a simulated phone CPU
+        if: steps.apk.outputs.cache-hit != 'true'
+        run: |
+          S="$RUNNER_TEMP/work/core"; CXX=$(ls "$ANDROID_HOME/ndk/$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++)
+          "$CXX" -std=c++23 -O2 -static -DFMT_HEADER_ONLY -I tests/drive/stand-ins -I "$S/src" -I "$S/externals/fmt/include" tests/drive/drive_test.cpp tests/drive/stand-ins/stand-ins.cpp "$S/src/common/io_file.cpp" -o "$RUNNER_TEMP/drive_test"
+          timeout 120 qemu-aarch64-static -cpu cortex-a710 "$RUNNER_TEMP/drive_test" "$(mktemp -d)"
       - name: Pack the APK
         if: steps.apk.outputs.cache-hit != 'true'
         run: |

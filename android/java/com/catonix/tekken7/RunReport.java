@@ -15,7 +15,7 @@ final class RunReport {
         if (s.contains("\nerror=VULKAN_MISSING")) return "This phone's Vulkan driver couldn't be opened.";
         if (s.contains("\nerror=CONTENT_INVALID")) return "The core refused eboot.bin: it isn't a PS4 program it can read.";
         if (s.contains("\nerror=RESTART_REQUESTED")) return "The game asked to restart itself. This build can't do that yet.";
-        if (s.contains("\nerror=DRIVE_LOST")) {
+        if (s.lastIndexOf("\nerror=DRIVE_LOST") > s.lastIndexOf("\nstage=DRIVE_BACK")) {
             return "The pendrive disconnected while the game was running."
                     + "\nPlug it in firmly, then press PLAY again.";
         }

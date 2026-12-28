@@ -83,6 +83,7 @@ public final class LauncherTests {
         check("pendrive path is removed", "open <game>/eboot.bin", s.clean("open /mnt/media_rw/1A2B-3C4D/My Games/T7/eboot.bin"));
         check("picker address is removed", "no <document> now", s.clean("no content://com.android.externalstorage.documents/tree/1A2B-3C4D%3AMy%20Games now"));
 
+        check("a drive that came back is not blamed", false, RunReport.describe("stage=RUNNING\nstage=FIRST_FRAME\nerror=DRIVE_LOST detail=I/O error\nstage=DRIVE_BACK\n", 1).contains("pendrive disconnected"));
         check("lost drive is named", true, RunReport.describe("stage=RUNNING\nstage=FIRST_FRAME\nerror=DRIVE_LOST detail=I/O error\n", 1).contains("pendrive disconnected"));
         check("read error is named", true, RunReport.describe("stage=STARTING\nstage=RUNNING\nerror=GAME_READ_FAILED detail=I/O error\n", 5).contains("pendrive"));
         check("a pulled pendrive is named", true, RunReport.describe("stage=STARTING\nstage=SOURCE_USB_DIRECT\nstage=RUNNING\n", 2).contains("came loose"));

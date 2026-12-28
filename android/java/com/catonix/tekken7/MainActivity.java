@@ -110,6 +110,8 @@ public final class MainActivity extends Activity {
         LinearLayout test = card(page, "Test settings");
         test.addView(toggle("Show FPS", prefs.fps(), prefs::fps));
         test.addView(toggle("Touch controls", prefs.touch(), prefs::touch));
+        test.addView(toggle("Careful drawing (slower, only if the picture looks wrong)",
+                prefs.carefulDrawing(), prefs::carefulDrawing));
         test.addView(toggle("Fast CPU mode (quicker, may crash)", prefs.fastCpu(), prefs::fastCpu));
 
         test.addView(toggle("Test: read the drive through Android's file access (slower)", prefs.testPicker(), on -> {
