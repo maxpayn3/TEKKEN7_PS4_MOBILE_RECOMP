@@ -10,6 +10,7 @@ public:
     VmaAllocator allocator{};
     vk::Device GetDevice() const { return device; }
     vk::PhysicalDevice GetPhysicalDevice() const { return physical; }
+    u32 GetGraphicsQueueFamilyIndex() const { return 0; }
     VmaAllocator GetAllocator() const { return allocator; }
     bool IsShaderOutputLayerSupported() const { return true; }
     bool IsGeometryStageSupported() const { return true; }

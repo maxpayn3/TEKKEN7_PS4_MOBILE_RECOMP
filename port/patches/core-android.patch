@@ -7878,10 +7878,10 @@ index 0000000..7b94515
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/pass_clock.cpp b/src/video_core/renderer_vulkan/pass_clock.cpp
 new file mode 100644
-index 0000000..aa17a27
+index 0000000..3a4250c
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/pass_clock.cpp
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,115 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7889,17 +7889,15 @@ index 0000000..aa17a27
 +#include <map>
 +#include <fmt/format.h>
 +
-+#include "common/logging/log.h"
 +#include "video_core/renderer_vulkan/pass_clock.h"
 +#include "video_core/renderer_vulkan/vk_instance.h"
-+#include "video_core/renderer_vulkan/vk_master_semaphore.h"
 +
 +namespace Vulkan {
 +
-+constexpr std::chrono::seconds Pause{15};
-+constexpr size_t MaxToLog = 14;
++constexpr size_t MaxToName = 14;
 +
-+PassClock::PassClock(const Instance& instance_) : instance{instance_} {
++PassClock::PassClock(const Instance& instance_, std::chrono::milliseconds pause_)
++    : instance{instance_}, pause{pause_} {
 +    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
 +    const u32 bits = families[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
 +    if (bits == 0) {
@@ -7917,7 +7915,7 @@ index 0000000..aa17a27
 +}
 +
 +void PassClock::StartCommands(vk::CommandBuffer cmdbuf) {
-+    if (!pool || measuring || waiting || std::chrono::steady_clock::now() - last < Pause) {
++    if (!pool || measuring || waiting || std::chrono::steady_clock::now() - last < pause) {
 +        return;
 +    }
 +    cmdbuf.resetQueryPool(*pool, 0, MaxPasses * 2);
@@ -7956,21 +7954,21 @@ index 0000000..aa17a27
 +    }
 +}
 +
-+void PassClock::Collect(const MasterSemaphore& semaphore) {
-+    if (!waiting || !semaphore.IsFree(last_tick)) {
-+        return;
++std::string PassClock::Collect(u64 gpu_tick) {
++    if (!waiting || gpu_tick < last_tick) {
++        return {};
 +    }
 +    waiting = false;
 +    last = std::chrono::steady_clock::now();
 +    if (names.empty()) {
-+        return;
++        return {};
 +    }
 +    std::vector<u64> times(names.size() * 2);
 +    const auto result = instance.GetDevice().getQueryPoolResults(
 +        *pool, 0, u32(times.size()), times.size() * sizeof(u64), times.data(), sizeof(u64),
 +        vk::QueryResultFlagBits::e64);
 +    if (result != vk::Result::eSuccess) {
-+        return;
++        return {};
 +    }
 +    struct Sum {
 +        double ms{};
@@ -7991,20 +7989,20 @@ index 0000000..aa17a27
 +    std::ranges::sort(sorted,
 +                      [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
 +    std::string text;
-+    for (size_t i = 0; i < std::min(sorted.size(), MaxToLog); ++i) {
++    for (size_t i = 0; i < std::min(sorted.size(), MaxToName); ++i) {
 +        const auto& [name, sum] = sorted[i];
 +        text += fmt::format(" [{}]={:.1f}ms/{}", name, sum.ms, sum.passes);
 +    }
-+    LOG_INFO(Render_Vulkan, "CATONIX_GPU_TIME {:.1f} ms in {} passes:{}", all, names.size(), text);
++    return fmt::format("{:.1f} ms in {} passes:{}", all, names.size(), text);
 +}
 +
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/pass_clock.h b/src/video_core/renderer_vulkan/pass_clock.h
 new file mode 100644
-index 0000000..ed5342d
+index 0000000..37dbaf4
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/pass_clock.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,63 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -8021,13 +8019,13 @@ index 0000000..ed5342d
 +namespace Vulkan {
 +
 +class Instance;
-+class MasterSemaphore;
 +
-+/// Now and then asks the GPU how long each pass of one frame takes, and logs the costliest ones. A
++/// Now and then asks the GPU how long each pass of one frame takes. A
 +/// frame's time as a whole doesn't tell what to make cheaper.
 +class PassClock {
 +public:
-+    explicit PassClock(const Instance& instance);
++    explicit PassClock(const Instance& instance,
++                       std::chrono::milliseconds pause = std::chrono::seconds{15});
 +
 +    /// A command buffer starts or ends.
 +    void StartCommands(vk::CommandBuffer cmdbuf);
@@ -8043,8 +8041,8 @@ index 0000000..ed5342d
 +    }
 +    void Stop(vk::CommandBuffer cmdbuf);
 +
-+    /// Logs a frame that the GPU is through with.
-+    void Collect(const MasterSemaphore& semaphore);
++    /// Describes a measured frame once the GPU has got as far as its last tick, else gives nothing.
++    std::string Collect(u64 gpu_tick);
 +
 +private:
 +    static constexpr u32 MaxPasses = 512;
@@ -8054,6 +8052,7 @@ index 0000000..ed5342d
 +    void Open(vk::CommandBuffer cmdbuf, std::string name);
 +
 +    const Instance& instance;
++    std::chrono::milliseconds pause;
 +    vk::UniqueQueryPool pool;
 +    double period{};
 +    u64 valid_bits{};
@@ -11325,7 +11324,7 @@ index a1dc5fd..8dc0b73 100644
  
  } // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-index 290a78a..41594c5 100644
+index 290a78a..1313a9f 100644
 --- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
 @@ -5,6 +5,8 @@
@@ -11578,14 +11577,16 @@ index 290a78a..41594c5 100644
  
  #if TRACY_GPU_ENABLED
      auto* profiler_ctx = instance.GetProfilerContext();
-@@ -168,7 +373,29 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -168,7 +373,31 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
  #endif
  
      EndRendering();
 +#ifdef ENABLE_CATONIX_ANDROID
 +    COUNT_WORK(Submit);
 +    pass_clock.EndCommands(current_cmdbuf, signal_value);
-+    pass_clock.Collect(master_semaphore);
++    if (const auto times = pass_clock.Collect(master_semaphore.KnownGpuTick()); !times.empty()) {
++        LOG_INFO(Render_Vulkan, "CATONIX_GPU_TIME {}", times);
++    }
 +    gpu_clock.Stop(current_cmdbuf, signal_value);
 +    gpu_clock.Collect(master_semaphore);
 +#endif
@@ -11608,7 +11609,7 @@ index 290a78a..41594c5 100644
  
      const vk::Semaphore timeline = master_semaphore.Handle();
      info.AddSignal(timeline, signal_value);
-@@ -190,8 +417,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -190,8 +419,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
          .waitSemaphoreCount = info.num_wait_semas,
          .pWaitSemaphores = info.wait_semas.data(),
          .pWaitDstStageMask = wait_stage_masks.data(),
@@ -11619,7 +11620,7 @@ index 290a78a..41594c5 100644
          .signalSemaphoreCount = info.num_signal_semas,
          .pSignalSemaphores = info.signal_semas.data(),
      };
-@@ -200,6 +427,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -200,6 +429,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
      auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
      ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
  

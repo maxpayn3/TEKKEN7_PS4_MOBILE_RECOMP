@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "video_core/renderer_vulkan/layer_check.h"
+#include "video_core/renderer_vulkan/pass_clock.h"
 #include "video_core/renderer_vulkan/pipeline_store.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -48,6 +49,54 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL OnMessage(VkDebugUtilsMessageSeverityFlagB
     std::printf("VALIDATION %s\n", data->pMessage);
     ++validation_errors;
     return VK_FALSE;
+}
+
+/// Times clears of an image over a few rounds of three command buffers, as the scheduler does it.
+static bool TimesPasses(const Vulkan::Instance& instance, vk::CommandPool pool, vk::Queue queue) {
+    const vk::Device device = instance.device;
+    const VmaAllocationCreateInfo memory{.usage = VMA_MEMORY_USAGE_AUTO};
+    const VkImageCreateInfo info = vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D, .format = vk::Format::eR8G8B8A8Unorm, .extent = {1024, 1024, 1},
+        .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+        .usage = vk::ImageUsageFlagBits::eTransferDst};
+    VkImage image{};
+    VmaAllocation allocation{};
+    if (vmaCreateImage(instance.allocator, &info, &memory, &image, &allocation, nullptr) != VK_SUCCESS) return false;
+    const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    int asked = 0, reports = 0;
+    bool right = true;
+    {
+        Vulkan::PassClock clock{instance, std::chrono::milliseconds{0}};
+        for (u64 tick = 1; tick <= 24; ++tick) {
+            const auto cmdbuf = device.allocateCommandBuffers({.commandPool = pool, .commandBufferCount = 1}).value.at(0);
+            (void)cmdbuf.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+            clock.StartCommands(cmdbuf);
+            const vk::ImageMemoryBarrier barrier{.dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eGeneral, .image = image, .subresourceRange = all};
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, barrier);
+            // More of them than there is room for, in some rounds. The last one is left open.
+            const int passes = tick > 12 ? 400 : 4;
+            for (int i = 0; i < passes; ++i) {
+                clock.Start(cmdbuf, [&] { ++asked; return std::string{i % 2 ? "odd" : "even"}; });
+                if (i < 8) cmdbuf.clearColorImage(vk::Image{image}, vk::ImageLayout::eGeneral, vk::ClearColorValue{}, all);
+                if (i + 1 < passes) clock.Stop(cmdbuf);
+            }
+            clock.EndCommands(cmdbuf, tick);
+            right &= clock.Collect(tick - 1).empty(); // the GPU is not there yet
+            (void)cmdbuf.end();
+            (void)queue.submit(vk::SubmitInfo{.commandBufferCount = 1, .pCommandBuffers = &cmdbuf});
+            (void)queue.waitIdle();
+            if (const auto text = clock.Collect(tick); !text.empty()) {
+                if (++reports == 1) std::printf("pass clock: %s\n", text.c_str());
+                const bool full = tick > 12;
+                right &= tick % 3 == 0 && text.find(full ? " in 512 passes:" : " in 12 passes:") != std::string::npos &&
+                         text.find(full ? "[even]" : "/6 [") != std::string::npos && !text.starts_with("0.0 ms");
+            }
+        }
+    }
+    vmaDestroyImage(instance.allocator, image, allocation);
+    std::printf("pass clock: %d reports, names asked %d times\n", reports, asked);
+    return right && reports == 8;
 }
 
 int main(int, char** argv) {
@@ -105,8 +154,9 @@ int main(int, char** argv) {
         Vulkan::PipelineStore store{instance, file};
         keeps &= std::filesystem::exists(file); // cut short, so not used and not removed either
     }
-    const bool ok = works && keeps && validation_errors == 0;
-    std::printf("%s: layers %s, pipeline file %s, %d validation errors\n", ok ? "PASS" : "FAIL", works ? "right" : "wrong",
-                keeps ? "right" : "wrong", validation_errors);
+    const bool times = TimesPasses(instance, pool, scheduler.queue);
+    const bool ok = works && keeps && times && validation_errors == 0;
+    std::printf("%s: layers %s, pipeline file %s, pass clock %s, %d validation errors\n", ok ? "PASS" : "FAIL", works ? "right" : "wrong",
+                keeps ? "right" : "wrong", times ? "right" : "wrong", validation_errors);
     return ok ? 0 : 1;
 }
