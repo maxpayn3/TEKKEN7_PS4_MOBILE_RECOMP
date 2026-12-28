@@ -157,7 +157,7 @@ public final class LauncherTests {
         File folder = Files.createTempDirectory("convert").toFile(), start = new File(folder, "start");
         Files.writeString(start.toPath(), "#!/bin/sh\nexec qemu-aarch64-static -cpu cortex-a710 " + program + " \"$@\"\n");
         check("the converter can start", true, start.setExecutable(true));
-        check("own test programs", "own test programs on this processor: 699 of 699 right",
+        check("own test programs", "own test programs on this processor: 708 of 708 right",
                 new NativeConverter(start).check(pack, folder).lines().findFirst().orElse(""));
         File out = new File(folder, "a.native"), piped = new File(folder, "b.native");
         int[] last = {-1};
