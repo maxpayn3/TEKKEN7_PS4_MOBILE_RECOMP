@@ -76,6 +76,12 @@ jobs:
           S="$RUNNER_TEMP/work/core/src"; CXX=$(ls "$ANDROID_HOME/ndk/$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++)
           "$CXX" -std=c++20 -O1 -fno-omit-frame-pointer -static -I "$S" tests/crash/crash_test.cpp "$S/platform/catonix/crash_report.cpp" -o "$RUNNER_TEMP/crash_test"
           qemu-aarch64-static -cpu cortex-a710 "$RUNNER_TEMP/crash_test"
+      - name: Work profile test on a simulated phone CPU
+        if: steps.apk.outputs.cache-hit != 'true'
+        run: |
+          S="$RUNNER_TEMP/work/core"; CXX=$(ls "$ANDROID_HOME/ndk/$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++)
+          "$CXX" -std=c++20 -O1 -fno-omit-frame-pointer -static -DSTATIC_TEST -DFMT_HEADER_ONLY -I "$S/src" -I "$S/externals/fmt/include" tests/profile/profile_test.cpp "$S/src/platform/catonix/work_profile.cpp" -o "$RUNNER_TEMP/profile_test"
+          timeout 120 qemu-aarch64-static -cpu cortex-a710 "$RUNNER_TEMP/profile_test"
       - name: Pack the APK
         if: steps.apk.outputs.cache-hit != 'true'
         run: |

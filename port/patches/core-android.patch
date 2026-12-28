@@ -3647,10 +3647,10 @@ index 0000000..c82fe4c
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/work_profile.cpp b/src/platform/catonix/work_profile.cpp
 new file mode 100644
-index 0000000..9cde797
+index 0000000..676df8f
 --- /dev/null
 +++ b/src/platform/catonix/work_profile.cpp
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,248 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3729,6 +3729,7 @@ index 0000000..9cde797
 +std::atomic<u32> current{};
 +u64 own_base{};
 +u64 own_end{};
++u64 stack_bottom{};
 +u64 stack_top{};
 +
 +bool IsOwn(u64 address) {
@@ -3764,9 +3765,16 @@ index 0000000..9cde797
 +        }
 +    };
 +    note(lr);
++    // Libraries without frames use the frame register for anything, so it can hold any number, and
++    // another signal handler can have a stack of its own. Only this thread's stack is read, and
++    // only the part in use, which is always there.
++    if (sp < stack_bottom || sp >= stack_top) {
++        errno = saved_errno;
++        return;
++    }
 +    u64 lowest = sp;
 +    for (size_t i = 0; i < MaxDepth; ++i) {
-+        if (frame < lowest || frame + 16 > stack_top || frame % 8 != 0) {
++        if (frame < lowest || frame > stack_top - 16 || frame % 8 != 0) {
 +            break;
 +        }
 +        const auto* const words = reinterpret_cast<const u64*>(frame);
@@ -3818,7 +3826,8 @@ index 0000000..9cde797
 +    size_t size = 0;
 +    pthread_attr_getstack(&attributes, &stack, &size);
 +    pthread_attr_destroy(&attributes);
-+    stack_top = reinterpret_cast<u64>(stack) + size;
++    stack_bottom = reinterpret_cast<u64>(stack);
++    stack_top = stack_bottom + size;
 +
 +    struct sigaction action {};
 +    action.sa_sigaction = &OnSample;
