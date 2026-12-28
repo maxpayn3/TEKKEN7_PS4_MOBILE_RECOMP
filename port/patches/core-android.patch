@@ -8540,7 +8540,7 @@ index b8f5f9f..de330c4 100644
          .objectType = HandleType::objectType,
          .objectHandle = reinterpret_cast<u64>(static_cast<typename HandleType::NativeType>(handle)),
 diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
-index afcd3d8..3de539e 100644
+index afcd3d8..5d692e5 100644
 --- a/src/video_core/renderer_vulkan/vk_presenter.cpp
 +++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
 @@ -23,6 +23,11 @@
@@ -8569,6 +8569,32 @@ index afcd3d8..3de539e 100644
      // Recreate the swapchain if the window was resized.
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
+@@ -1166,16 +1178,16 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
+     }
+ 
+     // Present to swapchain.
+-    {
++    const bool presented = [&] {
+         std::scoped_lock submit_lock{Scheduler::submit_mutex};
+-        const bool presented = swapchain.Present();
+-        if (trace) {
+-            LOG_INFO(Render_Vulkan, "BACHATA_PRESENT_TRACE id={} stage=present_done ok={}", trace_id,
+-                     presented);
+-        }
+-        if (!presented) {
+-            swapchain.Recreate(window.GetWidth(), window.GetHeight());
+-        }
++        return swapchain.Present();
++    }();
++    if (trace) {
++        LOG_INFO(Render_Vulkan, "BACHATA_PRESENT_TRACE id={} stage=present_done ok={}", trace_id,
++                 presented);
++    }
++    if (!presented) {
++        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+     }
+ 
+     free_frame();
 @@ -1193,9 +1205,15 @@ Frame* Presenter::GetRenderFrame() {
          std::unique_lock lock{free_mutex};
          if (nonblock) {
@@ -9188,10 +9214,10 @@ index f381ca4..bfdfad1 100644
  
  } // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
-index 97d222a..f31bda3 100644
+index 97d222a..71bdcc9 100644
 --- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
 +++ b/src/video_core/renderer_vulkan/vk_swapchain.cpp
-@@ -3,7 +3,9 @@
+@@ -3,13 +3,16 @@
  
  #include <algorithm>
  #include <atomic>
@@ -9201,7 +9227,14 @@ index 97d222a..f31bda3 100644
  #include "common/assert.h"
  #include "common/logging/log.h"
  #include "core/emulator_settings.h"
-@@ -25,6 +27,9 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
+ #include "imgui/renderer/imgui_core.h"
+ #include "sdl_window.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_swapchain.h"
+ 
+ namespace Vulkan {
+@@ -25,6 +28,9 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
      FindPresentFormat();
      std::fprintf(stderr, "BACHATA_SWAPCHAIN_FORMAT_READY\n");
      FindPresentMode();
@@ -9211,7 +9244,7 @@ index 97d222a..f31bda3 100644
      std::fprintf(stderr, "BACHATA_SWAPCHAIN_MODE_READY\n");
  
      Create(window.GetWidth(), window.GetHeight());
-@@ -34,6 +39,35 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
+@@ -34,8 +40,38 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
      std::fprintf(stderr, "BACHATA_IMGUI_READY\n");
  }
  
@@ -9246,8 +9279,11 @@ index 97d222a..f31bda3 100644
 +
  Swapchain::~Swapchain() {
      Destroy();
++    FreeRetiredSemaphores(true);
      instance.GetInstance().destroySurfaceKHR(surface);
-@@ -46,7 +80,19 @@ void Swapchain::Create(u32 width_, u32 height_) {
+ }
+ 
+@@ -46,7 +82,19 @@ void Swapchain::Create(u32 width_, u32 height_) {
  
      Destroy();
  
@@ -9267,7 +9303,7 @@ index 97d222a..f31bda3 100644
  
      const std::array queue_family_indices = {
          instance.GetGraphicsQueueFamilyIndex(),
-@@ -78,6 +124,14 @@ void Swapchain::Create(u32 width_, u32 height_) {
+@@ -78,6 +126,14 @@ void Swapchain::Create(u32 width_, u32 height_) {
      };
  
      auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
@@ -9282,7 +9318,19 @@ index 97d222a..f31bda3 100644
      ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
                 vk::to_string(swapchain_result));
      swapchain = chain;
-@@ -111,6 +165,12 @@ void Swapchain::SetHDR(bool hdr) {
+@@ -97,7 +153,10 @@ void Swapchain::SetHDR(bool hdr) {
+         return;
+     }
+ 
+-    auto result = instance.GetDevice().waitIdle();
++    auto result = [&] {
++        std::scoped_lock submit_lock{Scheduler::submit_mutex};
++        return instance.GetDevice().waitIdle();
++    }();
+     if (result != vk::Result::eSuccess) {
+         LOG_WARNING(ImGui, "Failed to wait for Vulkan device idle on mode change: {}",
+                     vk::to_string(result));
+@@ -111,6 +170,12 @@ void Swapchain::SetHDR(bool hdr) {
  
  bool Swapchain::AcquireNextImage() {
      vk::Device device = instance.GetDevice();
@@ -9295,7 +9343,7 @@ index 97d222a..f31bda3 100644
      vk::Result result =
          device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
                                     image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
-@@ -118,8 +178,19 @@ bool Swapchain::AcquireNextImage() {
+@@ -118,8 +183,19 @@ bool Swapchain::AcquireNextImage() {
      switch (result) {
      case vk::Result::eSuccess:
          break;
@@ -9315,7 +9363,7 @@ index 97d222a..f31bda3 100644
      case vk::Result::eErrorOutOfDateKHR:
      case vk::Result::eErrorUnknown:
          needs_recreation = true;
-@@ -162,6 +233,12 @@ bool Swapchain::Present() {
+@@ -162,6 +238,12 @@ bool Swapchain::Present() {
      };
  
      auto result = instance.GetPresentQueue().presentKHR(present_info);
@@ -9328,7 +9376,16 @@ index 97d222a..f31bda3 100644
      if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR ||
          result == vk::Result::eErrorDeviceLost || result == vk::Result::eErrorSurfaceLostKHR) {
          if (result == vk::Result::eErrorDeviceLost) {
-@@ -259,6 +336,12 @@ void Swapchain::FindPresentMode() {
+@@ -181,6 +263,8 @@ bool Swapchain::Present() {
+     }
+ 
+     frame_index = (frame_index + 1) % image_count;
++    ++pictures_shown;
++    FreeRetiredSemaphores(false);
+ 
+     return !needs_recreation;
+ }
+@@ -259,6 +343,12 @@ void Swapchain::FindPresentMode() {
  void Swapchain::SetSurfaceProperties() {
      const auto [capabilities_result, capabilities] =
          instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
@@ -9341,19 +9398,71 @@ index 97d222a..f31bda3 100644
      ASSERT_MSG(capabilities_result == vk::Result::eSuccess,
                 "Failed to query surface capabilities: {}", vk::to_string(capabilities_result));
  
-@@ -304,6 +387,7 @@ void Swapchain::Destroy() {
+@@ -291,7 +381,11 @@ void Swapchain::SetSurfaceProperties() {
+ 
+ void Swapchain::Destroy() {
+     vk::Device device = instance.GetDevice();
+-    const auto wait_result = device.waitIdle();
++    // No other thread may hand the queue anything while the device is asked to become idle.
++    const auto wait_result = [&] {
++        std::scoped_lock submit_lock{Scheduler::submit_mutex};
++        return device.waitIdle();
++    }();
+     if (wait_result != vk::Result::eSuccess) {
+         LOG_WARNING(Render_Vulkan, "Failed to wait for device to become idle: {}",
+                     vk::to_string(wait_result));
+@@ -304,23 +398,36 @@ void Swapchain::Destroy() {
  
      if (swapchain) {
          device.destroySwapchainKHR(swapchain);
 +        swapchain = nullptr;
      }
  
++    // An idle device says nothing about the screen, which may still wait for the last picture's
++    // semaphore. They stay until many more pictures were shown.
      for (const auto& sem : image_acquired) {
+-        device.destroySemaphore(sem);
++        retired_semaphores.push_back({sem, pictures_shown});
+     }
+     for (const auto& sem : present_ready) {
+-        device.destroySemaphore(sem);
++        retired_semaphores.push_back({sem, pictures_shown});
+     }
+ 
+     image_acquired.clear();
+     present_ready.clear();
+ }
+ 
++void Swapchain::FreeRetiredSemaphores(bool all) {
++    static constexpr u64 PicturesToWait = 120;
++    while (!retired_semaphores.empty() &&
++           (all || retired_semaphores.front().pictures_shown + PicturesToWait <= pictures_shown)) {
++        instance.GetDevice().destroySemaphore(retired_semaphores.front().semaphore);
++        retired_semaphores.pop_front();
++    }
++}
++
+ void Swapchain::RefreshSemaphores() {
+     const vk::Device device = instance.GetDevice();
+     image_acquired.resize(image_count);
+     present_ready.resize(image_count);
++    frame_index %= image_count;
+ 
+     for (vk::Semaphore& semaphore : image_acquired) {
+         auto [semaphore_result, sem] = device.createSemaphore({});
 diff --git a/src/video_core/renderer_vulkan/vk_swapchain.h b/src/video_core/renderer_vulkan/vk_swapchain.h
-index 826705d..491bb46 100644
+index 826705d..deec680 100644
 --- a/src/video_core/renderer_vulkan/vk_swapchain.h
 +++ b/src/video_core/renderer_vulkan/vk_swapchain.h
-@@ -28,6 +28,12 @@ public:
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <deque>
+ #include <mutex>
+ #include <vector>
+ #include "common/types.h"
+@@ -28,6 +29,12 @@ public:
      /// Recreates the swapchain with a given size and current surface.
      void Recreate(u32 width, u32 height);
  
@@ -9366,7 +9475,29 @@ index 826705d..491bb46 100644
      /// Acquires the next image in the swapchain.
      bool AcquireNextImage();
  
-@@ -132,6 +138,10 @@ private:
+@@ -111,6 +118,9 @@ private:
+     /// Creates the image acquired and present ready semaphores
+     void RefreshSemaphores();
+ 
++    /// Destroys the semaphores of older swapchains that the screen can no longer be using.
++    void FreeRetiredSemaphores(bool all);
++
+ private:
+     const Instance& instance;
+     const Frontend::WindowSDL& window;
+@@ -126,12 +136,22 @@ private:
+     std::vector<vk::ImageView> images_view;
+     std::vector<vk::Semaphore> image_acquired;
+     std::vector<vk::Semaphore> present_ready;
++    struct RetiredSemaphore {
++        vk::Semaphore semaphore;
++        u64 pictures_shown;
++    };
++    std::deque<RetiredSemaphore> retired_semaphores;
++    u64 pictures_shown = 0;
+     u32 width = 0;
+     u32 height = 0;
+     u32 image_count = 0;
      u32 image_index = 0;
      u32 frame_index = 0;
      bool needs_recreation = true;

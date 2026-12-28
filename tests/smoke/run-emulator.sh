@@ -82,6 +82,12 @@ for i in 1 2 3; do adb shell am start -a android.settings.SETTINGS > /dev/null; 
 echo "game surface went away: $G0 to $(gone)"
 G=$(adb shell "ps -A | grep $P:game | awk '{print \$2}'"); echo "game process while away: $G"
 adb shell am start --activity-reorder-to-front -n $P/.GameActivity > /dev/null 2>&1 || adb shell input keyevent APP_SWITCH; sleep 15; shot 5-back-in-game
+# Coming back failed now and then, so go away and return a few more times.
+for i in 1 2 3; do
+    kill -0 $EMU 2>/dev/null || { echo "CHECK FAIL the emulator went down when the game came back"; break; }
+    adb shell am start -a android.settings.SETTINGS > /dev/null; sleep 5
+    adb shell am start --activity-reorder-to-front -n $P/.GameActivity > /dev/null 2>&1; sleep 6
+done
 echo "game process after coming back: $(adb shell "ps -A | grep $P:game | awk '{print \$2}'")"
 adb shell input keyevent BACK; sleep 3; shot 6-close-question
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
@@ -89,6 +95,7 @@ adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/
 adb pull /data/data/$P/files/core/shadPS4/screenshots out/ > /dev/null 2>&1; adb pull /data/anr out/ > /dev/null 2>&1; adb pull /data/tombstones out/ > /dev/null 2>&1
 for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
 grep -h CATONIX_PERF -r out/log | tail -5
+grep -hE "CATONIX_SPEED|CATONIX_WORK|surface changed" -r out/log | tail -9 | cut -c1-900
 echo "test program: $(grep -ahoE "say_[a-z]_[0-9]+" -r out/log | sort -u | tr '\n' ' ') (t = ms for its threads, n = threads that ran, g = GPU lists before the screen opened, f and a = 9 when fibers and the sound set-up work)"
 said() { if grep -aq "say_$1" -r out/log; then echo "CHECK PASS $2"; else echo "CHECK FAIL $2"; FAILED=1; fi; }
 said f_000009 "fibers"
