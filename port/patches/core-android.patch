@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..d4c3c67 100644
+index e56c54a..c67460d 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -46,7 +46,16 @@ index e56c54a..d4c3c67 100644
          src/core/fex/fex_guest_engine.cpp
          src/core/fex/fex_guest_engine.h
          src/core/guest_cpu/fex_guest_cpu.cpp
-@@ -1253,7 +1266,22 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1138,6 +1151,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+                src/video_core/renderer_vulkan/liverpool_to_vk.h
+                src/video_core/renderer_vulkan/vk_common.cpp
+                src/video_core/renderer_vulkan/vk_common.h
++               src/video_core/renderer_vulkan/spirv_variants.cpp
++               src/video_core/renderer_vulkan/spirv_variants.h
+                src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+                src/video_core/renderer_vulkan/vk_compute_pipeline.h
+                src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -1253,7 +1268,22 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -70,7 +79,7 @@ index e56c54a..d4c3c67 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1297,13 @@ add_executable(shadps4
+@@ -1269,6 +1299,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -84,7 +93,7 @@ index e56c54a..d4c3c67 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1361,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1363,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -183,10 +192,10 @@ index e96132b..91e0704 100644
      Crash();
  }
 diff --git a/src/common/io_file.cpp b/src/common/io_file.cpp
-index 249d0e0..7016e77 100644
+index 249d0e0..b2919ac 100644
 --- a/src/common/io_file.cpp
 +++ b/src/common/io_file.cpp
-@@ -139,8 +139,30 @@ namespace {
+@@ -139,8 +139,36 @@ namespace {
      }
  }
  
@@ -214,10 +223,16 @@ index 249d0e0..7016e77 100644
 +    read_error_handler = handler;
 +}
 +
++void ReportReadError(int error) {
++    if (read_error_handler != nullptr) {
++        read_error_handler(error);
++    }
++}
++
  IOFile::IOFile() = default;
  
  IOFile::IOFile(const std::string& path, FileAccessMode mode, FileType type, FileShareFlag flag) {
-@@ -192,8 +214,15 @@ int IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, FileS
+@@ -192,8 +220,15 @@ int IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, FileS
          result = _wfopen_s(&file, path.c_str(), AccessModeToWStr(mode, type));
      }
  #else
@@ -235,7 +250,7 @@ index 249d0e0..7016e77 100644
  #endif
  
      if (!IsOpen()) {
-@@ -229,6 +258,18 @@ void IOFile::Close() {
+@@ -229,6 +264,18 @@ void IOFile::Close() {
  #endif
  }
  
@@ -255,7 +270,7 @@ index 249d0e0..7016e77 100644
      if (!IsOpen()) {
          return;
 diff --git a/src/common/io_file.h b/src/common/io_file.h
-index d4e4b2e..2fec226 100644
+index d4e4b2e..f713d0e 100644
 --- a/src/common/io_file.h
 +++ b/src/common/io_file.h
 @@ -168,7 +168,11 @@ public:
@@ -294,7 +309,7 @@ index d4e4b2e..2fec226 100644
      std::filesystem::path file_path;
      FileAccessMode file_access_mode{};
      FileType file_type{};
-@@ -233,6 +244,17 @@ private:
+@@ -233,6 +244,20 @@ private:
      uintptr_t file_mapping = 0;
  };
  
@@ -309,14 +324,38 @@ index d4e4b2e..2fec226 100644
 +using ReadErrorHandler = void (*)(int error);
 +void SetReadErrorHandler(ReadErrorHandler handler);
 +
++/// Hands an error that did not come from an IOFile to the same handler.
++void ReportReadError(int error);
++
  u64 GetDirectorySize(const std::filesystem::path& path);
  
  } // namespace Common::FS
 diff --git a/src/common/logging/log.cpp b/src/common/logging/log.cpp
-index a50090f..69b8ece 100644
+index a50090f..85b99fc 100644
 --- a/src/common/logging/log.cpp
 +++ b/src/common/logging/log.cpp
-@@ -201,6 +201,10 @@ void Setup(std::string_view shadps4_filename) {
+@@ -1,9 +1,12 @@
+ // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <chrono>
+ #include <cstdlib>
++#include <filesystem>
+ #include <iostream>
+ #include <string>
++#include <thread>
+ #include <fmt/std.h>
+ #include <spdlog/sinks/async_sink.h>
+ #include <spdlog/sinks/dup_filter_sink.h>
+@@ -12,6 +15,7 @@
+ #endif
+ 
+ #include "common/assert.h"
++#include "common/io_file.h"
+ #include "common/logging/log.h"
+ #include "common/logging/log_file_sink.h"
+ #include "common/types.h"
+@@ -201,6 +205,10 @@ void Setup(std::string_view shadps4_filename) {
  #endif
  
      g_console_sink->set_pattern("%^%v%$");
@@ -326,6 +365,23 @@ index a50090f..69b8ece 100644
 +#endif
  
      // Setup file
+ 
+@@ -249,6 +257,16 @@ void Terminate() {
+         LOG_CRITICAL(Debug, "Exiting without exception");
+ 
+         std::quick_exit(std::to_underlying(ShadPs4ReturnCode::TERMINATE_WITHOUT_EXCEPTION));
++    } catch (const std::filesystem::filesystem_error& error) {
++        LOG_CRITICAL(Debug, "Exception: {}", static_cast<const std::exception&>(error));
++#ifdef ENABLE_CATONIX_ANDROID
++        // The drive with the game was probably pulled out. The app tells the player on screen, so
++        // leave that up for a moment. Nothing can go on without the game's files.
++        Common::FS::ReportReadError(error.code().value());
++        Flush();
++        std::this_thread::sleep_for(std::chrono::seconds{6});
++#endif
++        std::quick_exit(std::to_underlying(ShadPs4ReturnCode::TERMINATE_WITH_EXCEPTION));
+     } catch (const std::exception& exception) {
+         LOG_CRITICAL(Debug, "Exception: {}", exception);
  
 diff --git a/src/common/logging/log_file_sink.h b/src/common/logging/log_file_sink.h
 index 5d6505a..5f211b8 100644
@@ -440,7 +496,7 @@ index ad64271..f233202 100644
  #endif
  }
 diff --git a/src/core/devtools/layer.cpp b/src/core/devtools/layer.cpp
-index ccee9e9..b60c0c6 100644
+index ccee9e9..b1df349 100644
 --- a/src/core/devtools/layer.cpp
 +++ b/src/core/devtools/layer.cpp
 @@ -15,6 +15,9 @@
@@ -453,12 +509,18 @@ index ccee9e9..b60c0c6 100644
  #include "video_core/renderer_vulkan/vk_presenter.h"
  #include "widget/frame_dump.h"
  #include "widget/frame_graph.h"
-@@ -272,7 +275,17 @@ void L::DrawAdvanced() {
+@@ -272,7 +275,23 @@ void L::DrawAdvanced() {
  }
  
  void L::DrawSimple() {
 +#ifdef ENABLE_CATONIX_ANDROID
 +    Text("Time %s", Platform::Catonix::RunTime().c_str());
++    if (Platform::Catonix::DriveLost()) {
++        PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
++        TextUnformatted("The pendrive disconnected.\nPlug it in firmly and start again.");
++        PopStyleColor();
++        return;
++    }
 +    // The presenter's own rate also counts the black frames it draws while the game loads.
 +    const float frameRate = Platform::Catonix::GameFps();
 +    if (frameRate <= 0.0f) {
@@ -2296,10 +2358,10 @@ index 13733ed..7c75977 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..c2b015b
+index 0000000..86672dd
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,365 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2443,7 +2505,29 @@ index 0000000..c2b015b
 +    return fd;
 +}
 +
++bool IsDriveGone(int error) {
++    switch (error) {
++    case EIO:
++    case ENODEV:
++    case ENXIO:
++    case ENOTCONN:
++    case ESTALE:
++        return true;
++    default:
++        return false;
++    }
++}
++
++std::atomic<bool> drive_lost{false};
++
 +void OnReadError(int error) {
++    static const std::string source = Env("CATONIX_GAME_SOURCE");
++    if (IsDriveGone(error) && (source.starts_with("USB") || source.starts_with("SD"))) {
++        if (!drive_lost.exchange(true)) {
++            ReportError("DRIVE_LOST", std::strerror(error));
++        }
++        return;
++    }
 +    static std::atomic<int> reported{0};
 +    if (reported.fetch_add(1) < 20) {
 +        ReportError("GAME_READ_FAILED", std::strerror(error));
@@ -2451,6 +2535,10 @@ index 0000000..c2b015b
 +}
 +
 +} // namespace
++
++bool DriveLost() {
++    return drive_lost.load(std::memory_order_relaxed);
++}
 +
 +void OpenGameSource() {
 +    ReportStage("SOURCE_" + Env("CATONIX_GAME_SOURCE"));
@@ -2641,10 +2729,10 @@ index 0000000..c2b015b
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.h b/src/platform/catonix/catonix_android.h
 new file mode 100644
-index 0000000..e3f34c3
+index 0000000..dc5d484
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,47 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2669,6 +2757,9 @@ index 0000000..e3f34c3
 +/// through Android's file access: its files are opened by the app and handed over as descriptors.
 +/// Also puts read errors of game files into the status file and the log.
 +void OpenGameSource();
++
++/// True once the drive that holds the game has stopped answering.
++bool DriveLost();
 +
 +/// Called once for every new picture the game shows. Logs the measured frame rate, memory and
 +/// thermal state every few seconds, so a test run leaves numbers behind instead of impressions.
@@ -3904,8 +3995,247 @@ index a6cbdc1..e20e93c 100644
                  });
      ASSERT(cs_rcas_module);
      SetObjectName(device, cs_rcas_module, "fsr.comp [RCAS]");
+diff --git a/src/video_core/renderer_vulkan/spirv_variants.cpp b/src/video_core/renderer_vulkan/spirv_variants.cpp
+new file mode 100644
+index 0000000..7e90b75
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/spirv_variants.cpp
+@@ -0,0 +1,200 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <array>
++#include <cstring>
++#include <map>
++#include <string_view>
++#include <utility>
++
++#include <fmt/format.h>
++#include <spirv/unified1/spirv.hpp11>
++
++#include "video_core/renderer_vulkan/spirv_variants.h"
++
++namespace Vulkan {
++
++namespace {
++
++constexpr size_t HeaderWords = 5;
++
++/// Calls func(op, instruction words) for every instruction. Stops at a broken one.
++template <typename Func>
++bool ForEachInstruction(std::span<const u32> spirv, Func&& func) {
++    if (spirv.size() < HeaderWords || spirv[0] != spv::MagicNumber) {
++        return false;
++    }
++    for (size_t at = HeaderWords; at < spirv.size();) {
++        const u32 words = spirv[at] >> 16;
++        if (words == 0 || at + words > spirv.size()) {
++            return false;
++        }
++        func(static_cast<spv::Op>(spirv[at] & 0xffff), spirv.subspan(at, words));
++        at += words;
++    }
++    return true;
++}
++
++bool IsFloatMode(u32 mode) {
++    switch (static_cast<spv::ExecutionMode>(mode)) {
++    case spv::ExecutionMode::ContractionOff:
++    case spv::ExecutionMode::DenormPreserve:
++    case spv::ExecutionMode::DenormFlushToZero:
++    case spv::ExecutionMode::SignedZeroInfNanPreserve:
++    case spv::ExecutionMode::RoundingModeRTE:
++    case spv::ExecutionMode::RoundingModeRTZ:
++        return true;
++    default:
++        return false;
++    }
++}
++
++bool IsFloatRule(spv::Op op, std::span<const u32> words) {
++    switch (op) {
++    case spv::Op::OpCapability:
++        switch (static_cast<spv::Capability>(words[1])) {
++        case spv::Capability::DenormPreserve:
++        case spv::Capability::DenormFlushToZero:
++        case spv::Capability::SignedZeroInfNanPreserve:
++        case spv::Capability::RoundingModeRTE:
++        case spv::Capability::RoundingModeRTZ:
++            return true;
++        default:
++            return false;
++        }
++    case spv::Op::OpExecutionMode:
++        return words.size() > 2 && IsFloatMode(words[2]);
++    case spv::Op::OpDecorate:
++        return words.size() > 2 && words[2] == static_cast<u32>(spv::Decoration::NoContraction);
++    default:
++        return false;
++    }
++}
++
++} // namespace
++
++std::string DescribeSpirv(std::span<const u32> spirv) {
++    std::string capabilities;
++    std::string modes;
++    std::string work_group = "none";
++    std::map<u32, u32> constants;
++    std::map<u32, u64> type_bytes; // only what shared memory is made of
++    std::map<u32, std::pair<u32, u32>> pointers;
++    u64 shared_bytes = 0;
++    u32 shared_variables = 0;
++    static constexpr std::array counted{
++        std::pair{spv::Op::OpFunctionCall, "calls"},
++        std::pair{spv::Op::OpLoopMerge, "loops"},
++        std::pair{spv::Op::OpSelectionMerge, "branches"},
++        std::pair{spv::Op::OpPhi, "phis"},
++        std::pair{spv::Op::OpSwitch, "switches"},
++        std::pair{spv::Op::OpImageSampleImplicitLod, "sample_implicit"},
++        std::pair{spv::Op::OpImageSampleExplicitLod, "sample_explicit"},
++        std::pair{spv::Op::OpImageSampleDrefExplicitLod, "sample_compare"},
++        std::pair{spv::Op::OpImageGather, "gather"},
++        std::pair{spv::Op::OpImageFetch, "fetch"},
++        std::pair{spv::Op::OpImageRead, "image_read"},
++        std::pair{spv::Op::OpImageWrite, "image_write"},
++        std::pair{spv::Op::OpImageQuerySizeLod, "image_size"},
++        std::pair{spv::Op::OpImageQueryLod, "query_lod"},
++        std::pair{spv::Op::OpControlBarrier, "barriers"},
++        std::pair{spv::Op::OpAtomicIAdd, "atomic_add"},
++        std::pair{spv::Op::OpAtomicOr, "atomic_or"},
++        std::pair{spv::Op::OpAtomicUMin, "atomic_umin"},
++        std::pair{spv::Op::OpAtomicUMax, "atomic_umax"},
++        std::pair{spv::Op::OpAccessChain, "access"},
++        std::pair{spv::Op::OpLoad, "loads"},
++        std::pair{spv::Op::OpStore, "stores"},
++        std::pair{spv::Op::OpVariable, "variables"},
++    };
++    std::array<u32, counted.size()> counts{};
++    u32 instructions = 0;
++
++    const bool whole = ForEachInstruction(spirv, [&](spv::Op op, std::span<const u32> w) {
++        ++instructions;
++        for (size_t i = 0; i < counted.size(); ++i) {
++            counts[i] += op == counted[i].first;
++        }
++        switch (op) {
++        case spv::Op::OpCapability:
++            capabilities += fmt::format("{}{}", capabilities.empty() ? "" : ",", w[1]);
++            break;
++        case spv::Op::OpExecutionMode:
++            if (w[2] == static_cast<u32>(spv::ExecutionMode::LocalSize) && w.size() > 5) {
++                work_group = fmt::format("{}x{}x{}", w[3], w[4], w[5]);
++            } else {
++                modes += fmt::format("{}{}", modes.empty() ? "" : ",", w[2]);
++            }
++            break;
++        case spv::Op::OpTypeInt:
++        case spv::Op::OpTypeFloat:
++            type_bytes[w[1]] = w[2] / 8;
++            break;
++        case spv::Op::OpConstant:
++            constants[w[2]] = w[3];
++            break;
++        case spv::Op::OpTypeVector:
++            type_bytes[w[1]] = type_bytes[w[2]] * w[3];
++            break;
++        case spv::Op::OpTypeArray:
++            type_bytes[w[1]] = type_bytes[w[2]] * constants[w[3]];
++            break;
++        case spv::Op::OpTypeStruct:
++            for (size_t i = 2; i < w.size(); ++i) {
++                type_bytes[w[1]] += type_bytes[w[i]];
++            }
++            break;
++        case spv::Op::OpTypePointer:
++            pointers[w[1]] = {w[2], w[3]};
++            break;
++        case spv::Op::OpVariable:
++            if (w[3] == static_cast<u32>(spv::StorageClass::Workgroup)) {
++                ++shared_variables;
++                shared_bytes += type_bytes[pointers[w[1]].second];
++            }
++            break;
++        default:
++            break;
++        }
++    });
++    std::string out = fmt::format(
++        "words={} instructions={} group={} shared={}B in {} capabilities=[{}] modes=[{}]{}",
++        spirv.size(), instructions, work_group, shared_bytes, shared_variables, capabilities, modes,
++        whole ? "" : " BROKEN");
++    for (size_t i = 0; i < counted.size(); ++i) {
++        if (counts[i] != 0) {
++            out += fmt::format(" {}={}", counted[i].second, counts[i]);
++        }
++    }
++    return out;
++}
++
++std::vector<u32> RelaxFloatRules(std::span<const u32> spirv) {
++    std::vector<u32> out;
++    if (spirv.size() < HeaderWords) {
++        return out;
++    }
++    out.reserve(spirv.size());
++    out.assign(spirv.begin(), spirv.begin() + HeaderWords);
++    const bool whole = ForEachInstruction(spirv, [&](spv::Op op, std::span<const u32> words) {
++        if (!IsFloatRule(op, words)) {
++            out.insert(out.end(), words.begin(), words.end());
++        }
++    });
++    if (!whole || out.size() == spirv.size()) {
++        out.clear();
++    }
++    return out;
++}
++
++bool UsesSubgroups(std::span<const u32> spirv) {
++    bool found = false;
++    ForEachInstruction(spirv, [&](spv::Op op, std::span<const u32> words) {
++        found |= op == spv::Op::OpCapability &&
++                 words[1] >= static_cast<u32>(spv::Capability::GroupNonUniform) &&
++                 words[1] <= static_cast<u32>(spv::Capability::GroupNonUniformQuad);
++    });
++    return found;
++}
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/spirv_variants.h b/src/video_core/renderer_vulkan/spirv_variants.h
+new file mode 100644
+index 0000000..f6209ce
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/spirv_variants.h
+@@ -0,0 +1,27 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <span>
++#include <string>
++#include <vector>
++
++#include "common/types.h"
++
++/// Help for a driver that refuses a shader without saying why.
++namespace Vulkan {
++
++/// What a SPIR-V module asks of the driver, in one line for the log: its size, work group, shared
++/// memory, capabilities, execution modes and how often the expensive instructions appear. Holds
++/// nothing that the shader could be rebuilt from.
++[[nodiscard]] std::string DescribeSpirv(std::span<const u32> spirv);
++
++/// The same module without the exact rules for rounding, denormals, infinities and contraction.
++/// Results can differ in the last bit. Empty when there is nothing to leave out.
++[[nodiscard]] std::vector<u32> RelaxFloatRules(std::span<const u32> spirv);
++
++/// True when the module works on subgroups, whose size it then depends on.
++[[nodiscard]] bool UsesSubgroups(std::span<const u32> spirv);
++
++} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
-index ba0a3af..9ad6852 100644
+index ba0a3af..4f0c661 100644
 --- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
 @@ -1,6 +1,7 @@
@@ -3916,17 +4246,39 @@ index ba0a3af..9ad6852 100644
  #include <boost/container/small_vector.hpp>
  
  #include "shader_recompiler/info.h"
-@@ -109,8 +110,15 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+@@ -14,7 +15,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
+                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
+                                  const Shader::Info& info_, vk::ShaderModule module,
+-                                 SerializationSupport& sdata, bool preloading /*=false*/)
++                                 SerializationSupport& sdata, bool preloading, Request request)
+     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache, true},
+       compute_key{compute_key_} {
+     auto& info = stages[int(Shader::LogicalStage::Compute)];
+@@ -25,7 +26,9 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+         .requiredSubgroupSize = 64,
+     };
+     const vk::PipelineShaderStageCreateInfo shader_ci = {
+-        .pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr,
++        .pNext = instance.IsSubgroupSize64Supported() && request.fixed_subgroup_size
++                     ? &subgroup_size_ci
++                     : nullptr,
+         .stage = vk::ShaderStageFlagBits::eCompute,
+         .module = module,
+         .pName = "main",
+@@ -104,13 +107,17 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
+ 
+     const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
++        .flags = request.optimize ? vk::PipelineCreateFlags{}
++                                  : vk::PipelineCreateFlagBits::eDisableOptimization,
+         .stage = shader_ci,
+         .layout = *pipeline_layout,
      };
      auto [pipeline_result, pipe] =
          instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
 -    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
 -               vk::to_string(pipeline_result));
-+    if (pipeline_result != vk::Result::eSuccess) {
-+        auto again = instance.GetDevice().createComputePipelineUnique({}, compute_pipeline_ci);
-+        pipeline_result = again.result;
-+        pipe = std::move(again.value);
-+    }
 +    if (pipeline_result != vk::Result::eSuccess) {
 +        // The cache catches this and leaves out the dispatches that need this pipeline.
 +        throw std::runtime_error("the driver refused it: " + vk::to_string(pipeline_result));
@@ -3934,6 +4286,29 @@ index ba0a3af..9ad6852 100644
      pipeline = std::move(pipe);
      SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
  }
+diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.h b/src/video_core/renderer_vulkan/vk_compute_pipeline.h
+index 1cac720..a7b1165 100644
+--- a/src/video_core/renderer_vulkan/vk_compute_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.h
+@@ -44,10 +44,17 @@ public:
+         bool Deserialize(Serialization::Archive& ar);
+     };
+ 
++    /// How to ask the driver. The later ways are for a driver that refused the first.
++    struct Request {
++        bool optimize = true;
++        bool fixed_subgroup_size = true;
++    };
++
+     ComputePipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
+                     const Shader::Profile& profile, vk::PipelineCache pipeline_cache,
+                     ComputePipelineKey compute_key, const Shader::Info& info,
+-                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
++                    vk::ShaderModule module, SerializationSupport& sdata, bool preloading,
++                    Request request);
+     ~ComputePipeline();
+ 
+ private:
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 index 3721e5d..56cc6b2 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
@@ -4094,10 +4469,10 @@ index a097766..e03ca89 100644
      const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
      total_memory_budget =
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..4ba8b5a 100644
+index b0ce8a3..f6b3741 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-@@ -14,6 +14,9 @@
+@@ -14,10 +14,14 @@
  #include "shader_recompiler/info.h"
  #include "shader_recompiler/recompiler.h"
  #include "shader_recompiler/runtime_info.h"
@@ -4107,7 +4482,12 @@ index b0ce8a3..4ba8b5a 100644
  #include "video_core/amdgpu/liverpool.h"
  #include "video_core/cache_storage.h"
  #include "video_core/renderer_vulkan/legacy_vertex_attributes.h"
-@@ -25,6 +28,14 @@
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
++#include "video_core/renderer_vulkan/spirv_variants.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -25,6 +29,14 @@
  
  namespace Vulkan {
  
@@ -4122,12 +4502,12 @@ index b0ce8a3..4ba8b5a 100644
  using Shader::LogicalStage;
  using Shader::Output;
  using Shader::Stage;
-@@ -331,12 +342,34 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -331,12 +343,34 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
  
  PipelineCache::~PipelineCache() = default;
  
 +bool PipelineCache::MayTryAgain(u64 pipeline_hash) const {
-+    static constexpr u32 MaxTries = 6;
++    static constexpr u32 MaxTries = 3;
 +    const auto it = refused_pipelines.find(pipeline_hash);
 +    return it != refused_pipelines.end() && it->second.times < MaxTries &&
 +           std::chrono::steady_clock::now() >= it->second.try_again;
@@ -4158,7 +4538,7 @@ index b0ce8a3..4ba8b5a 100644
          const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
          LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
  
-@@ -361,8 +394,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+@@ -361,8 +395,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
                        ex.what());
              it.value().reset();
              fetch_shader.reset();
@@ -4169,7 +4549,76 @@ index b0ce8a3..4ba8b5a 100644
  
          RegisterPipelineData(graphics_key, pipeline_hash, sdata);
          ++num_new_pipelines;
-@@ -385,14 +420,28 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+@@ -380,19 +416,86 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+     return it->second.get();
+ }
+ 
++std::unique_ptr<ComputePipeline> PipelineCache::BuildComputePipeline(
++    u64 pipeline_hash, ComputePipeline::SerializationSupport& sdata) {
++    const auto& info = *infos[0];
++    const auto ask = [&](vk::ShaderModule module, ComputePipeline::Request request) {
++        return std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
++                                                 *pipeline_cache, compute_key, info, module, sdata,
++                                                 false, request);
++    };
++    std::string reason;
++    try {
++        return ask(modules[0], {});
++    } catch (const std::exception& ex) {
++        reason = ex.what();
++    }
++
++    // The driver doesn't say what it dislikes. Ask again in other ways that give the same picture,
++    // and log what the shader needs and which way worked.
++    const auto stored = compute_spirv.find(u64(VkShaderModule(modules[0])));
++    const std::span<const u32> spirv =
++        stored != compute_spirv.end() ? std::span<const u32>{stored->second} : std::span<const u32>{};
++    LOG_ERROR(Render_Vulkan,
++              "CATONIX_REFUSED compute pipeline {:#x}: {}. Shader {:#x}, buffers {}, images {}, "
++              "samplers {}, phone free {} MB, {}",
++              pipeline_hash, reason, info.pgm_hash, info.buffers.size(), info.images.size(),
++              info.samplers.size(), FreeMemoryForLog(), DescribeSpirv(spirv));
++
++    const auto relaxed = RelaxFloatRules(spirv);
++    const vk::ShaderModule relaxed_module =
++        relaxed.empty() ? vk::ShaderModule{} : CompileSPV(relaxed, instance.GetDevice());
++    const bool any_subgroup_size = !spirv.empty() && !UsesSubgroups(spirv);
++    struct Way {
++        const char* name;
++        vk::ShaderModule module;
++        ComputePipeline::Request request;
++        bool possible;
++    };
++    const std::array ways{
++        Way{"not optimized", modules[0], {.optimize = false}, true},
++        Way{"any subgroup size", modules[0], {.fixed_subgroup_size = false}, any_subgroup_size},
++        Way{"relaxed float rules", relaxed_module, {}, bool(relaxed_module)},
++        Way{"all of these",
++            relaxed_module ? relaxed_module : modules[0],
++            {.optimize = false, .fixed_subgroup_size = !any_subgroup_size},
++            any_subgroup_size || bool(relaxed_module)},
++    };
++    std::unique_ptr<ComputePipeline> pipeline;
++    for (const Way& way : ways) {
++        if (pipeline || !way.possible) {
++            continue;
++        }
++        try {
++            pipeline = ask(way.module, way.request);
++            LOG_ERROR(Render_Vulkan, "CATONIX_REFUSED {:#x} accepted: {}", pipeline_hash, way.name);
++        } catch (const std::exception&) {
++            LOG_ERROR(Render_Vulkan, "CATONIX_REFUSED {:#x} also refused: {}", pipeline_hash,
++                      way.name);
++        }
++    }
++    if (relaxed_module) {
++        instance.GetDevice().destroyShaderModule(relaxed_module);
++    }
++    return pipeline;
++}
++
+ const ComputePipeline* PipelineCache::GetComputePipeline() {
+     if (!RefreshComputeKey()) {
          return nullptr;
      }
      const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
@@ -4182,19 +4631,8 @@ index b0ce8a3..4ba8b5a 100644
 -        it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
 -                                                       *pipeline_cache, compute_key, *infos[0],
 -                                                       modules[0], sdata, false);
-+        try {
-+            it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
-+                                                           *pipeline_cache, compute_key, *infos[0],
-+                                                           modules[0], sdata, false);
-+        } catch (const std::exception& ex) {
-+            const auto& cs = runtime_infos[0].cs_info;
-+            LOG_ERROR(Render_Vulkan,
-+                      "CATONIX_REFUSED compute pipeline {:#x}: {}. Shader {:#x}, group {}x{}x{}, "
-+                      "shared memory {}, buffers {}, images {}, samplers {}, phone free {} MB",
-+                      pipeline_hash, ex.what(), infos[0]->pgm_hash, cs.workgroup_size[0],
-+                      cs.workgroup_size[1], cs.workgroup_size[2], cs.shared_memory_size,
-+                      infos[0]->buffers.size(), infos[0]->images.size(), infos[0]->samplers.size(),
-+                      FreeMemoryForLog());
++        it.value() = BuildComputePipeline(pipeline_hash, sdata);
++        if (!it->second) {
 +            NoteRefused(pipeline_hash);
 +            return nullptr;
 +        }
@@ -4202,7 +4640,7 @@ index b0ce8a3..4ba8b5a 100644
          RegisterPipelineData(compute_key, sdata);
          ++num_new_pipelines;
  
-@@ -541,6 +590,11 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -541,6 +644,11 @@ bool PipelineCache::RefreshGraphicsStages() {
      }
  
      const auto* fs_info = infos[static_cast<u32>(LogicalStage::Fragment)];
@@ -4214,8 +4652,19 @@ index b0ce8a3..4ba8b5a 100644
      key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
      key.num_color_attachments = std::bit_width(key.mrt_mask);
  
+@@ -675,6 +783,10 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+     } else {
+         module = CompileSPV(spv, instance.GetDevice());
+     }
++    if (info.stage == Stage::Compute) {
++        compute_spirv[u64(VkShaderModule(module))] = spv;
++        LOG_INFO(Render_Vulkan, "CATONIX_SHADER {:#x} {}", info.pgm_hash, DescribeSpirv(spv));
++    }
+ 
+     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+ 
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
-index 7543972..1706d8f 100644
+index 7543972..3b1f7de 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 @@ -3,6 +3,8 @@
@@ -4227,7 +4676,7 @@ index 7543972..1706d8f 100644
  #include <variant>
  #include <tsl/robin_map.h>
  #include "shader_recompiler/profile.h"
-@@ -125,6 +127,17 @@ private:
+@@ -125,6 +127,22 @@ private:
      tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
      tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
      tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
@@ -4242,14 +4691,29 @@ index 7543972..1706d8f 100644
 +    [[nodiscard]] bool MayTryAgain(u64 pipeline_hash) const;
 +    void NoteRefused(u64 pipeline_hash);
 +    void NoteAccepted(u64 pipeline_hash);
++
++    /// Compute shaders as they were handed to the driver, for another try in another form.
++    std::unordered_map<u64, std::vector<u32>> compute_spirv;
++    [[nodiscard]] std::unique_ptr<ComputePipeline> BuildComputePipeline(
++        u64 pipeline_hash, ComputePipeline::SerializationSupport& sdata);
      std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
      std::array<const Shader::Info*, MaxShaderStages> infos{};
      std::array<vk::ShaderModule, MaxShaderStages> modules{};
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index ebfbe61..4564d0e 100644
+index ebfbe61..f89bad6 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-@@ -301,7 +301,7 @@ void PipelineCache::WarmUp() {
+@@ -166,7 +166,8 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+ 
+     it.value() =
+         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
+-                                          compute_key, *infos[0], modules[0], sdata, true);
++                                          compute_key, *infos[0], modules[0], sdata, true,
++                                          ComputePipeline::Request{});
+ 
+     infos.fill(nullptr);
+     modules.fill(nullptr);
+@@ -301,7 +302,7 @@ void PipelineCache::WarmUp() {
          return;
      }
  

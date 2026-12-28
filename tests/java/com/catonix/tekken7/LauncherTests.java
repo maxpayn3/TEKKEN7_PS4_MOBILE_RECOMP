@@ -83,6 +83,7 @@ public final class LauncherTests {
         check("pendrive path is removed", "open <game>/eboot.bin", s.clean("open /mnt/media_rw/1A2B-3C4D/My Games/T7/eboot.bin"));
         check("picker address is removed", "no <document> now", s.clean("no content://com.android.externalstorage.documents/tree/1A2B-3C4D%3AMy%20Games now"));
 
+        check("lost drive is named", true, RunReport.describe("stage=RUNNING\nstage=FIRST_FRAME\nerror=DRIVE_LOST detail=I/O error\n", 1).contains("pendrive disconnected"));
         check("read error is named", true, RunReport.describe("stage=STARTING\nstage=RUNNING\nerror=GAME_READ_FAILED detail=I/O error\n", 5).contains("pendrive"));
         check("a pulled pendrive is named", true, RunReport.describe("stage=STARTING\nstage=SOURCE_USB_DIRECT\nstage=RUNNING\n", 2).contains("came loose"));
         check("a crash is not called a memory kill", true, RunReport.describe("stage=STARTING\nstage=SOURCE_USB_PICKER\nstage=RUNNING\nerror=CRASH detail=SIGSEGV in a.so+0x1\nerror=CORE_STOPPED detail=see the end of the core log\n", 2).contains("the emulator crashed"));
