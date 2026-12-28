@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..5098cfa 100644
+index e56c54a..7a5578e 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -61,7 +61,7 @@ index e56c54a..5098cfa 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -1253,7 +1274,23 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1274,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -72,6 +72,7 @@ index e56c54a..5098cfa 100644
 +        src/platform/catonix/crash_report.cpp
 +        src/platform/catonix/memory_watch.cpp
 +        src/platform/catonix/speed_watch.cpp
++        src/platform/catonix/work_profile.cpp
 +        src/platform/catonix/stall_report.cpp)
 +    set_target_properties(shadps4 PROPERTIES OUTPUT_NAME main)
 +    target_compile_definitions(shadps4 PRIVATE ENABLE_CATONIX_ANDROID)
@@ -86,7 +87,7 @@ index e56c54a..5098cfa 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1306,13 @@ add_executable(shadps4
+@@ -1269,6 +1307,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -100,7 +101,7 @@ index e56c54a..5098cfa 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1370,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1371,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -2068,6 +2069,23 @@ index 199f1ac..284884b 100644
                                 ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_INTERNAL, 0, nullptr,
                                 optParam->arg);
          });
+diff --git a/src/core/libraries/system/userservice.cpp b/src/core/libraries/system/userservice.cpp
+index 1686d6a..d4c538c 100644
+--- a/src/core/libraries/system/userservice.cpp
++++ b/src/core/libraries/system/userservice.cpp
+@@ -1185,6 +1185,12 @@ s32 PS4_SYSV_ABI sceUserServiceGetUserName(int user_id, char* user_name, std::si
+     } else {
+         LOG_ERROR(Lib_UserService, "No user found");
+     }
++#ifdef ENABLE_CATONIX_ANDROID
++    // The game shows it as the player's name. Older installs have the old default stored.
++    if (name.starts_with("shadPS4")) {
++        name.replace(0, 7, "CATONIX");
++    }
++#endif
+     if (size < name.length()) {
+         LOG_ERROR(Lib_UserService, "buffer is too short");
+         return ORBIS_USER_SERVICE_ERROR_BUFFER_TOO_SHORT;
 diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
 index df6df10..75a482a 100644
 --- a/src/core/libraries/videoout/driver.cpp
@@ -2219,9 +2237,45 @@ index 7d14259..3f67fff 100644
                              fmt::ptr(code_address), DisassembleInstruction(code_address));
          }
 diff --git a/src/core/user_manager.cpp b/src/core/user_manager.cpp
-index fcaab28..682901d 100644
+index fcaab28..a3d05e3 100644
 --- a/src/core/user_manager.cpp
 +++ b/src/core/user_manager.cpp
+@@ -245,7 +245,7 @@ Users UserManager::CreateDefaultUsers() {
+     default_users.user = {
+         {
+             .user_id = 1000,
+-            .user_name = "shadPS4",
++            .user_name = "CATONIX",
+             .user_color = 1,
+             .player_index = 1,
+             .shadnet_npid = "",
+@@ -256,7 +256,7 @@ Users UserManager::CreateDefaultUsers() {
+         },
+         {
+             .user_id = 1001,
+-            .user_name = "shadPS4-2",
++            .user_name = "CATONIX-2",
+             .user_color = 2,
+             .player_index = 2,
+             .shadnet_npid = "",
+@@ -267,7 +267,7 @@ Users UserManager::CreateDefaultUsers() {
+         },
+         {
+             .user_id = 1002,
+-            .user_name = "shadPS4-3",
++            .user_name = "CATONIX-3",
+             .user_color = 3,
+             .player_index = 3,
+             .shadnet_npid = "",
+@@ -278,7 +278,7 @@ Users UserManager::CreateDefaultUsers() {
+         },
+         {
+             .user_id = 1003,
+-            .user_name = "shadPS4-4",
++            .user_name = "CATONIX-4",
+             .user_color = 4,
+             .player_index = 4,
+             .shadnet_npid = "",
 @@ -298,7 +298,7 @@ Users UserManager::CreateDefaultUsers() {
              std::filesystem::create_directory(user_dir / "trophy");
              std::filesystem::create_directory(user_dir / "inputs");
@@ -2365,10 +2419,10 @@ index 13733ed..7c75977 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..59fce42
+index 0000000..c08e1e2
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,374 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2400,6 +2454,7 @@ index 0000000..59fce42
 +#include "platform/catonix/catonix_android.h"
 +#include "platform/catonix/memory_watch.h"
 +#include "platform/catonix/speed_watch.h"
++#include "platform/catonix/work_profile.h"
 +
 +extern "C" {
 +int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*),
@@ -2696,6 +2751,12 @@ index 0000000..59fce42
 +             thermal != nullptr ? static_cast<int>(AThermal_getCurrentThermalStatus(thermal)) : -1,
 +             FreePhoneMemoryMb(), gpu.textures >> 20, gpu.kept_textures >> 20, gpu.buffers >> 20);
 +    LOG_INFO(Render_Vulkan, "CATONIX_SPEED {}", DescribeSpeed(seconds, frames));
++    static u32 windows = 0;
++    if (++windows % 6 == 0) {
++        for (const auto& line : TakeWorkProfile()) {
++            LOG_INFO(Render_Vulkan, "CATONIX_WORK {}", line);
++        }
++    }
 +    window_start = now;
 +    frames = 0;
 +    worst_ms = 0.0;
@@ -3172,10 +3233,10 @@ index 0000000..de68d5a
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/speed_watch.cpp b/src/platform/catonix/speed_watch.cpp
 new file mode 100644
-index 0000000..ff80ab5
+index 0000000..f290262
 --- /dev/null
 +++ b/src/platform/catonix/speed_watch.cpp
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,144 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3201,10 +3262,11 @@ index 0000000..ff80ab5
 +
 +namespace {
 +
-+constexpr size_t MaxThreads = 6;
++constexpr size_t MaxThreads = 12;
 +
-+std::atomic<u64> gpu_wait_ns{};
-+std::atomic<u32> gpu_waits{};
++std::array<std::atomic<u64>, size_t(WaitFor::Count)> wait_ns{};
++std::array<std::atomic<u32>, size_t(Work::Count)> work_done{};
++std::atomic<u64> gpu_ns{};
 +
 +struct Thread {
 +    std::string name;
@@ -3245,22 +3307,44 @@ index 0000000..ff80ab5
 +
 +} // namespace
 +
-+GpuWait::~GpuWait() {
++ThreadWait::~ThreadWait() {
 +    char name[16]{};
 +    pthread_getname_np(pthread_self(), name, sizeof(name));
 +    if (std::strstr(name, "GpuComm") == nullptr) {
 +        return;
 +    }
-+    gpu_wait_ns += std::chrono::nanoseconds{std::chrono::steady_clock::now() - start}.count();
-+    ++gpu_waits;
++    wait_ns[size_t(reason)].fetch_add(
++        std::chrono::nanoseconds{std::chrono::steady_clock::now() - start}.count(),
++        std::memory_order_relaxed);
++}
++
++void CountWork(Work work) {
++    work_done[size_t(work)].fetch_add(1, std::memory_order_relaxed);
++}
++
++void AddGpuTime(u64 nanoseconds) {
++    gpu_ns.fetch_add(nanoseconds, std::memory_order_relaxed);
 +}
 +
 +std::string DescribeSpeed(double seconds, u32 frames) {
 +    static std::unordered_map<std::string, u64> last_ticks; // by thread id
-+    const double wait_ms = static_cast<double>(gpu_wait_ns.exchange(0)) / 1e6;
-+    const u32 waits = gpu_waits.exchange(0);
-+    auto out = fmt::format("frames={} gpu_wait_ms_per_frame={:.1f} gpu_waits={}", frames,
-+                           wait_ms / std::max(frames, 1u), waits);
++    const double per_frame = 1.0 / std::max(frames, 1u);
++    const auto ms = [&](std::atomic<u64>& ns) {
++        return static_cast<double>(ns.exchange(0, std::memory_order_relaxed)) / 1e6 * per_frame;
++    };
++    const auto count = [&](Work work) {
++        return work_done[size_t(work)].exchange(0, std::memory_order_relaxed) * per_frame;
++    };
++    auto out =
++        fmt::format("frames={} per frame: gpu_busy_ms={:.1f} waits_ms gpu={:.1f} "
++                    "game_work={:.1f} game_value={:.1f} screen={:.1f}",
++                    frames, ms(gpu_ns), ms(wait_ns[size_t(WaitFor::Gpu)]),
++                    ms(wait_ns[size_t(WaitFor::GameWork)]), ms(wait_ns[size_t(WaitFor::GameValue)]),
++                    ms(wait_ns[size_t(WaitFor::Screen)]));
++    out += fmt::format(" draws={:.0f} dispatches={:.0f} passes={:.0f} submits={:.1f} "
++                       "screen_retries={:.1f};",
++                       count(Work::Draw), count(Work::Dispatch), count(Work::Pass),
++                       count(Work::Submit), count(Work::ScreenRetry));
 +
 +    DIR* const dir = opendir("/proc/self/task");
 +    if (!dir) {
@@ -3286,10 +3370,10 @@ index 0000000..ff80ab5
 +
 +    const double percent = 100.0 / (seconds * static_cast<double>(sysconf(_SC_CLK_TCK)));
 +    out += fmt::format(" all_threads={:.0f}%", static_cast<double>(all) * percent);
-+    const size_t count = std::min(busy.size(), MaxThreads);
-+    std::partial_sort(busy.begin(), busy.begin() + count, busy.end(),
++    const size_t shown = std::min(busy.size(), MaxThreads);
++    std::partial_sort(busy.begin(), busy.begin() + shown, busy.end(),
 +                      [](const Thread& a, const Thread& b) { return a.ticks > b.ticks; });
-+    for (size_t i = 0; i < count; ++i) {
++    for (size_t i = 0; i < shown; ++i) {
 +        out += fmt::format(" [{}]={:.0f}%", busy[i].name,
 +                           static_cast<double>(busy[i].ticks) * percent);
 +    }
@@ -3299,10 +3383,10 @@ index 0000000..ff80ab5
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/speed_watch.h b/src/platform/catonix/speed_watch.h
 new file mode 100644
-index 0000000..8ab8faf
+index 0000000..e7e6c95
 --- /dev/null
 +++ b/src/platform/catonix/speed_watch.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,52 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3315,22 +3399,46 @@ index 0000000..8ab8faf
 +
 +namespace Platform::Catonix {
 +
-+/// Counts how long the current thread waits for the GPU while it lives. Only the GPU thread's waits
-+/// hold up a frame, other threads may wait as they like.
-+class GpuWait {
++/// What the thread that hands the drawing to the GPU can be held up by.
++enum class WaitFor : u32 {
++    Gpu,       ///< the GPU has to finish something
++    GameWork,  ///< the game has nothing to draw yet
++    GameValue, ///< a drawing list waits until the game or the screen changes a value
++    Screen,    ///< every picture for the screen is still in use
++    Count,
++};
++
++/// Counts how long the GPU thread waits while this lives. Other threads may wait as they like.
++class ThreadWait {
 +public:
-+    GpuWait() : start{std::chrono::steady_clock::now()} {}
-+    ~GpuWait();
++    explicit ThreadWait(WaitFor reason_)
++        : reason{reason_}, start{std::chrono::steady_clock::now()} {}
++    ~ThreadWait();
 +
 +private:
++    WaitFor reason;
 +    std::chrono::steady_clock::time_point start;
 +};
++
++/// Work of which there is too much when the frame rate is low.
++enum class Work : u32 { Draw, Dispatch, Pass, Submit, ScreenRetry, Count };
++
++void CountWork(Work work);
++
++/// Adds time that the GPU itself was busy.
++void AddGpuTime(u64 nanoseconds);
 +
 +/// What the time since the last call went into: waits for the GPU, and the busiest threads. For the
 +/// log, to tell whether the GPU or one of the threads sets the frame rate.
 +std::string DescribeSpeed(double seconds, u32 frames);
 +
 +} // namespace Platform::Catonix
++
++#ifdef ENABLE_CATONIX_ANDROID
++#define COUNT_WORK(what) Platform::Catonix::CountWork(Platform::Catonix::Work::what)
++#else
++#define COUNT_WORK(what) (void(0))
++#endif
 diff --git a/src/platform/catonix/stall_report.cpp b/src/platform/catonix/stall_report.cpp
 new file mode 100644
 index 0000000..4a63f19
@@ -3537,8 +3645,278 @@ index 0000000..c82fe4c
 +void StartStallReport();
 +
 +} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/work_profile.cpp b/src/platform/catonix/work_profile.cpp
+new file mode 100644
+index 0000000..9cde797
+--- /dev/null
++++ b/src/platform/catonix/work_profile.cpp
+@@ -0,0 +1,239 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cerrno>
++#include <csignal>
++#include <cstring>
++#include <ctime>
++#include <map>
++
++#include <dlfcn.h>
++#include <link.h>
++#include <pthread.h>
++#include <sys/ucontext.h>
++#include <unistd.h>
++
++#include <fmt/format.h>
++
++#include "common/types.h"
++#include "platform/catonix/work_profile.h"
++
++namespace Platform::Catonix {
++
++namespace {
++
++constexpr long SampleEveryNs = 4'000'000;
++constexpr size_t MaxDepth = 32;
++
++/// Counts by address. Written by the signal handler of one thread only.
++class Counts {
++public:
++    void Add(u64 key) {
++        for (size_t i = 0; i < MaxProbes; ++i) {
++            auto& slot = slots[(key * 0x9e3779b97f4a7c15ull >> 52) + i & (slots.size() - 1)];
++            const u64 found = slot.key.load(std::memory_order_relaxed);
++            if (found != 0 && found != key) {
++                continue;
++            }
++            slot.key.store(key, std::memory_order_relaxed);
++            slot.count.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++    }
++
++    std::vector<std::pair<u64, u32>> Take() {
++        std::vector<std::pair<u64, u32>> out;
++        for (auto& slot : slots) {
++            const u32 count = slot.count.exchange(0, std::memory_order_relaxed);
++            const u64 key = slot.key.exchange(0, std::memory_order_relaxed);
++            if (count != 0) {
++                out.emplace_back(key, count);
++            }
++        }
++        std::ranges::sort(out, [](const auto& a, const auto& b) { return a.second > b.second; });
++        return out;
++    }
++
++private:
++    static constexpr size_t MaxProbes = 24;
++    struct Slot {
++        std::atomic<u64> key{};
++        std::atomic<u32> count{};
++    };
++    std::array<Slot, 4096> slots{};
++};
++
++struct Window {
++    Counts places; ///< where the thread was, in steps of 16 bytes
++    Counts calls;  ///< every call that was under way, by the address it returns to
++    std::atomic<u32> samples{};
++};
++
++std::array<Window, 2> windows;
++std::atomic<u32> current{};
++u64 own_base{};
++u64 own_end{};
++u64 stack_top{};
++
++bool IsOwn(u64 address) {
++    return address >= own_base && address < own_end;
++}
++
++void OnSample(int, siginfo_t*, void* raw_context) {
++    const int saved_errno = errno;
++    const auto& state = static_cast<const ucontext_t*>(raw_context)->uc_mcontext;
++#if defined(__aarch64__)
++    const u64 pc = state.pc;
++    const u64 sp = state.sp;
++    const u64 lr = state.regs[30];
++    u64 frame = state.regs[29];
++#else
++    const u64 pc = state.gregs[REG_RIP];
++    const u64 sp = state.gregs[REG_RSP];
++    const u64 lr = 0;
++    u64 frame = state.gregs[REG_RBP];
++#endif
++    auto& window = windows[current.load(std::memory_order_relaxed)];
++    window.samples.fetch_add(1, std::memory_order_relaxed);
++    window.places.Add(pc & ~u64{15});
++
++    // Each frame starts with the address of the one above it and the address to return to.
++    std::array<u64, MaxDepth> seen;
++    size_t depth = 0;
++    const auto note = [&](u64 address) {
++        if (IsOwn(address) && depth < seen.size() &&
++            std::find(seen.begin(), seen.begin() + depth, address) == seen.begin() + depth) {
++            seen[depth++] = address;
++            window.calls.Add(address);
++        }
++    };
++    note(lr);
++    u64 lowest = sp;
++    for (size_t i = 0; i < MaxDepth; ++i) {
++        if (frame < lowest || frame + 16 > stack_top || frame % 8 != 0) {
++            break;
++        }
++        const auto* const words = reinterpret_cast<const u64*>(frame);
++        note(words[1]);
++        lowest = frame + 16;
++        frame = words[0];
++    }
++    errno = saved_errno;
++}
++
++void FindOwnCode() {
++    Dl_info info{};
++    dladdr(reinterpret_cast<const void*>(&FindOwnCode), &info);
++    own_base = reinterpret_cast<u64>(info.dli_fbase);
++    dl_iterate_phdr(
++        [](dl_phdr_info* library, size_t, void*) {
++            if (library->dlpi_addr != own_base) {
++                return 0;
++            }
++            for (int i = 0; i < library->dlpi_phnum; ++i) {
++                const auto& part = library->dlpi_phdr[i];
++                if (part.p_type == PT_LOAD && (part.p_flags & PF_X) != 0) {
++                    own_end = std::max<u64>(own_end, own_base + part.p_vaddr + part.p_memsz);
++                }
++            }
++            return 1;
++        },
++        nullptr);
++}
++
++std::string LibraryOf(u64 address) {
++    Dl_info info{};
++    if (dladdr(reinterpret_cast<const void*>(address), &info) == 0 || info.dli_fname == nullptr) {
++        return "other";
++    }
++    const char* const slash = std::strrchr(info.dli_fname, '/');
++    return slash != nullptr ? slash + 1 : info.dli_fname;
++}
++
++} // namespace
++
++void StartWorkProfile() {
++    FindOwnCode();
++    pthread_attr_t attributes;
++    if (pthread_getattr_np(pthread_self(), &attributes) != 0) {
++        return;
++    }
++    void* stack = nullptr;
++    size_t size = 0;
++    pthread_attr_getstack(&attributes, &stack, &size);
++    pthread_attr_destroy(&attributes);
++    stack_top = reinterpret_cast<u64>(stack) + size;
++
++    struct sigaction action {};
++    action.sa_sigaction = &OnSample;
++    action.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
++    sigemptyset(&action.sa_mask);
++    if (sigaction(SIGPROF, &action, nullptr) != 0) {
++        return;
++    }
++    sigset_t set;
++    sigemptyset(&set);
++    sigaddset(&set, SIGPROF);
++    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
++
++    sigevent event{};
++    event.sigev_notify = SIGEV_THREAD_ID;
++    event.sigev_signo = SIGPROF;
++#ifdef __BIONIC__
++    event.sigev_notify_thread_id = gettid();
++#else
++    event._sigev_un._tid = gettid();
++#endif
++    timer_t timer{};
++    if (timer_create(CLOCK_THREAD_CPUTIME_ID, &event, &timer) != 0) {
++        return;
++    }
++    const itimerspec every{.it_interval = {.tv_sec = 0, .tv_nsec = SampleEveryNs},
++                           .it_value = {.tv_sec = 0, .tv_nsec = SampleEveryNs}};
++    timer_settime(timer, 0, &every, nullptr);
++}
++
++std::vector<std::string> TakeWorkProfile() {
++    constexpr size_t MaxPlaces = 60;
++    constexpr size_t MaxCalls = 120;
++    auto& window = windows[current.fetch_xor(1, std::memory_order_relaxed)];
++    const u32 samples = window.samples.exchange(0, std::memory_order_relaxed);
++    const auto places = window.places.Take();
++    const auto calls = window.calls.Take();
++    std::vector<std::string> lines;
++    if (samples == 0) {
++        return lines;
++    }
++
++    std::map<std::string, u32> libraries;
++    std::string own;
++    size_t listed = 0;
++    for (const auto& [address, count] : places) {
++        if (!IsOwn(address)) {
++            libraries[LibraryOf(address)] += count;
++            continue;
++        }
++        libraries["own"] += count;
++        if (listed < MaxPlaces) {
++            own += fmt::format(" {:x}:{}", address - own_base, count);
++            ++listed;
++        }
++    }
++    std::string shares;
++    for (const auto& [name, count] : libraries) {
++        shares += fmt::format(" [{}]={:.1f}%", name, 100.0 * count / samples);
++    }
++    lines.push_back(fmt::format("samples={}{}", samples, shares));
++    lines.push_back("places" + own);
++    std::string under_way;
++    for (size_t i = 0; i < std::min(calls.size(), MaxCalls); ++i) {
++        under_way += fmt::format(" {:x}:{}", calls[i].first - own_base, calls[i].second);
++    }
++    lines.push_back("calls" + under_way);
++    return lines;
++}
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/work_profile.h b/src/platform/catonix/work_profile.h
+new file mode 100644
+index 0000000..a82a499
+--- /dev/null
++++ b/src/platform/catonix/work_profile.h
+@@ -0,0 +1,19 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <string>
++#include <vector>
++
++namespace Platform::Catonix {
++
++/// Looks 250 times per second of its processor time at which of our own functions the calling
++/// thread is in. For the thread that hands the drawing to the GPU, whose work sets the frame rate.
++void StartWorkProfile();
++
++/// What was seen since the last call, as lines for the log: shares per library, then the places in
++/// our library as offset:count. Only our own code has places, nothing from the game is written.
++std::vector<std::string> TakeWorkProfile();
++
++} // namespace Platform::Catonix
 diff --git a/src/sdl_window.cpp b/src/sdl_window.cpp
-index ffa42d3..0f79f9c 100644
+index ffa42d3..0c163c7 100644
 --- a/src/sdl_window.cpp
 +++ b/src/sdl_window.cpp
 @@ -106,9 +106,11 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
@@ -3597,6 +3975,38 @@ index ffa42d3..0f79f9c 100644
      // Desktop X11 icons become a megabyte-scale property request. The embedded Android X server
      // does not need window-manager metadata, and processing it blocks Vulkan WSI negotiation.
      return;
+@@ -233,9 +253,21 @@ void WindowSDL::WaitEvent() {
+     // Called on main thread
+     SDL_Event event;
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    // Before SDL waits it queues a marker for SDL_PollEvent, and on Android queueing anything wakes
++    // the waiting thread. So it never slept and kept one core busy for good. Nothing here polls.
++    if (SDL_EventEnabled(SDL_EVENT_POLL_SENTINEL)) {
++        SDL_SetEventEnabled(SDL_EVENT_POLL_SENTINEL, false);
++    }
++    // SDL looks for new controllers while it is asked for events, so ask now and then.
++    if (!SDL_WaitEventTimeout(&event, 100)) {
++        return;
++    }
++#else
+     if (!SDL_WaitEvent(&event)) {
+         return;
+     }
++#endif
+ 
+     if (Libraries::Mouse::PushSDLEvent(event)) {
+         return;
+@@ -366,7 +398,8 @@ void WindowSDL::WaitEvent() {
+ 
+ void WindowSDL::InitTimers() {
+     for (int i = 0; i < 4; ++i) {
+-        SDL_AddTimer(4, &PollController, controllers[i]);
++        // Only the first controller has to answer this fast, the others are rarely there.
++        SDL_AddTimer(i == 0 ? 4 : 33, &PollController, controllers[i]);
+     }
+     SDL_AddTimer(33, Input::MousePolling, (void*)controllers[0]);
+ }
 diff --git a/src/sdl_window.h b/src/sdl_window.h
 index 74526c6..06d5756 100644
 --- a/src/sdl_window.h
@@ -4532,7 +4942,7 @@ index 6bbbef1..ca6e580 100644
                               spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
                           }
 diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
-index 6aeedcf..0fb87fc 100644
+index 6aeedcf..d69cbd3 100644
 --- a/src/video_core/amdgpu/liverpool.cpp
 +++ b/src/video_core/amdgpu/liverpool.cpp
 @@ -2,6 +2,7 @@
@@ -4543,7 +4953,38 @@ index 6aeedcf..0fb87fc 100644
  #include <cstring>
  #include <mutex>
  
-@@ -129,6 +130,7 @@ void Liverpool::Process(std::stop_token stoken) {
+@@ -18,6 +19,12 @@
+ #include "core/libraries/videoout/driver.h"
+ #include "core/memory.h"
+ #include "core/platform.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include <sys/resource.h>
++#include <unistd.h>
++#include "platform/catonix/speed_watch.h"
++#include "platform/catonix/work_profile.h"
++#endif
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/amdgpu/pm4_cmds.h"
+ #include "video_core/amdgpu/pm4_packet.h"
+@@ -115,9 +122,17 @@ void Liverpool::ProcessCommands() {
+ void Liverpool::Process(std::stop_token stoken) {
+     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
+     gpu_id = std::this_thread::get_id();
++#ifdef ENABLE_CATONIX_ANDROID
++    // Every frame waits for this thread, so it goes before the game's many helpers.
++    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -10);
++    Platform::Catonix::StartWorkProfile();
++#endif
+ 
+     while (!stoken.stop_requested()) {
+         {
++#ifdef ENABLE_CATONIX_ANDROID
++            const Platform::Catonix::ThreadWait work_wait{Platform::Catonix::WaitFor::GameWork};
++#endif
+             std::unique_lock lk{submit_mutex};
+             Common::CondvarWait(submit_cv, lk, stoken,
+                                 [this] { return num_commands || num_submits || submit_done; });
+@@ -129,6 +144,7 @@ void Liverpool::Process(std::stop_token stoken) {
          VideoCore::StartCapture();
  
          curr_qid = -1;
@@ -4551,7 +4992,7 @@ index 6aeedcf..0fb87fc 100644
  
          while (num_submits || num_commands) {
              ProcessCommands();
-@@ -146,10 +148,13 @@ void Liverpool::Process(std::stop_token stoken) {
+@@ -146,10 +162,13 @@ void Liverpool::Process(std::stop_token stoken) {
                  task = queue.submits.front();
              }
              in_gfx_task.store(true, std::memory_order_relaxed);
@@ -4567,26 +5008,27 @@ index 6aeedcf..0fb87fc 100644
                  LOG_WARNING(Render_Vulkan,
                              "GPU coroutine active resumes={} queue={} opcode={:#x} submits={}",
                              debug_resume_count, curr_qid, debug_last_opcode, num_submits.load());
-@@ -166,6 +171,18 @@ void Liverpool::Process(std::stop_token stoken) {
+@@ -166,6 +185,19 @@ void Liverpool::Process(std::stop_token stoken) {
                  std::scoped_lock lock2{submit_mutex};
                  submit_cv.notify_all();
              }
 +#ifdef ENABLE_CATONIX_ANDROID
-+            // When every queue only waits for the game to change a value, asking again at once keeps
-+            // a whole core busy and warm. Rest a moment instead. New work wakes this thread.
++            // When every queue only waits for the game to change a value, asking again at once
++            // keeps a whole core busy and warm. Rest a moment instead. New work wakes this thread.
 +            idle_turns = still_waiting && num_submits ? idle_turns + 1 : 0;
 +            if (idle_turns >= 256) {
++                const Platform::Catonix::ThreadWait value_wait{
++                    Platform::Catonix::WaitFor::GameValue};
 +                std::unique_lock lk{submit_mutex};
 +                const u32 submits_before = num_submits;
-+                submit_cv.wait_for(lk, std::chrono::microseconds{50}, [&] {
-+                    return num_commands || num_submits != submits_before;
-+                });
++                submit_cv.wait_for(lk, std::chrono::microseconds{50},
++                                   [&] { return num_commands || num_submits != submits_before; });
 +            }
 +#endif
          }
  
          if (submit_done) {
-@@ -230,7 +247,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+@@ -230,7 +262,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
          }
  
          const PM4ItOpcode opcode = header->type3.opcode;
@@ -4595,7 +5037,7 @@ index 6aeedcf..0fb87fc 100644
          debug_last_opcode = static_cast<u32>(opcode);
  #endif
          const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
-@@ -260,7 +277,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+@@ -260,7 +292,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
              u64 wdecd_iters = 0;
              while ((cblock.de_count - cblock.ce_count) >= diff) {
                  YIELD_CE();
@@ -4604,7 +5046,7 @@ index 6aeedcf..0fb87fc 100644
                  if (ShouldLogStallIteration(++wdecd_iters)) {
                      LOG_WARNING(Render_Vulkan,
                                  "PM4 WAIT_ON_DE_COUNTER_DIFF stalled (CE) iterations={} diff={} "
-@@ -370,7 +387,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -370,7 +402,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
          case 3:
              const u32 count = header->type3.NumWords();
              const PM4ItOpcode opcode = header->type3.opcode;
@@ -4613,7 +5055,7 @@ index 6aeedcf..0fb87fc 100644
              debug_last_opcode = static_cast<u32>(opcode);
  #endif
              switch (opcode) {
-@@ -811,6 +828,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -811,6 +843,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
              }
              case PM4ItOpcode::EventWriteEos: {
                  const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
@@ -4623,7 +5065,7 @@ index 6aeedcf..0fb87fc 100644
                  event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
                      auto* memory = Core::Memory::Instance();
                      if (!memory->TryWriteBacking(address, &data, num_bytes)) {
-@@ -829,6 +849,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -829,6 +864,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
              }
              case PM4ItOpcode::EventWriteEop: {
                  const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
@@ -4633,7 +5075,7 @@ index 6aeedcf..0fb87fc 100644
                  event_eop->SignalFence(
                      [](void* address, u64 data, u32 num_bytes) {
                          auto* memory = Core::Memory::Instance();
-@@ -905,7 +928,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -905,7 +943,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  } else {
                      u64 sem_iters = 0;
                      while (!mem_semaphore->Signaled()) {
@@ -4642,7 +5084,7 @@ index 6aeedcf..0fb87fc 100644
                          if (ShouldLogStallIteration(++sem_iters)) {
                              LOG_WARNING(Render_Vulkan,
                                          "PM4 MEM_SEMAPHORE stalled queue=gfx iterations={}",
-@@ -929,7 +952,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -929,7 +967,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
                  u64 rewind_iters = 0;
                  while (!rewind->Valid()) {
@@ -4651,7 +5093,16 @@ index 6aeedcf..0fb87fc 100644
                      if (ShouldLogStallIteration(++rewind_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 REWIND stalled queue=gfx iterations={}", rewind_iters);
-@@ -965,7 +988,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -960,12 +998,17 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                                     reinterpret_cast<uintptr_t>(wait_addr), *wait_addr,
+                                     wait_reg_mem->ref, vo_port->LabelIndex(wait_addr));
+                     }
++#ifdef ENABLE_CATONIX_ANDROID
++                    const Platform::Catonix::ThreadWait label_wait{
++                        Platform::Catonix::WaitFor::GameValue};
++#endif
+                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
+                     break;
                  }
                  u64 wait_iterations = 0;
                  while (!wait_reg_mem->Test(regs.reg_array)) {
@@ -4661,7 +5112,7 @@ index 6aeedcf..0fb87fc 100644
                      if (ShouldLogStallIteration(++wait_iterations)) {
                          const bool is_memory = wait_reg_mem->mem_space.Value() ==
                                                 PM4CmdWaitRegMem::MemSpace::Memory;
-@@ -1003,7 +1027,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1003,7 +1046,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  while (!task.handle.done()) {
                      YIELD_GFX();
                      RESUME_GFX(task);
@@ -4670,7 +5121,7 @@ index 6aeedcf..0fb87fc 100644
                      if (ShouldLogStallIteration(++ib_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 INDIRECT_BUFFER nested gfx stalled iterations={}", ib_iters);
-@@ -1020,7 +1044,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1020,7 +1063,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  u64 woce_iters = 0;
                  while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
                      RESUME_GFX(ce_task);
@@ -4679,7 +5130,7 @@ index 6aeedcf..0fb87fc 100644
                      if (ShouldLogStallIteration(++woce_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 WAIT_ON_CE_COUNTER stalled queue=gfx iterations={} "
-@@ -1082,7 +1106,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1082,7 +1125,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
          u64 cedrain_iters = 0;
          while (!ce_task.handle.done()) {
              RESUME_GFX(ce_task);
@@ -4688,7 +5139,7 @@ index 6aeedcf..0fb87fc 100644
              if (ShouldLogStallIteration(++cedrain_iters)) {
                  LOG_WARNING(Render_Vulkan,
                              "PM4 CE_DRAIN stalled (post-dcb ce_task) iterations={} "
-@@ -1195,7 +1219,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+@@ -1195,7 +1238,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
          }
  
          const PM4ItOpcode opcode = header->type3.opcode;
@@ -4697,7 +5148,7 @@ index 6aeedcf..0fb87fc 100644
          debug_last_opcode = static_cast<u32>(opcode);
  #endif
  
-@@ -1392,7 +1416,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+@@ -1392,7 +1435,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
              }
              u64 wait_iterations = 0;
              while (!wait_reg_mem->Test(regs.reg_array)) {
@@ -4707,7 +5158,7 @@ index 6aeedcf..0fb87fc 100644
                  if (ShouldLogStallIteration(++wait_iterations)) {
                      const bool is_memory = wait_reg_mem->mem_space.Value() ==
                                             PM4CmdWaitRegMem::MemSpace::Memory;
-@@ -1415,6 +1440,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+@@ -1415,6 +1459,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
          }
          case PM4ItOpcode::ReleaseMem: {
              const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
@@ -7135,7 +7586,7 @@ index 4afd726..f3bba88 100644
          return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
      }
 diff --git a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
-index d2faec8..af308c8 100644
+index d2faec8..8aabe8a 100644
 --- a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
 +++ b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
 @@ -7,6 +7,9 @@
@@ -7153,13 +7604,13 @@ index d2faec8..af308c8 100644
      };
  
 +#ifdef ENABLE_CATONIX_ANDROID
-+    const Platform::Catonix::GpuWait wait;
++    const Platform::Catonix::ThreadWait wait{Platform::Catonix::WaitFor::Gpu};
 +#endif
      while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) != vk::Result::eSuccess) {
      }
      Refresh();
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..fddf154 100644
+index b0ce8a3..d1c1b85 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -14,10 +14,15 @@
@@ -7757,7 +8208,20 @@ index b0ce8a3..fddf154 100644
          if (!bind_stage(Stage::Geometry, LogicalStage::Geometry)) {
              return false;
          }
-@@ -647,8 +1106,8 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -643,12 +1102,21 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+ 
+     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
++    if (info.stage == Stage::Fragment &&
++        instance.GetDriverID() == vk::DriverId::eQualcommProprietary) {
++        // Under the PS4's exact float rules this driver gives every pixel the position of one spot,
++        // so shadows, lights and whole passes come out as one flat colour. Without them it works.
++        // Vertex shaders keep the rules: passes that draw the same object must meet to the bit.
++        if (auto relaxed = RelaxFloatRules(spv); !relaxed.empty()) {
++            spv = std::move(relaxed);
++        }
++    }
+     DumpShader(spv, info.pgm_hash, info.stage, perm_idx, "spv");
      if (Shader::Backend::SPIRV::ShouldSplitFmaNoContraction(info.pgm_hash, info.stage) &&
          EmulatorSettings.IsDumpShaders()) {
          const auto scan = Shader::Backend::SPIRV::ScanSpirvFmaOps(spv);
@@ -7768,7 +8232,7 @@ index b0ce8a3..fddf154 100644
          using namespace Common::FS;
          const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
          if (!std::filesystem::exists(dump_dir)) {
-@@ -675,6 +1134,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -675,6 +1143,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      } else {
          module = CompileSPV(spv, instance.GetDevice());
      }
@@ -7945,7 +8409,7 @@ index 11fd8bb..52bd2a2 100644
      [[nodiscard]] std::string GetDebugString() const;
  
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index ebfbe61..351ae46 100644
+index ebfbe61..ab1c980 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 @@ -14,9 +14,9 @@
@@ -7955,9 +8419,9 @@ index ebfbe61..351ae46 100644
 -static constexpr u32 ShaderBinaryVersion = 2u;
 -static constexpr u32 ShaderMetaVersion = 2u;
 -static constexpr u32 PipelineKeyVersion = 2u;
-+static constexpr u32 ShaderBinaryVersion = 6u;
-+static constexpr u32 ShaderMetaVersion = 6u;
-+static constexpr u32 PipelineKeyVersion = 6u;
++static constexpr u32 ShaderBinaryVersion = 7u;
++static constexpr u32 ShaderMetaVersion = 7u;
++static constexpr u32 PipelineKeyVersion = 7u;
  } // namespace Serialization
  
  namespace Vulkan {
@@ -8076,21 +8540,22 @@ index b8f5f9f..de330c4 100644
          .objectType = HandleType::objectType,
          .objectHandle = reinterpret_cast<u64>(static_cast<typename HandleType::NativeType>(handle)),
 diff --git a/src/video_core/renderer_vulkan/vk_presenter.cpp b/src/video_core/renderer_vulkan/vk_presenter.cpp
-index afcd3d8..e1e0db3 100644
+index afcd3d8..3de539e 100644
 --- a/src/video_core/renderer_vulkan/vk_presenter.cpp
 +++ b/src/video_core/renderer_vulkan/vk_presenter.cpp
-@@ -23,6 +23,10 @@
+@@ -23,6 +23,11 @@
  #include "video_core/renderer_vulkan/vk_rasterizer.h"
  #include "video_core/texture_cache/image.h"
  
 +#ifdef ENABLE_CATONIX_ANDROID
 +#include "platform/catonix/catonix_android.h"
++#include "platform/catonix/speed_watch.h"
 +#endif
 +
  #include <algorithm>
  #include <array>
  #include <atomic>
-@@ -915,6 +919,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
+@@ -915,6 +920,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
          }
      };
  
@@ -8104,11 +8569,37 @@ index afcd3d8..e1e0db3 100644
      // Recreate the swapchain if the window was resized.
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
+@@ -1193,9 +1205,15 @@ Frame* Presenter::GetRenderFrame() {
+         std::unique_lock lock{free_mutex};
+         if (nonblock) {
+             if (free_queue.empty()) {
++#ifdef ENABLE_CATONIX_ANDROID
++                Platform::Catonix::CountWork(Platform::Catonix::Work::ScreenRetry);
++#endif
+                 return nullptr;
+             }
+         } else {
++#ifdef ENABLE_CATONIX_ANDROID
++            const Platform::Catonix::ThreadWait slot_wait{Platform::Catonix::WaitFor::Screen};
++#endif
+             free_cv.wait(lock, [this] { return !free_queue.empty(); });
+         }
+         LOG_DEBUG(Render_Vulkan, "Got render frame, remaining {}", free_queue.size() - 1);
+@@ -1225,6 +1243,9 @@ Frame* Presenter::GetRenderFrame() {
+         return result;
+     };
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    const Platform::Catonix::ThreadWait present_wait{Platform::Catonix::WaitFor::Screen};
++#endif
+     // Wait for the presentation to be finished so all frame resources are free
+     while (wait() != vk::Result::eSuccess) {
+         if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..32f946b 100644
+index 99db695..cd56c1e 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -5,8 +5,11 @@
+@@ -5,8 +5,12 @@
  #include "core/emulator_settings.h"
  #include "core/memory.h"
  #include "shader_recompiler/runtime_info.h"
@@ -8117,11 +8608,12 @@ index 99db695..32f946b 100644
 +#include "platform/catonix/memory_watch.h"
 +#endif
  #include "common/alignment.h"
++#include "platform/catonix/speed_watch.h"
 +#include "video_core/amdgpu/liverpool.h"
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
  #include "video_core/renderer_vulkan/readconst_snapshot_diag.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
-@@ -44,7 +47,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
+@@ -44,7 +48,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
        buffer_cache{instance, scheduler, liverpool_, texture_cache, page_manager},
        texture_cache{instance, scheduler, liverpool_, buffer_cache, page_manager},
        liverpool{liverpool_}, memory{Core::Memory::Instance()},
@@ -8133,15 +8625,16 @@ index 99db695..32f946b 100644
      if (!EmulatorSettings.IsNullGPU()) {
          liverpool->BindRasterizer(this);
      }
-@@ -200,6 +206,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -200,6 +207,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!FilterDraw()) {
          return;
      }
++    COUNT_WORK(Draw);
 +    frame_record.BeforeDraw(liverpool->regs);
  
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
-@@ -211,7 +218,21 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -211,7 +220,21 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!BindResources(pipeline)) {
          return;
      }
@@ -8163,7 +8656,7 @@ index 99db695..32f946b 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -220,7 +241,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -220,7 +243,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -8175,7 +8668,7 @@ index 99db695..32f946b 100644
  
      const auto& vs_info = pipeline->GetStage(Shader::LogicalStage::Vertex);
      const auto& fetch_shader = pipeline->GetFetchShader();
-@@ -229,13 +253,44 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -229,13 +255,44 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
  
@@ -8221,15 +8714,16 @@ index 99db695..32f946b 100644
  
      ResetBindings();
      RetireIsolatedReadConstSnapshots();
-@@ -250,6 +305,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -250,6 +307,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
      if (!FilterDraw()) {
          return;
      }
++    COUNT_WORK(Draw);
 +    frame_record.BeforeDraw(liverpool->regs);
  
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
-@@ -261,6 +317,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -261,6 +320,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
          return;
      }
      const auto state = BeginRendering(pipeline);
@@ -8242,7 +8736,7 @@ index 99db695..32f946b 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -316,8 +378,10 @@ void Rasterizer::DispatchDirect() {
+@@ -316,8 +381,10 @@ void Rasterizer::DispatchDirect() {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -8253,16 +8747,18 @@ index 99db695..32f946b 100644
          return;
      }
  
-@@ -336,6 +400,8 @@ void Rasterizer::DispatchDirect() {
+@@ -335,7 +402,10 @@ void Rasterizer::DispatchDirect() {
+ 
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
++    COUNT_WORK(Dispatch);
      cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
 +    frame_record.AfterDispatch(cs.pgm_hash, "ran");
 +    NoteSmallTargets(false);
  
      ResetBindings();
  }
-@@ -346,8 +412,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -346,8 +416,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -8273,7 +8769,7 @@ index 99db695..32f946b 100644
          return;
      }
  
-@@ -363,6 +431,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -363,6 +435,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
      cmdbuf.dispatchIndirect(buffer->Handle(), base);
@@ -8283,7 +8779,7 @@ index 99db695..32f946b 100644
  
      ResetBindings();
  }
-@@ -378,7 +449,117 @@ void Rasterizer::Finish() {
+@@ -378,7 +453,117 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -8401,7 +8897,7 @@ index 99db695..32f946b 100644
      if (fault_process_pending) {
          fault_process_pending = false;
          buffer_cache.ProcessFaultBuffer();
-@@ -386,6 +567,13 @@ void Rasterizer::OnSubmit() {
+@@ -386,6 +571,13 @@ void Rasterizer::OnSubmit() {
      texture_cache.ProcessDownloadImages();
      texture_cache.RunGarbageCollector();
      buffer_cache.RunGarbageCollector();
@@ -8415,7 +8911,7 @@ index 99db695..32f946b 100644
  }
  
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -405,6 +593,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -405,6 +597,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      // Bind resource buffers and textures.
      Shader::Backend::Bindings binding{};
      push_data = MakeUserData(liverpool->regs);
@@ -8423,7 +8919,7 @@ index 99db695..32f946b 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -414,11 +603,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -414,11 +607,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
          stage->PushUd(binding, push_data);
          BindBuffers(*stage, binding, push_data);
          BindTextures(*stage, binding);
@@ -8439,7 +8935,7 @@ index 99db695..32f946b 100644
          Common::RecursiveSharedLock lock{mapped_ranges_mutex};
          for (auto& range : mapped_ranges) {
              buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
-@@ -688,18 +881,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -688,18 +885,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
  
  std::unique_ptr<VideoCore::Buffer> Rasterizer::IsolateReadConstGuestBuffer(VAddr addr, u64 size) {
      const u64 alloc_size = std::max<u64>(size, instance.NonCoherentAtomSize());
@@ -8462,7 +8958,7 @@ index 99db695..32f946b 100644
          const VkResult flush_result =
              vmaFlushAllocation(instance.GetAllocator(), isolated->buffer.allocation, 0, flush_size);
          ASSERT_MSG(flush_result == VK_SUCCESS, "vmaFlushAllocation failed: {}",
-@@ -869,6 +1060,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -869,6 +1064,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
          }
      }
  
@@ -8471,7 +8967,7 @@ index 99db695..32f946b 100644
      u32 image_info_idx = first_image_idx;
      u32 image_binding_idx = 0;
      for (u32 array_size : image_descriptor_array_sizes) {
-@@ -1113,6 +1306,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1113,6 +1310,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
  }
  
  void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -8536,6 +9032,158 @@ index a1dc5fd..d61c4c0 100644
 +    FrameRecord frame_record;
 +    PassCheck pass_check;
 +    SmallReadback small_readback;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index 290a78a..799647e 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -5,6 +5,7 @@
+ #include "common/debug.h"
+ #include "common/thread.h"
+ #include "imgui/renderer/texture_manager.h"
++#include "platform/catonix/speed_watch.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ 
+@@ -82,6 +83,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
+         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
+     };
+ 
++    COUNT_WORK(Pass);
+     current_cmdbuf.beginRendering(rendering_info);
+ }
+ 
+@@ -93,6 +95,63 @@ void Scheduler::EndRendering() {
+     current_cmdbuf.endRendering();
+ }
+ 
++GpuClock::GpuClock(const Instance& instance_) : instance{instance_} {
++    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
++    const u32 bits = families[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
++    if (bits == 0) {
++        return;
++    }
++    valid_bits = bits >= 64 ? ~u64{0} : (u64{1} << bits) - 1;
++    period = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
++    auto [result, created] = instance.GetDevice().createQueryPoolUnique({
++        .queryType = vk::QueryType::eTimestamp,
++        .queryCount = Slots * 2,
++    });
++    if (result == vk::Result::eSuccess) {
++        pool = std::move(created);
++    }
++}
++
++void GpuClock::Start(vk::CommandBuffer cmdbuf) {
++    running = pool && next - oldest < Slots;
++    if (!running) {
++        return;
++    }
++    const u32 slot = next % Slots * 2;
++    cmdbuf.resetQueryPool(*pool, slot, 2);
++    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *pool, slot);
++}
++
++void GpuClock::Stop(vk::CommandBuffer cmdbuf, u64 tick) {
++    if (!running) {
++        return;
++    }
++    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool, next % Slots * 2 + 1);
++    ticks[next % Slots] = tick;
++    ++next;
++    running = false;
++}
++
++void GpuClock::Collect(MasterSemaphore& semaphore) {
++    while (oldest != next && semaphore.IsFree(ticks[oldest % Slots])) {
++        std::array<u64, 2> times{};
++        const auto result = instance.GetDevice().getQueryPoolResults(
++            *pool, oldest % Slots * 2, 2, sizeof(times), times.data(), sizeof(u64),
++            vk::QueryResultFlagBits::e64);
++        ++oldest;
++        if (result != vk::Result::eSuccess) {
++            continue;
++        }
++        // Submissions can overlap, that time counts once.
++        const u64 start = std::max(times[0] & valid_bits, last_end);
++        const u64 end = times[1] & valid_bits;
++        if (end > start && last_end != 0) {
++            Platform::Catonix::AddGpuTime(static_cast<u64>(double(end - start) * period));
++        }
++        last_end = std::max(end, last_end);
++    }
++}
++
+ void Scheduler::Flush(SubmitInfo& info) {
+     // When flushing, we only send data to the driver; no waiting is necessary.
+     SubmitExecution(info);
+@@ -141,6 +200,9 @@ void Scheduler::AllocateWorkerCommandBuffers() {
+ 
+     // Invalidate dynamic state so it gets applied to the new command buffer.
+     dynamic_state.Invalidate();
++#ifdef ENABLE_CATONIX_ANDROID
++    gpu_clock.Start(current_cmdbuf);
++#endif
+ 
+ #if TRACY_GPU_ENABLED
+     auto* profiler_ctx = instance.GetProfilerContext();
+@@ -168,6 +230,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+ #endif
+ 
+     EndRendering();
++#ifdef ENABLE_CATONIX_ANDROID
++    COUNT_WORK(Submit);
++    gpu_clock.Stop(current_cmdbuf, signal_value);
++    gpu_clock.Collect(master_semaphore);
++#endif
+     Check(current_cmdbuf.end());
+ 
+     const vk::Semaphore timeline = master_semaphore.Handle();
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+index f381ca4..bfdfad1 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h
+@@ -345,6 +345,31 @@ struct DynamicState {
+     }
+ };
+ 
++/// Asks the GPU for the time at which each submission starts and ends. For the log only.
++class GpuClock {
++public:
++    explicit GpuClock(const Instance& instance);
++
++    void Start(vk::CommandBuffer cmdbuf);
++    void Stop(vk::CommandBuffer cmdbuf, u64 tick);
++
++    /// Adds up what the GPU has finished.
++    void Collect(MasterSemaphore& semaphore);
++
++private:
++    static constexpr u32 Slots = 64;
++
++    const Instance& instance;
++    vk::UniqueQueryPool pool;
++    double period{};
++    u64 valid_bits{};
++    std::array<u64, Slots> ticks{};
++    u32 next{};
++    u32 oldest{};
++    u64 last_end{};
++    bool running{};
++};
++
+ class Scheduler {
+ public:
+     explicit Scheduler(const Instance& instance);
+@@ -451,6 +476,9 @@ private:
+     RenderState render_state;
+     bool is_rendering = false;
+     tracy::VkCtxScope* profiler_scope{};
++#ifdef ENABLE_CATONIX_ANDROID
++    GpuClock gpu_clock{instance};
++#endif
  };
  
  } // namespace Vulkan
@@ -8865,7 +9513,7 @@ index 543e144..328b7f5 100644
  
      struct {
 diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
-index d653c83..47e1bb2 100644
+index d653c83..990c193 100644
 --- a/src/video_core/texture_cache/texture_cache.cpp
 +++ b/src/video_core/texture_cache/texture_cache.cpp
 @@ -16,6 +16,9 @@
@@ -8904,10 +9552,10 @@ index d653c83..47e1bb2 100644
      if (image_info.guest_address == cache_image.info.guest_address) {
          const u32 lhs_block_size = image_info.num_bits * image_info.num_samples;
          const u32 rhs_block_size = cache_image.info.num_bits * cache_image.info.num_samples;
-+        // The layers of a drawn 2D array become the slices of a volume, or the other way round, like
-+        // a colour table that is drawn slice by slice. Tiling can give the two different sizes.
-+        if (lhs_block_size == rhs_block_size &&
-+            AreSamePicture(image_info, cache_image.info) &&
++        // The layers of a drawn 2D array become the slices of a volume, or the other way round,
++        // like a colour table that is drawn slice by slice. Tiling can give the two different
++        // sizes.
++        if (lhs_block_size == rhs_block_size && AreSamePicture(image_info, cache_image.info) &&
 +            True(cache_image.flags & ImageFlagBits::GpuModified)) {
 +            return {ExpandImage(image_info, cache_image_id), -1, -1};
 +        }
@@ -8979,7 +9627,74 @@ index d653c83..47e1bb2 100644
  ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
      const auto& info = desc.info;
  
-@@ -699,13 +770,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -666,6 +737,28 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+     }
+ 
+     std::scoped_lock lock{mutex};
++    const auto is_perfect_match = [&](const ImageInfo& found) {
++        return found.guest_address == info.guest_address && found.guest_size == info.guest_size &&
++               found.size == info.size &&
++               IsVulkanFormatCompatible(found.pixel_format, info.pixel_format) &&
++               IsViewTypeCompatible(info.type, found.type) &&
++               (!exact_fmt || info.pixel_format == found.pixel_format);
++    };
++    auto& known = found_images[((info.guest_address >> 8) * 0x9e3779b97f4a7c15ull ^
++                                u64(info.pixel_format) * 0x517cc1b727220a95ull) >>
++                               54];
++    static_assert(FoundImageSlots == 1024);
++    if (known.generation == image_generation && known.guest_address == info.guest_address &&
++        known.guest_size == info.guest_size && known.format == info.pixel_format &&
++        known.type == info.type && known.exact_fmt == exact_fmt) {
++        Image& image = slot_images[known.image_id];
++        if (is_perfect_match(image.info) && !(image.info.resources < info.resources)) {
++            image.tick_accessed_last = scheduler.CurrentTick();
++            TouchImage(image);
++            return known.image_id;
++        }
++    }
++
+     ImageIds image_ids;
+     ForEachImageInRegion(info.guest_address, info.guest_size,
+                          [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });
+@@ -674,24 +767,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+ 
+     // Check for a perfect match first
+     for (const auto& cache_id : image_ids) {
+-        auto& cache_image = slot_images[cache_id];
+-        if (cache_image.info.guest_address != info.guest_address) {
+-            continue;
+-        }
+-        if (cache_image.info.guest_size != info.guest_size) {
+-            continue;
+-        }
+-        if (cache_image.info.size != info.size) {
+-            continue;
++        if (is_perfect_match(slot_images[cache_id].info)) {
++            image_id = cache_id;
+         }
+-        if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
+-            !IsViewTypeCompatible(info.type, cache_image.info.type)) {
+-            continue;
+-        }
+-        if (exact_fmt && info.pixel_format != cache_image.info.pixel_format) {
+-            continue;
+-        }
+-        image_id = cache_id;
++    }
++    if (image_id && !(slot_images[image_id].info.resources < info.resources)) {
++        known = {
++            .guest_address = info.guest_address,
++            .guest_size = static_cast<u32>(info.guest_size),
++            .format = info.pixel_format,
++            .type = info.type,
++            .exact_fmt = exact_fmt,
++            .image_id = image_id,
++            .generation = image_generation,
++        };
+     }
+ 
+     // Try to resolve overlaps (if any)
+@@ -699,13 +788,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
      int view_slice{-1};
      if (!image_id) {
          for (const auto& cache_id : image_ids) {
@@ -9003,7 +9718,7 @@ index d653c83..47e1bb2 100644
                  image_id = overlap_image_id;
                  view_mip = overlap_view_mip;
                  view_slice = overlap_view_slice;
-@@ -729,6 +807,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -729,6 +825,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
      if (!image_id) {
          image_id = slot_images.insert(instance, scheduler, blit_helper, slot_image_views, info);
          RegisterImage(image_id);
@@ -9012,7 +9727,23 @@ index d653c83..47e1bb2 100644
      }
  
      Image& image = slot_images[image_id];
-@@ -1133,25 +1213,43 @@ void TextureCache::RunGarbageCollector() {
+@@ -977,6 +1075,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
+     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
+                "Trying to register an already registered image");
+     image.flags |= ImageFlagBits::Registered;
++    ++image_generation;
+     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
+     image.lru_id = lru_cache.Insert(image_id, gc_tick);
+     ForEachPage(image.info.guest_address, image.info.guest_size,
+@@ -988,6 +1087,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
+     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
+                "Trying to unregister an already unregistered image");
+     image.flags &= ~ImageFlagBits::Registered;
++    ++image_generation;
+     lru_cache.Free(image.lru_id);
+     total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
+     ForEachPage(image.info.guest_address, image.info.guest_size, [this, image_id](u64 page) {
+@@ -1133,25 +1233,43 @@ void TextureCache::RunGarbageCollector() {
      const auto configure = [&](bool allow_aggressive) {
          pressured = total_used_memory >= pressure_gc_memory;
          aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
@@ -9059,7 +9790,7 @@ index d653c83..47e1bb2 100644
          if (download) {
              DownloadImageMemory(image_id);
          }
-@@ -1174,8 +1272,14 @@ void TextureCache::RunGarbageCollector() {
+@@ -1174,8 +1292,14 @@ void TextureCache::RunGarbageCollector() {
      configure(false);
      lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
  
@@ -9076,7 +9807,7 @@ index d653c83..47e1bb2 100644
          lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
      }
 diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
-index aed0c94..9469b1c 100644
+index aed0c94..dbdba67 100644
 --- a/src/video_core/texture_cache/texture_cache.h
 +++ b/src/video_core/texture_cache/texture_cache.h
 @@ -5,6 +5,7 @@
@@ -9105,8 +9836,8 @@ index aed0c94..9469b1c 100644
      /// Creates a new image with provided image info and copies subresources from image_id
      [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
  
-+    /// Copies what the GPU drew into mips and layers of a new image, while they were images of their
-+    /// own, into it.
++    /// Copies what the GPU drew into mips and layers of a new image, while they were images of
++    /// their own, into it.
 +    void TakeInParts(ImageId image_id, std::span<const ImageId> overlaps);
 +
      /// Reuploads image contents.
@@ -9146,7 +9877,7 @@ index aed0c94..9469b1c 100644
      template <typename Func>
      void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
          using FuncReturn = typename std::invoke_result<Func, ImageId, Image&>::type;
-@@ -331,6 +361,7 @@ private:
+@@ -331,11 +361,28 @@ private:
      u64 trigger_gc_memory = 0;
      u64 pressure_gc_memory = 0;
      u64 critical_gc_memory = 0;
@@ -9154,3 +9885,24 @@ index aed0c94..9469b1c 100644
      u64 gc_tick = 0;
      Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
      bool readback_linear_images;
+     PageTable page_table;
+     std::mutex mutex;
++
++    /// Where a request led last time. Most draws ask for the same pictures as the draw before, and
++    /// the full search looks at every picture in the same megabyte of memory.
++    struct FoundImage {
++        VAddr guest_address{};
++        u32 guest_size{};
++        vk::Format format{};
++        AmdGpu::ImageType type{};
++        bool exact_fmt{};
++        ImageId image_id{};
++        u64 generation{};
++    };
++    static constexpr size_t FoundImageSlots = 1024;
++    std::array<FoundImage, FoundImageSlots> found_images{};
++    /// Goes up when a picture is added or removed, after which every old answer is asked again.
++    u64 image_generation{1};
+     struct MetaDataInfo {
+         enum class Type {
+             CMask,
