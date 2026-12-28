@@ -112,13 +112,6 @@ else echo "CHECK FAIL stuck report after $WAITED s"; FAILED=1; fi
 grep -ah "CATONIX_STUCK" -r out/log | head -12 | cut -c1-260
 grep -ah "CATONIX_REPEATED_FAULT" -r out/run | head -4
 grep -ah "CATONIX_GUEST_START" -r out/run | head -5
-echo "== the converter by itself"
-adb push android/assets/native_check.bin /data/local/tmp/check.bin > /dev/null; adb push tests/converter/ps4convert-static /data/local/tmp/ > /dev/null
-adb push testcard/eboot.bin /data/local/tmp/eboot.bin > /dev/null; adb shell chmod 755 /data/local/tmp/ps4convert-static
-for f in "$(adb shell ls -d '/data/app/*/com.catonix.tekken7*/lib/arm64/libps4convert.so' | tr -d '\r')" /data/local/tmp/ps4convert-static; do
-    echo "-- ${f##*/}"
-    adb shell "cd /data/local/tmp; mkdir -p w; $f nothing; echo code \$?; $f problem check.bin; echo code \$?; $f convert eboot.bin w/a.native | tail -4; $f check check.bin w | head -9; echo code \$?"
-done
 if [ -n "${SHORT:-}" ]; then echo "SHORT CHECK: the drives and the crash report were not tried"; exit ${FAILED:-0}; fi
 source tests/smoke/drives.sh
 
