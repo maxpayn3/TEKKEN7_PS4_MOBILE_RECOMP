@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..b3ec378 100644
+index e56c54a..23ddadb 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -34,7 +34,19 @@ index e56c54a..b3ec378 100644
  
  # Set Version
  set(EMULATOR_VERSION_MAJOR "0")
-@@ -1253,7 +1261,20 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -990,6 +998,11 @@ endif()
+ 
+ if (ENABLE_FEX_GUEST_CPU)
+     list(APPEND CORE
++        src/core/libraries/fiber/fiber.cpp
++        src/core/libraries/fiber/fiber.h
++        src/core/libraries/fiber/fiber_error.h
++        src/core/guest_cpu/thread_activity.cpp
++        src/core/guest_cpu/thread_activity.h
+         src/core/fex/fex_guest_engine.cpp
+         src/core/fex/fex_guest_engine.h
+         src/core/guest_cpu/fex_guest_cpu.cpp
+@@ -1253,7 +1266,21 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -42,7 +54,8 @@ index e56c54a..b3ec378 100644
 +if (ENABLE_CATONIX_ANDROID)
 +    # SDLActivity loads libmain.so and calls SDL_main in it.
 +    add_library(shadps4 SHARED src/platform/catonix/catonix_android.cpp
-+        src/platform/catonix/crash_report.cpp)
++        src/platform/catonix/crash_report.cpp
++        src/platform/catonix/stall_report.cpp)
 +    set_target_properties(shadps4 PROPERTIES OUTPUT_NAME main)
 +    target_compile_definitions(shadps4 PRIVATE ENABLE_CATONIX_ANDROID)
 +    target_link_libraries(shadps4 PRIVATE adrenotools android log)
@@ -56,7 +69,7 @@ index e56c54a..b3ec378 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1290,13 @@ add_executable(shadps4
+@@ -1269,6 +1296,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -70,7 +83,7 @@ index e56c54a..b3ec378 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1354,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1360,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -426,7 +439,7 @@ index ad64271..f233202 100644
  #endif
  }
 diff --git a/src/core/devtools/layer.cpp b/src/core/devtools/layer.cpp
-index ccee9e9..425c4d8 100644
+index ccee9e9..b60c0c6 100644
 --- a/src/core/devtools/layer.cpp
 +++ b/src/core/devtools/layer.cpp
 @@ -15,6 +15,9 @@
@@ -439,11 +452,12 @@ index ccee9e9..425c4d8 100644
  #include "video_core/renderer_vulkan/vk_presenter.h"
  #include "widget/frame_dump.h"
  #include "widget/frame_graph.h"
-@@ -272,7 +275,16 @@ void L::DrawAdvanced() {
+@@ -272,7 +275,17 @@ void L::DrawAdvanced() {
  }
  
  void L::DrawSimple() {
 +#ifdef ENABLE_CATONIX_ANDROID
++    Text("Time %s", Platform::Catonix::RunTime().c_str());
 +    // The presenter's own rate also counts the black frames it draws while the game loads.
 +    const float frameRate = Platform::Catonix::GameFps();
 +    if (frameRate <= 0.0f) {
@@ -457,7 +471,7 @@ index ccee9e9..425c4d8 100644
          PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.0f, 0.0f, 1.0f)); // Red
      } else if (frameRate >= 10 && frameRate < 20) {
 diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
-index 2271f97..3d22ccb 100644
+index 2271f97..4c32fea 100644
 --- a/src/core/fex/fex_guest_engine.cpp
 +++ b/src/core/fex/fex_guest_engine.cpp
 @@ -1,6 +1,7 @@
@@ -650,6 +664,63 @@ index 2271f97..3d22ccb 100644
        FexBlockTraceCount.store(0, std::memory_order_relaxed);
        LogMan::Msg::InstallHandler(FexMessageHandler);
      }
+@@ -690,6 +693,24 @@ public:
+     PendingOrbisSignal.Flushing = false;
+   }
+ 
++  // The call returns on another stack (a fiber). The general registers travel with every call; the
++  // rest only changes here. The rounding mode also lives in the host's FPCR, as LDMXCSR leaves it.
++  static void SwitchFloatState(FEXCore::Core::CPUState& state, const GuestCpu::HleCallFrame& next) {
++    state.callret_sp = next.callret_sp;
++    state.FCW = next.fcw;
++    state.mxcsr = next.mxcsr & 0xFFC0U;
++#ifdef __aarch64__
++    uint64_t fpcr {};
++    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
++    // x86 counts nearest, down, up, zero; ARM counts nearest, up, down, zero.
++    const uint64_t rounding = (next.mxcsr >> 13) & 3U;
++    const uint64_t armRounding = ((rounding & 1U) << 1U) | (rounding >> 1U);
++    fpcr &= ~(7ULL << 22U);
++    fpcr |= armRounding << 22U | static_cast<uint64_t>((next.mxcsr >> 15) & 1U) << 24U;
++    asm volatile("msr fpcr, %0" : : "r"(fpcr));
++#endif
++  }
++
+   uint64_t HandleSyscall(FEXCore::Core::CpuStateFrame* frame, FEXCore::HLE::SyscallArguments*) override {
+     // Desktop APC ExceptionHandler runs guest handler on the target thread around
+     // normal execution. On FEX, host pthread_kill only wakes + queues Pending;
+@@ -710,6 +731,9 @@ public:
+     for (size_t index = 0; index < hleFrame.xmm.size(); ++index) {
+       hleFrame.xmm[index] = {frame->State.xmm.sse.data[index][0], frame->State.xmm.sse.data[index][1]};
+     }
++    hleFrame.mxcsr = frame->State.mxcsr;
++    hleFrame.fcw = frame->State.FCW;
++    hleFrame.callret_sp = frame->State.callret_sp;
+     auto result = Bridge.Invoke(hleFrame);
+     if (const auto* error = std::get_if<EngineFailure>(&result)) {
+       invocation->Failure = *error;
+@@ -724,6 +748,7 @@ public:
+       frame->State.xmm.sse.data[index][0] = hleFrame.xmm[index][0];
+       frame->State.xmm.sse.data[index][1] = hleFrame.xmm[index][1];
+     }
++    if (hleFrame.context_switched) SwitchFloatState(frame->State, hleFrame);
+     invocation->Result = frame->State.gregs[FEXCore::X86State::REG_RAX];
+     invocation->WasInvoked = true;
+     // Kill often lands while target is blocked inside host futex/HLE. Flush after
+@@ -1487,8 +1512,11 @@ EngineResult<GuestExecutionState> GuestEngine::CallGuest(
+                                          ImplState->Syscalls.get()};
+     ImplState->Context->HandleCallback(thread, rip);
+   }
+-  if (ImplState->Syscalls->FailureResult(invocation)) {
+-    return *ImplState->Syscalls->FailureResult(invocation);
++  // A library function that does not exist yet has already answered the game with ENOSYS and the
++  // callback has run to its end: that is the game's to handle, as it is outside a callback.
++  if (const auto& failure = ImplState->Syscalls->FailureResult(invocation);
++      failure && failure->Stage != EngineStage::Bridge) {
++    return *failure;
+   }
+   if (ImplState->Syscalls->ActiveThread() != thread) {
+     return Failure(EngineStage::Thread, EFAULT);
 diff --git a/src/core/fex/host_mappings.h b/src/core/fex/host_mappings.h
 new file mode 100644
 index 0000000..d931edc
@@ -767,6 +838,277 @@ index 0000000..d931edc
 +};
 +
 +} // namespace Core::Fex
+diff --git a/src/core/guest_cpu/fex_hle_bridge.cpp b/src/core/guest_cpu/fex_hle_bridge.cpp
+index 9362cb7..f07d502 100644
+--- a/src/core/guest_cpu/fex_hle_bridge.cpp
++++ b/src/core/guest_cpu/fex_hle_bridge.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "fex_hle_bridge.h"
+ #include "hle_trace.h"
++#include "thread_activity.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -55,6 +56,10 @@ bool RevokeHostRange(const void* pointer) {
+                                                   reinterpret_cast<std::uintptr_t>(pointer));
+ }
+ 
++HleCallFrame* CurrentHleCallFrame() {
++    return ActiveHleCallFrame;
++}
++
+ HleGuestBridge::HleGuestBridge(HleCallRegistry& registry_, RangeValidator validator_,
+                                void* validator_context_, FailureReporter reporter_,
+                                void* reporter_context_, ExecutableRangeQuery executable_query_,
+@@ -92,6 +97,7 @@ Fex::EngineResult<bool> HleGuestBridge::Invoke(HleCallFrame& frame) {
+     frame.revoke_host_range = RevokeHostRange;
+     frame.host_range_context = this;
+     const ActiveHleCallScope active_frame{frame};
++    const ActivityScope activity{adapter->Name().data(), frame.rsp};
+     const auto result = adapter->Invoke(frame);
+     if (const auto* failure = std::get_if<HleCallFailure>(&result)) {
+         if (trace) {
+diff --git a/src/core/guest_cpu/guest_callback.h b/src/core/guest_cpu/guest_callback.h
+index a6a8d24..afb87ed 100644
+--- a/src/core/guest_cpu/guest_callback.h
++++ b/src/core/guest_cpu/guest_callback.h
+@@ -1,12 +1,13 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ 
++#include <string_view>
++
+ #ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
+ 
+ #include <array>
+ #include <cstdlib>
+ #include <span>
+-#include <string_view>
+ #include <type_traits>
+ 
+ #include "common/logging/log.h"
+@@ -54,6 +55,34 @@ u64 RunGuestFunctionOrAbort(const void* function, std::string_view label, Args..
+     return RunGuestFunctionOrAbort(function, arguments, label);
+ }
+ 
++/// Calls a function pointer the game handed to a library. Game code is x86 and has to run in
++/// the translator: jumping to it from host code executes x86 bytes as ARM instructions, which
++/// faults on the same address for ever without a line in the log.
++template <typename Return, typename... Params, typename... Args>
++Return CallFromGame(std::string_view label, Return (*function)(Params...), Args... args) {
++    const auto* address = reinterpret_cast<const void*>(function);
++    if (IsGuestFunctionAddress(address)) {
++        const u64 value = RunGuestFunctionOrAbort(address, label, static_cast<Params>(args)...);
++        if constexpr (std::is_void_v<Return>) {
++            return;
++        } else if constexpr (std::is_pointer_v<Return>) {
++            return reinterpret_cast<Return>(value);
++        } else {
++            return static_cast<Return>(value);
++        }
++    }
++    return function(static_cast<Params>(args)...);
++}
++
++} // namespace Core::GuestCpu
++
++#else
++
++namespace Core::GuestCpu {
++template <typename Function, typename... Args>
++auto CallFromGame(std::string_view, Function function, Args... args) {
++    return function(args...);
++}
+ } // namespace Core::GuestCpu
+ 
+ #endif
+diff --git a/src/core/guest_cpu/hle_call_adapter.h b/src/core/guest_cpu/hle_call_adapter.h
+index 0706aca..9b33135 100644
+--- a/src/core/guest_cpu/hle_call_adapter.h
++++ b/src/core/guest_cpu/hle_call_adapter.h
+@@ -33,6 +33,12 @@ struct HleCallFrame final {
+     std::array<u64, 16> gpr{};
+     std::array<std::array<u64, 2>, 16> xmm{};
+     std::uintptr_t rsp{};
++    /// Read and written only by a call that returns on another stack: it fills in the registers
++    /// to continue with and sets context_switched.
++    u32 mxcsr{};
++    u16 fcw{};
++    bool context_switched{};
++    u64 callret_sp{};
+     bool (*validate_range)(void* context, std::uintptr_t address, std::size_t size,
+                            bool writable){};
+     void* validate_context{};
+@@ -45,6 +51,9 @@ struct HleCallFrame final {
+ [[nodiscard]] bool PublishHostRange(const void* pointer, std::size_t size, bool writable);
+ [[nodiscard]] bool RevokeHostRange(const void* pointer);
+ 
++/// The registers of the game's call that is running on this thread, or null outside one.
++[[nodiscard]] HleCallFrame* CurrentHleCallFrame();
++
+ struct HleCallFailure final {
+     int error{};
+     std::string_view name;
+@@ -314,4 +323,9 @@ inline std::shared_ptr<HleCallAdapter> MakeUnsupportedHleCallAdapter() {
+     return std::make_shared<detail::UnsupportedHleCallAdapter>();
+ }
+ 
++/// An address game code can call or return to that runs one of our own functions. The linker
++/// owns the code behind it. 0 when there is no room.
++[[nodiscard]] u64 AddGuestEntryPoint(std::shared_ptr<HleCallAdapter> adapter,
++                                     std::string_view name);
++
+ } // namespace Core::GuestCpu
+diff --git a/src/core/guest_cpu/thread_activity.cpp b/src/core/guest_cpu/thread_activity.cpp
+new file mode 100644
+index 0000000..c22b3df
+--- /dev/null
++++ b/src/core/guest_cpu/thread_activity.cpp
+@@ -0,0 +1,87 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <mutex>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include "core/guest_cpu/thread_activity.h"
++
++namespace Core::GuestCpu {
++namespace {
++
++struct Entry {
++    pid_t tid;
++    ThreadActivity* activity;
++};
++
++struct Registry {
++    std::mutex mutex;
++    std::vector<Entry> entries;
++};
++
++Registry& GetRegistry() {
++    static auto* const registry = new Registry; // threads can outlive static destruction
++    return *registry;
++}
++
++struct RegisteredActivity {
++    ThreadActivity activity;
++
++    RegisteredActivity() {
++        auto& registry = GetRegistry();
++        std::scoped_lock lock{registry.mutex};
++        registry.entries.push_back({static_cast<pid_t>(syscall(SYS_gettid)), &activity});
++    }
++
++    ~RegisteredActivity() {
++        auto& registry = GetRegistry();
++        std::scoped_lock lock{registry.mutex};
++        std::erase_if(registry.entries, [this](const Entry& e) { return e.activity == &activity; });
++    }
++};
++
++ThreadActivity& CurrentActivity() {
++    static thread_local RegisteredActivity current;
++    return current.activity;
++}
++
++constexpr auto Relaxed = std::memory_order_relaxed;
++
++} // namespace
++
++ActivityScope::ActivityScope(const char* function, u64 guest_rsp)
++    : activity{CurrentActivity()}, outer_function{activity.function.load(Relaxed)},
++      outer_address{activity.return_address.load(Relaxed)},
++      outer_inside{activity.inside.load(Relaxed)} {
++    activity.function.store(function, Relaxed);
++    // The call instruction has just pushed it, so it is readable.
++    activity.return_address.store(guest_rsp != 0 ? *reinterpret_cast<const u64*>(guest_rsp) : 0,
++                                  Relaxed);
++    activity.inside.store(true, Relaxed);
++    activity.calls.store(activity.calls.load(Relaxed) + 1, Relaxed);
++}
++
++ActivityScope::~ActivityScope() {
++    if (outer_inside) {
++        activity.function.store(outer_function, Relaxed);
++        activity.return_address.store(outer_address, Relaxed);
++    }
++    activity.inside.store(outer_inside, Relaxed);
++}
++
++std::vector<ThreadSnapshot> SnapshotThreads() {
++    auto& registry = GetRegistry();
++    std::scoped_lock lock{registry.mutex};
++    std::vector<ThreadSnapshot> result;
++    result.reserve(registry.entries.size());
++    for (const auto& [tid, activity] : registry.entries) {
++        result.push_back({tid, activity->function.load(Relaxed),
++                          activity->return_address.load(Relaxed), activity->calls.load(Relaxed),
++                          activity->inside.load(Relaxed)});
++    }
++    return result;
++}
++
++} // namespace Core::GuestCpu
+diff --git a/src/core/guest_cpu/thread_activity.h b/src/core/guest_cpu/thread_activity.h
+new file mode 100644
+index 0000000..ebb3e0b
+--- /dev/null
++++ b/src/core/guest_cpu/thread_activity.h
+@@ -0,0 +1,50 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++#include <string>
++#include <vector>
++#include <sys/types.h>
++
++#include "common/types.h"
++
++/// Which library function each thread of the game is in, so that a game that stops can be asked
++/// where it stopped.
++namespace Core::GuestCpu {
++
++/// Written by its own thread on every library call, so it is only a few plain stores.
++struct ThreadActivity {
++    std::atomic<const char*> function{nullptr}; ///< the last library function called
++    std::atomic<u64> return_address{0};         ///< where in the game it was called from
++    std::atomic<u64> calls{0};
++    std::atomic<bool> inside{false}; ///< still in that function, not back in game code
++};
++
++struct ThreadSnapshot {
++    pid_t tid{};
++    const char* function{};
++    u64 return_address{};
++    u64 calls{};
++    bool inside{};
++};
++
++std::vector<ThreadSnapshot> SnapshotThreads();
++
++/// Notes one library call for as long as it lives. Calls can nest through callbacks.
++class ActivityScope {
++public:
++    ActivityScope(const char* function, u64 guest_rsp);
++    ~ActivityScope();
++    ActivityScope(const ActivityScope&) = delete;
++    ActivityScope& operator=(const ActivityScope&) = delete;
++
++private:
++    ThreadActivity& activity;
++    const char* outer_function;
++    u64 outer_address;
++    bool outer_inside;
++};
++
++} // namespace Core::GuestCpu
 diff --git a/src/core/libraries/avplayer/avplayer_file_streamer.cpp b/src/core/libraries/avplayer/avplayer_file_streamer.cpp
 index 976de45..67e3b0f 100644
 --- a/src/core/libraries/avplayer/avplayer_file_streamer.cpp
@@ -882,6 +1224,298 @@ index b204dff..c2c12b2 100644
                  avformat_open_input(&context, filepath.string().c_str(), nullptr, nullptr))) {
              LOG_ERROR(Lib_AvPlayer, "avformat_open_input failed for {}", filepath.string());
              return false;
+diff --git a/src/core/libraries/fiber/fiber.cpp b/src/core/libraries/fiber/fiber.cpp
+index 9c8e64a..6c73da5 100644
+--- a/src/core/libraries/fiber/fiber.cpp
++++ b/src/core/libraries/fiber/fiber.cpp
+@@ -9,6 +9,11 @@
+ #include "core/libraries/libs.h"
+ #include "core/tls.h"
+ 
++#ifndef ARCH_X86_64
++#include "common/alignment.h"
++#include "core/guest_cpu/hle_call_adapter.h"
++#endif
++
+ namespace Libraries::Fiber {
+ 
+ static constexpr u32 kFiberSignature0 = 0xdef1649c;
+@@ -23,6 +28,7 @@ OrbisFiberContext* GetFiberContext() {
+     return Core::GetTcbBase()->tcb_fiber;
+ }
+ 
++#ifdef ARCH_X86_64
+ extern "C" s32 PS4_SYSV_ABI _sceFiberSetJmp(OrbisFiberContext* ctx) asm("_sceFiberSetJmp");
+ extern "C" s32 PS4_SYSV_ABI _sceFiberLongJmp(OrbisFiberContext* ctx) asm("_sceFiberLongJmp");
+ extern "C" void PS4_SYSV_ABI _sceFiberSwitchEntry(OrbisFiberData* data,
+@@ -34,6 +40,7 @@ extern "C" void PS4_SYSV_ABI _sceFiberForceQuit(u64 ret) {
+     g_ctx->return_val = ret;
+     _sceFiberLongJmp(g_ctx);
+ }
++#endif
+ 
+ void PS4_SYSV_ABI _sceFiberCheckStackOverflow(OrbisFiberContext* ctx) {
+     u64* stack_base = reinterpret_cast<u64*>(ctx->current_fiber->addr_context);
+@@ -78,6 +85,124 @@ s32 PS4_SYSV_ABI _sceFiberAttachContext(OrbisFiber* fiber, void* addr_context, u
+     return ORBIS_OK;
+ }
+ 
++#ifndef ARCH_X86_64
++/*
++    Game code runs in the translator, so host code cannot jump between fibers. Instead the call
++    that switches (Run, Switch, ReturnToThread) replaces the registers it returns with: the
++    translator then carries on in the other fiber, on that fiber's own stack.
++
++    A context is stored where the hardware version stores it, on the stack of the code that is
++    paused, just below its last used byte. Nothing else runs on that stack until it is resumed.
++*/
++namespace {
++
++using Core::GuestCpu::HleCallFrame;
++
++enum Register : u32 { Rbx = 3, Rsp = 4, Rbp = 5, Rsi = 6, Rdi = 7, R12 = 12 };
++
++static constexpr u64 kRedZone = 128;
++
++void FiberEntryReturned() {
++    const OrbisFiberContext* g_ctx = GetFiberContext();
++    const OrbisFiber* fiber = g_ctx ? g_ctx->current_fiber : nullptr;
++    UNREACHABLE_MSG("Fiber entry function returned (fiber {}).", fiber ? fiber->name : "?");
++}
++
++u64 FiberEntryReturnAddress() {
++    static const u64 address = Core::GuestCpu::AddGuestEntryPoint(
++        Core::GuestCpu::MakeHleCallAdapter(FiberEntryReturned), "catonix.fiber_entry_returned");
++    return address;
++}
++
++HleCallFrame& CallingFrame() {
++    HleCallFrame* frame = Core::GuestCpu::CurrentHleCallFrame();
++    ASSERT_MSG(frame != nullptr, "Fiber call outside of game code");
++    return *frame;
++}
++
++OrbisFiberContext* SaveContext(const HleCallFrame& frame, u64* arg_out) {
++    const u64 address =
++        Common::AlignDown(frame.gpr[Rsp] - kRedZone - sizeof(OrbisFiberContext), 16ULL);
++    auto* ctx = reinterpret_cast<OrbisFiberContext*>(address);
++    *ctx = {};
++    ctx->rbx = frame.gpr[Rbx];
++    ctx->rsp = frame.gpr[Rsp];
++    ctx->rbp = frame.gpr[Rbp];
++    ctx->r12 = frame.gpr[R12];
++    ctx->r13 = frame.gpr[R12 + 1];
++    ctx->r14 = frame.gpr[R12 + 2];
++    ctx->r15 = frame.gpr[R12 + 3];
++    ctx->rip = *reinterpret_cast<const u64*>(frame.gpr[Rsp]);
++    ctx->fpucw = frame.fcw;
++    ctx->mxcsr = frame.mxcsr;
++    ctx->callret_sp = frame.callret_sp;
++    ctx->arg_out = arg_out;
++    return ctx;
++}
++
++void ResumeContext(HleCallFrame& frame, const OrbisFiberContext& ctx, u64 callret_sp, u64 arg) {
++    if (ctx.arg_out) {
++        *ctx.arg_out = arg;
++    }
++    frame.gpr[Rbx] = ctx.rbx;
++    frame.gpr[Rsp] = ctx.rsp;
++    frame.gpr[Rbp] = ctx.rbp;
++    frame.gpr[R12] = ctx.r12;
++    frame.gpr[R12 + 1] = ctx.r13;
++    frame.gpr[R12 + 2] = ctx.r14;
++    frame.gpr[R12 + 3] = ctx.r15;
++    *reinterpret_cast<u64*>(ctx.rsp) = ctx.rip;
++    frame.fcw = ctx.fpucw;
++    frame.mxcsr = ctx.mxcsr;
++    frame.callret_sp = callret_sp;
++    frame.context_switched = true;
++}
++
++/// Continues in a fiber: where it paused, or at its entry function if it has not run yet.
++void ContinueInFiber(HleCallFrame& frame, OrbisFiber* fiber, u64 arg_on_run_to,
++                     OrbisFiberContext* g_ctx) {
++    g_ctx->current_fiber = fiber;
++    if (fiber->context) {
++        const OrbisFiberContext* ctx = fiber->context;
++        fiber->context = nullptr;
++        ResumeContext(frame, *ctx, g_ctx->callret_sp, arg_on_run_to);
++        return;
++    }
++
++    // A fiber without a stack of its own borrows the thread's, below everything in use on it.
++    const u64 stack_top = fiber->addr_context
++                              ? reinterpret_cast<u64>(fiber->addr_context) + fiber->size_context
++                              : reinterpret_cast<u64>(g_ctx);
++    auto* stack = reinterpret_cast<u64*>(Common::AlignDown(stack_top, 16ULL)) - 2;
++    // The library call returns to the entry function, which starts as if it had been called.
++    stack[0] = reinterpret_cast<u64>(fiber->entry);
++    stack[1] = FiberEntryReturnAddress();
++
++    frame.gpr = {};
++    frame.xmm = {};
++    frame.gpr[Rsp] = reinterpret_cast<u64>(stack);
++    frame.gpr[Rdi] = fiber->arg_on_initialize;
++    frame.gpr[Rsi] = arg_on_run_to;
++    if (fiber->flags & FiberFlags::SetFpuRegs) {
++        frame.fcw = 0x037f;
++        frame.mxcsr = 0x9fc0;
++    }
++    frame.callret_sp = g_ctx->callret_sp;
++    frame.context_switched = true;
++}
++
++/// Keeps the place of the running fiber, if it has a stack of its own to keep it on.
++void PauseFiber(const HleCallFrame& frame, OrbisFiber* fiber, u64* arg_out,
++                OrbisFiberContext* g_ctx) {
++    if (!fiber->addr_context) {
++        return;
++    }
++    _sceFiberCheckStackOverflow(g_ctx);
++    fiber->context = SaveContext(frame, arg_out);
++}
++
++} // namespace
++#else
+ void PS4_SYSV_ABI _sceFiberSwitchToFiber(OrbisFiber* fiber, u64 arg_on_run_to,
+                                          OrbisFiberContext* ctx) {
+     OrbisFiberContext* fiber_ctx = fiber->context;
+@@ -146,6 +271,7 @@ void PS4_SYSV_ABI _sceFiberTerminate(OrbisFiber* fiber, u64 arg_on_return, Orbis
+     _sceFiberLongJmp(ctx);
+     __builtin_trap();
+ }
++#endif
+ 
+ s32 PS4_SYSV_ABI sceFiberInitializeImpl(OrbisFiber* fiber, const char* name, OrbisFiberEntry entry,
+                                         u64 arg_on_initialize, void* addr_context, u64 size_context,
+@@ -287,6 +413,13 @@ s32 PS4_SYSV_ABI sceFiberRunImpl(OrbisFiber* fiber, void* addr_context, u64 size
+         return ORBIS_FIBER_ERROR_STATE;
+     }
+ 
++#ifndef ARCH_X86_64
++    HleCallFrame& frame = CallingFrame();
++    OrbisFiberContext* g_ctx = SaveContext(frame, arg_on_return);
++    tcb->tcb_fiber = g_ctx;
++    ContinueInFiber(frame, fiber, arg_on_run_to, g_ctx);
++    return ORBIS_OK;
++#else
+     OrbisFiberContext ctx{};
+     ctx.current_fiber = fiber;
+     ctx.prev_fiber = nullptr;
+@@ -331,6 +464,7 @@ s32 PS4_SYSV_ABI sceFiberRunImpl(OrbisFiber* fiber, void* addr_context, u64 size
+ 
+     tcb->tcb_fiber = nullptr;
+     return ORBIS_OK;
++#endif
+ }
+ 
+ s32 PS4_SYSV_ABI sceFiberSwitchImpl(OrbisFiber* fiber, void* addr_context, u64 size_context,
+@@ -364,6 +498,14 @@ s32 PS4_SYSV_ABI sceFiberSwitchImpl(OrbisFiber* fiber, void* addr_context, u64 s
+     }
+ 
+     OrbisFiber* cur_fiber = g_ctx->current_fiber;
++#ifndef ARCH_X86_64
++    HleCallFrame& frame = CallingFrame();
++    PauseFiber(frame, cur_fiber, arg_on_run, g_ctx);
++    ContinueInFiber(frame, fiber, arg_on_run_to, g_ctx);
++    // From here another thread may run it. Only now is nothing of it in use on this one.
++    cur_fiber->state = FiberState::Idle;
++    return ORBIS_OK;
++#else
+     if (cur_fiber->addr_context == nullptr) {
+         _sceFiberSwitch(cur_fiber, fiber, arg_on_run_to, g_ctx);
+         __builtin_trap();
+@@ -389,6 +531,7 @@ s32 PS4_SYSV_ABI sceFiberSwitchImpl(OrbisFiber* fiber, void* addr_context, u64 s
+     }
+ 
+     return ORBIS_OK;
++#endif
+ }
+ 
+ s32 PS4_SYSV_ABI sceFiberGetSelf(OrbisFiber** fiber) {
+@@ -412,6 +555,14 @@ s32 PS4_SYSV_ABI sceFiberReturnToThread(u64 arg_on_return, u64* arg_on_run) {
+     }
+ 
+     OrbisFiber* cur_fiber = g_ctx->current_fiber;
++#ifndef ARCH_X86_64
++    HleCallFrame& frame = CallingFrame();
++    PauseFiber(frame, cur_fiber, arg_on_run, g_ctx);
++    ResumeContext(frame, *g_ctx, g_ctx->callret_sp, arg_on_return);
++    Core::GetTcbBase()->tcb_fiber = nullptr;
++    cur_fiber->state = FiberState::Idle;
++    return ORBIS_OK;
++#else
+     if (cur_fiber->addr_context) {
+         OrbisFiberContext ctx{};
+         s32 jmp = _sceFiberSetJmp(&ctx);
+@@ -433,6 +584,7 @@ s32 PS4_SYSV_ABI sceFiberReturnToThread(u64 arg_on_return, u64* arg_on_run) {
+ 
+     _sceFiberTerminate(cur_fiber, arg_on_return, g_ctx);
+     __builtin_trap();
++#endif
+ }
+ 
+ s32 PS4_SYSV_ABI sceFiberGetInfo(OrbisFiber* fiber, OrbisFiberInfo* fiber_info) {
+@@ -464,9 +616,10 @@ s32 PS4_SYSV_ABI sceFiberGetInfo(OrbisFiber* fiber, OrbisFiberInfo* fiber_info)
+         if (*stack_start == kFiberStackSignature) {
+             u64* stack_ptr = stack_start + 1;
+             while (stack_ptr < stack_end) {
+-                if (*stack_ptr == kFiberStackSizeCheck) {
+-                    stack_ptr++;
++                if (*stack_ptr != kFiberStackSizeCheck) {
++                    break;
+                 }
++                stack_ptr++;
+             }
+ 
+             stack_margin =
+diff --git a/src/core/libraries/fiber/fiber.h b/src/core/libraries/fiber/fiber.h
+index f52a751..b4b6657 100644
+--- a/src/core/libraries/fiber/fiber.h
++++ b/src/core/libraries/fiber/fiber.h
+@@ -39,6 +39,11 @@ struct OrbisFiberContext {
+         u16 fpucw;
+         u32 mxcsr;
+     };
++#ifndef ARCH_X86_64
++    u64 rip;        ///< where the call that saved this context returns to
++    u64 callret_sp; ///< the translator's own stack of return addresses
++    u64* arg_out;   ///< where the resumed call reports its argument
++#endif
+     OrbisFiber* current_fiber;
+     OrbisFiber* prev_fiber;
+     u64 arg_on_run_to;
+diff --git a/src/core/libraries/ime/ime.cpp b/src/core/libraries/ime/ime.cpp
+index 2eb4171..a7ca422 100644
+--- a/src/core/libraries/ime/ime.cpp
++++ b/src/core/libraries/ime/ime.cpp
+@@ -5,6 +5,7 @@
+ #include <cstring>
+ #include <queue>
+ #include "common/logging/log.h"
++#include "core/guest_cpu/guest_callback.h"
+ #include "core/libraries/ime/ime.h"
+ #include "core/libraries/ime/ime_dialog.h"
+ #include "core/libraries/ime/ime_error.h"
+@@ -257,7 +258,7 @@ public:
+                 LOG_ERROR(Lib_Ime, "ImeHandler::Execute called with null IME callback");
+                 return;
+             }
+-            callback(param.arg, event);
++            Core::GuestCpu::CallFromGame("sceIme event", callback, param.arg, event);
+         } else {
+             OrbisImeKeyboardParam param = m_param.key;
+             const OrbisImeEventHandler callback = use_param_handler ? param.handler : handler;
+@@ -265,7 +266,7 @@ public:
+                 LOG_ERROR(Lib_Ime, "ImeHandler::Execute called with null keyboard callback");
+                 return;
+             }
+-            callback(param.arg, event);
++            Core::GuestCpu::CallFromGame("sceIme event", callback, param.arg, event);
+         }
+     }
+ 
 diff --git a/src/core/libraries/kernel/kernel.cpp b/src/core/libraries/kernel/kernel.cpp
 index e819b8f..76e0182 100644
 --- a/src/core/libraries/kernel/kernel.cpp
@@ -975,6 +1609,20 @@ index cf120d6..6a62b86 100644
  #else
  #if defined(__APPLE__) || defined(__FreeBSD__)
      // std::chrono::current_zone() not available yet.
+diff --git a/src/core/libraries/libs.cpp b/src/core/libraries/libs.cpp
+index 444be40..912973a 100644
+--- a/src/core/libraries/libs.cpp
++++ b/src/core/libraries/libs.cpp
+@@ -143,9 +143,7 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
+     Libraries::Remoteplay::RegisterLib(sym);
+     Libraries::RazorCpu::RegisterLib(sym);
+     Libraries::Move::RegisterLib(sym);
+-#ifdef ARCH_X86_64
+     Libraries::Fiber::RegisterLib(sym);
+-#endif
+     Libraries::Mouse::RegisterLib(sym);
+     Libraries::WebBrowserDialog::RegisterLib(sym);
+     Libraries::Zlib::RegisterLib(sym);
 diff --git a/src/core/libraries/network/net.cpp b/src/core/libraries/network/net.cpp
 index 06316c1..916dc93 100644
 --- a/src/core/libraries/network/net.cpp
@@ -996,6 +1644,36 @@ index 06316c1..916dc93 100644
  #endif
      }
  
+diff --git a/src/core/libraries/network/net_ctl_obj.cpp b/src/core/libraries/network/net_ctl_obj.cpp
+index 5eb6403..8837ecd 100644
+--- a/src/core/libraries/network/net_ctl_obj.cpp
++++ b/src/core/libraries/network/net_ctl_obj.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include "common/logging/log.h"
++#include "core/guest_cpu/guest_callback.h"
+ #include "core/emulator_settings.h"
+ #include "core/libraries/network/net_ctl_codes.h"
+ #include "core/libraries/network/net_ctl_obj.h"
+@@ -51,7 +52,7 @@ void NetCtlInternal::CheckCallback() {
+                            : ORBIS_NET_CTL_EVENT_TYPE_DISCONNECTED;
+     for (const auto [func, arg] : callbacks) {
+         if (func != nullptr) {
+-            func(event, arg);
++            Core::GuestCpu::CallFromGame("sceNetCtl callback", func, event, arg);
+         }
+     }
+ }
+@@ -63,7 +64,7 @@ void NetCtlInternal::CheckNpToolkitCallback() {
+                            : ORBIS_NET_CTL_EVENT_TYPE_DISCONNECTED;
+     for (const auto [func, arg] : nptool_callbacks) {
+         if (func != nullptr) {
+-            func(event, arg);
++            Core::GuestCpu::CallFromGame("sceNetCtl callback", func, event, arg);
+         }
+     }
+ }
 diff --git a/src/core/libraries/network/sys_net.cpp b/src/core/libraries/network/sys_net.cpp
 index a67e8a0..e417b2f 100644
 --- a/src/core/libraries/network/sys_net.cpp
@@ -1009,6 +1687,301 @@ index a67e8a0..e417b2f 100644
      // Android's app sandbox can terminate the glibc host process when an offline title creates
      // an AF_INET socket. Keep PS4 offline services functional without entering the host network.
      if (!EmulatorSettings.IsConnectedToNetwork() && family != ORBIS_NET_AF_UNIX) {
+diff --git a/src/core/libraries/ngs2/ngs2.cpp b/src/core/libraries/ngs2/ngs2.cpp
+index 97d19c3..af28eaa 100644
+--- a/src/core/libraries/ngs2/ngs2.cpp
++++ b/src/core/libraries/ngs2/ngs2.cpp
+@@ -1,7 +1,11 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <atomic>
++#include <cstring>
++
+ #include "common/logging/log.h"
++#include "core/guest_cpu/guest_callback.h"
+ #include "core/libraries/error_codes.h"
+ #include "core/libraries/libs.h"
+ #include "core/libraries/ngs2/ngs2.h"
+@@ -14,11 +18,33 @@
+ 
+ namespace Libraries::Ngs2 {
+ 
++namespace {
++/// The mixer itself is not built yet, but games keep and compare the handles they get back, so
++/// every rack and voice has one of its own. A handle the game never received is stack garbage.
++std::atomic<OrbisNgs2Handle> next_handle{0x100};
++
++s32 HandOutHandle(OrbisNgs2Handle* out_handle) {
++    if (out_handle) {
++        *out_handle = next_handle.fetch_add(1);
++    }
++    return ORBIS_OK;
++}
++} // namespace
++
++/// For calls a game makes for every voice of every frame: the first ones are enough in a log.
++#define LOG_FIRST_CALLS(...)                                                                       \
++    do {                                                                                           \
++        static std::atomic<u32> calls{0};                                                          \
++        if (calls.load(std::memory_order_relaxed) < 8 && calls.fetch_add(1) < 8) {                 \
++            LOG_ERROR(Lib_Ngs2, __VA_ARGS__);                                                      \
++        }                                                                                          \
++    } while (false)
++
+ // Ngs2
+ 
+ s32 PS4_SYSV_ABI sceNgs2CalcWaveformBlock(const OrbisNgs2WaveformFormat* format, u32 samplePos,
+                                           u32 numSamples, OrbisNgs2WaveformBlock* outBlock) {
+-    LOG_ERROR(Lib_Ngs2, "samplePos = {}, numSamples = {}", samplePos, numSamples);
++    LOG_FIRST_CALLS("samplePos = {}, numSamples = {}", samplePos, numSamples);
+     return ORBIS_OK;
+ }
+ 
+@@ -56,7 +82,7 @@ s32 PS4_SYSV_ABI sceNgs2RackCreate(OrbisNgs2Handle systemHandle, u32 rackId,
+         LOG_ERROR(Lib_Ngs2, "systemHandle is nullptr");
+         return ORBIS_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
+     }
+-    return ORBIS_OK;
++    return HandOutHandle(outHandle);
+ }
+ 
+ s32 PS4_SYSV_ABI sceNgs2RackCreateWithAllocator(OrbisNgs2Handle systemHandle, u32 rackId,
+@@ -68,7 +94,7 @@ s32 PS4_SYSV_ABI sceNgs2RackCreateWithAllocator(OrbisNgs2Handle systemHandle, u3
+         LOG_ERROR(Lib_Ngs2, "systemHandle is nullptr");
+         return ORBIS_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
+     }
+-    return ORBIS_OK;
++    return HandOutHandle(outHandle);
+ }
+ 
+ s32 PS4_SYSV_ABI sceNgs2RackDestroy(OrbisNgs2Handle rackHandle,
+@@ -91,7 +117,7 @@ s32 PS4_SYSV_ABI sceNgs2RackGetUserData(OrbisNgs2Handle rackHandle, uintptr_t* o
+ s32 PS4_SYSV_ABI sceNgs2RackGetVoiceHandle(OrbisNgs2Handle rackHandle, u32 voiceIndex,
+                                            OrbisNgs2Handle* outHandle) {
+     LOG_DEBUG(Lib_Ngs2, "(STUBBED) voiceIndex = {}", voiceIndex);
+-    return ORBIS_OK;
++    return HandOutHandle(outHandle);
+ }
+ 
+ s32 PS4_SYSV_ABI sceNgs2RackLock(OrbisNgs2Handle rackHandle) {
+@@ -151,22 +177,23 @@ s32 PS4_SYSV_ABI sceNgs2SystemCreate(const OrbisNgs2SystemOption* option,
+ s32 PS4_SYSV_ABI sceNgs2SystemCreateWithAllocator(const OrbisNgs2SystemOption* option,
+                                                   const OrbisNgs2BufferAllocator* allocator,
+                                                   OrbisNgs2Handle* outHandle) {
++    LOG_INFO(Lib_Ngs2, "called, allocator = {}", fmt::ptr(allocator));
+     s32 result;
+     if (allocator && allocator->allocHandler != 0) {
+         OrbisNgs2BufferAllocHandler hostAlloc = allocator->allocHandler;
+         if (outHandle) {
+             OrbisNgs2BufferFreeHandler hostFree = allocator->freeHandler;
+-            OrbisNgs2ContextBufferInfo bufferInfo;
++            OrbisNgs2ContextBufferInfo bufferInfo{};
+             result = SystemSetup(option, &bufferInfo, 0, 0);
+             if (result >= 0) {
+-                uintptr_t sysUserData = allocator->userData;
+-                result = hostAlloc(&bufferInfo);
++                bufferInfo.userData = allocator->userData;
++                result = Core::GuestCpu::CallFromGame("sceNgs2 alloc", hostAlloc, &bufferInfo);
+                 if (result >= 0) {
+                     OrbisNgs2Handle* handleCopy = outHandle;
+                     result = SystemSetup(option, &bufferInfo, hostFree, handleCopy);
+                     if (result < 0) {
+                         if (hostFree) {
+-                            hostFree(&bufferInfo);
++                            Core::GuestCpu::CallFromGame("sceNgs2 free", hostFree, &bufferInfo);
+                         }
+                     }
+                 }
+@@ -179,7 +206,7 @@ s32 PS4_SYSV_ABI sceNgs2SystemCreateWithAllocator(const OrbisNgs2SystemOption* o
+         result = ORBIS_NGS2_ERROR_INVALID_BUFFER_ALLOCATOR;
+         LOG_ERROR(Lib_Ngs2, "Invalid system buffer allocator {}", (void*)allocator);
+     }
+-    LOG_INFO(Lib_Ngs2, "called");
++    LOG_INFO(Lib_Ngs2, "result = {:#x}", static_cast<u32>(result));
+     return result;
+ }
+ 
+@@ -309,7 +336,7 @@ s32 PS4_SYSV_ABI sceNgs2SystemUnlock(OrbisNgs2Handle systemHandle) {
+ 
+ s32 PS4_SYSV_ABI sceNgs2VoiceControl(OrbisNgs2Handle voiceHandle,
+                                      const OrbisNgs2VoiceParamHeader* paramList) {
+-    LOG_ERROR(Lib_Ngs2, "called");
++    LOG_FIRST_CALLS("called");
+     return ORBIS_OK;
+ }
+ 
+@@ -333,12 +360,18 @@ s32 PS4_SYSV_ABI sceNgs2VoiceGetPortInfo(OrbisNgs2Handle voiceHandle, u32 port,
+ 
+ s32 PS4_SYSV_ABI sceNgs2VoiceGetState(OrbisNgs2Handle voiceHandle, OrbisNgs2VoiceState* outState,
+                                       size_t stateSize) {
+-    LOG_ERROR(Lib_Ngs2, "stateSize = {}", stateSize);
++    LOG_FIRST_CALLS("stateSize = {}", stateSize);
++    if (outState) {
++        std::memset(outState, 0, stateSize);
++    }
+     return ORBIS_OK;
+ }
+ 
+ s32 PS4_SYSV_ABI sceNgs2VoiceGetStateFlags(OrbisNgs2Handle voiceHandle, u32* outStateFlags) {
+-    LOG_ERROR(Lib_Ngs2, "called");
++    LOG_FIRST_CALLS("called");
++    if (outStateFlags) {
++        *outStateFlags = 0;
++    }
+     return ORBIS_OK;
+ }
+ 
+@@ -387,7 +420,7 @@ s32 PS4_SYSV_ABI sceNgs2PanInit(OrbisNgs2PanWork* work, const float* aSpeakerAng
+ s32 PS4_SYSV_ABI sceNgs2PanGetVolumeMatrix(OrbisNgs2PanWork* work, const OrbisNgs2PanParam* aParam,
+                                            u32 numParams, u32 matrixFormat,
+                                            float* outVolumeMatrix) {
+-    LOG_ERROR(Lib_Ngs2, "numParams = {}, matrixFormat = {}", numParams, matrixFormat);
++    LOG_FIRST_CALLS("numParams = {}, matrixFormat = {}", numParams, matrixFormat);
+     return ORBIS_OK;
+ }
+ 
+diff --git a/src/core/libraries/np/np_common.cpp b/src/core/libraries/np/np_common.cpp
+index e95cf33..136d201 100644
+--- a/src/core/libraries/np/np_common.cpp
++++ b/src/core/libraries/np/np_common.cpp
+@@ -5,6 +5,7 @@
+ #include <cstddef>
+ #include <cstring>
+ #include "common/logging/log.h"
++#include "core/guest_cpu/guest_callback.h"
+ #include "core/libraries/error_codes.h"
+ #include "core/libraries/kernel/kernel.h"
+ #include "core/libraries/kernel/process.h"
+@@ -67,7 +68,7 @@ void* PS4_SYSV_ABI NpCalloutThreadMain(void* arg) {
+                 ctx->head = entry->next;
+                 sceNpMutexUnlock(mutex);
+                 if (entry->handler != nullptr) {
+-                    entry->handler(entry->arg);
++                    Core::GuestCpu::CallFromGame("sceNp callout", entry->handler, entry->arg);
+                 }
+                 sceNpMutexLock(mutex);
+                 continue;
+diff --git a/src/core/libraries/np/np_matching2.cpp b/src/core/libraries/np/np_matching2.cpp
+index 199f1ac..284884b 100644
+--- a/src/core/libraries/np/np_matching2.cpp
++++ b/src/core/libraries/np/np_matching2.cpp
+@@ -5,6 +5,7 @@
+ #include <mutex>
+ 
+ #include "common/logging/log.h"
++#include "core/guest_cpu/guest_callback.h"
+ #include "core/emulator_settings.h"
+ #include "core/libraries/error_codes.h"
+ #include "core/libraries/libs.h"
+@@ -262,7 +263,7 @@ int PS4_SYSV_ABI sceNpMatching2CreateJoinRoomA(OrbisNpMatching2ContextId ctxId,
+                                                   nullptr,
+                                                   0};
+             OrbisNpMatching2CreateJoinRoomResponseA resp{&room, {&me, 1, &me, &me}};
+-            optParam->callback(ctxId, reqIdCopy,
++            Core::GuestCpu::CallFromGame("sceNpMatching2 request", optParam->callback, ctxId, reqIdCopy,
+                                ORBIS_NP_MATCHING2_REQUEST_EVENT_CREATE_JOIN_ROOM_A, 0, &resp,
+                                optParam->arg);
+         });
+@@ -286,7 +287,7 @@ int PS4_SYSV_ABI sceNpMatching2RegisterContextCallback(OrbisNpMatching2ContextCa
+     }
+ 
+     npMatching2ContextCallback = [callback, userdata](auto arg) {
+-        callback(arg->contextId, arg->event, arg->cause, arg->errorCode, userdata);
++        Core::GuestCpu::CallFromGame("sceNpMatching2 event", callback, arg->contextId, arg->event, arg->cause, arg->errorCode, userdata);
+     };
+ 
+     return ORBIS_OK;
+@@ -307,7 +308,7 @@ int PS4_SYSV_ABI sceNpMatching2RegisterLobbyEventCallback(
+     }
+ 
+     npMatching2LobbyCallback = [callback, userdata](auto arg) {
+-        callback(arg->contextId, arg->lobbyId, arg->event, arg->data, userdata);
++        Core::GuestCpu::CallFromGame("sceNpMatching2 event", callback, arg->contextId, arg->lobbyId, arg->event, arg->data, userdata);
+     };
+ 
+     return ORBIS_OK;
+@@ -330,7 +331,7 @@ int PS4_SYSV_ABI sceNpMatching2RegisterRoomEventCallback(OrbisNpMatching2Context
+     }
+ 
+     npMatching2RoomCallback = [callback, userdata](auto arg) {
+-        callback(arg->contextId, arg->roomId, arg->event, arg->data, userdata);
++        Core::GuestCpu::CallFromGame("sceNpMatching2 event", callback, arg->contextId, arg->roomId, arg->event, arg->data, userdata);
+     };
+ 
+     return ORBIS_OK;
+@@ -361,7 +362,7 @@ int PS4_SYSV_ABI sceNpMatching2RegisterSignalingCallback(OrbisNpMatching2Context
+     }
+ 
+     npMatching2SignalingCallback = [callback, userdata](auto arg) {
+-        callback(arg->contextId, arg->roomId, arg->roomMemberId, arg->event, arg->errorCode,
++        Core::GuestCpu::CallFromGame("sceNpMatching2 event", callback, arg->contextId, arg->roomId, arg->roomMemberId, arg->event, arg->errorCode,
+                  userdata);
+     };
+ 
+@@ -529,7 +530,7 @@ int PS4_SYSV_ABI sceNpMatching2GetWorldInfoList(OrbisNpMatching2ContextId ctxId,
+         g_responses.emplace_back([=]() {
+             OrbisNpMatching2World w{nullptr, 1, 10, 0, 10, 0, {}};
+             OrbisNpMatching2GetWorldInfoListResponse resp{&w, 1};
+-            optParam->callback(ctxId, reqIdCopy,
++            Core::GuestCpu::CallFromGame("sceNpMatching2 request", optParam->callback, ctxId, reqIdCopy,
+                                ORBIS_NP_MATCHING2_REQUEST_EVENT_GET_WORLD_INFO_LIST, 0, &resp,
+                                optParam->arg);
+         });
+@@ -570,7 +571,7 @@ int PS4_SYSV_ABI sceNpMatching2LeaveRoom(OrbisNpMatching2ContextId ctxId,
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_LEAVE_ROOM, 0,
++            Core::GuestCpu::CallFromGame("sceNpMatching2 request", optParam->callback, ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_LEAVE_ROOM, 0,
+                                nullptr, optParam->arg);
+         });
+     }
+@@ -634,7 +635,7 @@ int PS4_SYSV_ABI sceNpMatching2SearchRoom(OrbisNpMatching2ContextId ctxId,
+         auto requestCopy = *request;
+         g_responses.emplace_back([=]() {
+             OrbisNpMatching2SearchRoomResponseA resp{{0, 0, 0, {}}, nullptr};
+-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEARCH_ROOM_A, 0,
++            Core::GuestCpu::CallFromGame("sceNpMatching2 request", optParam->callback, ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEARCH_ROOM_A, 0,
+                                &resp, optParam->arg);
+         });
+     }
+@@ -671,7 +672,7 @@ int PS4_SYSV_ABI sceNpMatching2SetUserInfo(OrbisNpMatching2ContextId ctxId,
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_USER_INFO, 0,
++            Core::GuestCpu::CallFromGame("sceNpMatching2 request", optParam->callback, ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_USER_INFO, 0,
+                                nullptr, optParam->arg);
+         });
+     }
+@@ -700,7 +701,7 @@ int PS4_SYSV_ABI sceNpMatching2SendRoomMessage(OrbisNpMatching2ContextId ctxId,
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEND_ROOM_MESSAGE,
++            Core::GuestCpu::CallFromGame("sceNpMatching2 request", optParam->callback, ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEND_ROOM_MESSAGE,
+                                0, nullptr, optParam->arg);
+         });
+     }
+@@ -729,7 +730,7 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataExternal(OrbisNpMatching2ContextId ctx
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy,
++            Core::GuestCpu::CallFromGame("sceNpMatching2 request", optParam->callback, ctxId, reqIdCopy,
+                                ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_EXTERNAL, 0, nullptr,
+                                optParam->arg);
+         });
+@@ -759,7 +760,7 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataInternal(OrbisNpMatching2ContextId ctx
+         std::scoped_lock lk{g_responses_mutex};
+         auto reqIdCopy = *requestId;
+         g_responses.emplace_back([=]() {
+-            optParam->callback(ctxId, reqIdCopy,
++            Core::GuestCpu::CallFromGame("sceNpMatching2 request", optParam->callback, ctxId, reqIdCopy,
+                                ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_INTERNAL, 0, nullptr,
+                                optParam->arg);
+         });
 diff --git a/src/core/libraries/videoout/driver.cpp b/src/core/libraries/videoout/driver.cpp
 index df6df10..75a482a 100644
 --- a/src/core/libraries/videoout/driver.cpp
@@ -1058,8 +2031,55 @@ index df6df10..75a482a 100644
      if (empty_frame) {
          presenter->Present(empty_frame);
      }
+diff --git a/src/core/linker.cpp b/src/core/linker.cpp
+index e887b31..518a305 100644
+--- a/src/core/linker.cpp
++++ b/src/core/linker.cpp
+@@ -316,6 +316,17 @@ std::optional<GuestExecutionFailure> Linker::InitializeFexRuntime() {
+     return std::nullopt;
+ }
+ 
++VAddr Linker::AddGuestEntryPoint(std::shared_ptr<GuestCpu::HleCallAdapter> adapter,
++                                 std::string_view name) {
++    adapter = m_hle_symbols.GetHleCallRegistry().Register(std::move(adapter), name);
++    if (adapter == nullptr || m_hle_veneers == nullptr) {
++        return 0;
++    }
++    const auto veneer = m_hle_veneers->Allocate(*adapter);
++    const auto* address = std::get_if<u64>(&veneer);
++    return address != nullptr ? *address : 0;
++}
++
+ Linker::GuestFunctionResult Linker::RunGuestFunction(VAddr entry,
+                                                       std::span<const u64> arguments,
+                                                       VAddr stack_top) {
+@@ -949,4 +960,10 @@ void Linker::DebugDump() {
+     }
+ }
+ 
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++u64 GuestCpu::AddGuestEntryPoint(std::shared_ptr<HleCallAdapter> adapter, std::string_view name) {
++    return Common::Singleton<Linker>::Instance()->AddGuestEntryPoint(std::move(adapter), name);
++}
++#endif
++
+ } // namespace Core
+diff --git a/src/core/linker.h b/src/core/linker.h
+index d0e9847..5b49f8d 100644
+--- a/src/core/linker.h
++++ b/src/core/linker.h
+@@ -177,6 +177,9 @@ public:
+     GuestFunctionResult RunGuestFunction(VAddr entry, std::span<const u64> arguments = {},
+                                          VAddr stack_top = 0);
+     GuestFunctionResult RunGuestMain(EntryParams* params);
++    /// See Core::GuestCpu::AddGuestEntryPoint.
++    VAddr AddGuestEntryPoint(std::shared_ptr<GuestCpu::HleCallAdapter> adapter,
++                             std::string_view name);
+ #endif
+ 
+ private:
 diff --git a/src/core/signals.cpp b/src/core/signals.cpp
-index 7d14259..8084b8d 100644
+index 7d14259..3f67fff 100644
 --- a/src/core/signals.cpp
 +++ b/src/core/signals.cpp
 @@ -12,6 +12,9 @@
@@ -1082,7 +2102,7 @@ index 7d14259..8084b8d 100644
      const auto* signals = Signals::Instance();
  
      auto* code_address = Common::GetRip(raw_context);
-@@ -130,6 +135,10 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+@@ -130,11 +135,18 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
                  LOG_CRITICAL(Debug, "FEX guest state at fault: rip={:#x} rax={:#x}", guest_rip,
                               guest_rax);
              }
@@ -1093,7 +2113,15 @@ index 7d14259..8084b8d 100644
  #endif
              UNREACHABLE_MSG("Unhandled access violation at code address {}: {} address {}",
                              fmt::ptr(code_address), is_write ? "Write to" : "Read from",
-@@ -144,6 +153,10 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
+                             fmt::ptr(info->si_addr));
+         }
++#ifdef ENABLE_CATONIX_ANDROID
++        Platform::Catonix::CountHandledFault(info, raw_context);
++#endif
+         break;
+     }
+     case SIGILL:
+@@ -144,6 +156,10 @@ void SignalHandler(int sig, siginfo_t* info, void* raw_context) {
                                                      reinterpret_cast<ucontext_t*>(raw_context));
                  return;
              }
@@ -1184,21 +2212,22 @@ index 6266e48..792c578 100644
      // Emulator executable
      cmdline += "\"";
 diff --git a/src/main.cpp b/src/main.cpp
-index 13733ed..dd2a15b 100644
+index 13733ed..7c75977 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -10,6 +10,10 @@
+@@ -10,6 +10,11 @@
  #include <vector>
  #include <CLI/CLI.hpp>
  #include <SDL3/SDL_messagebox.h>
 +#ifdef ENABLE_CATONIX_ANDROID
 +#include <SDL3/SDL_main.h>
 +#include "platform/catonix/catonix_android.h"
++#include "platform/catonix/stall_report.h"
 +#endif
  
  #include "common/arch.h"
  #include "common/key_manager.h"
-@@ -185,6 +189,11 @@ static void InstallBachataSigsysTrap() {
+@@ -185,6 +190,11 @@ static void InstallBachataSigsysTrap() {
  
  int main(int argc, char* argv[]) {
      InstallBachataSigsysTrap();
@@ -1210,7 +2239,7 @@ index 13733ed..dd2a15b 100644
  #ifdef _WIN32
      SetConsoleOutputCP(CP_UTF8);
  #endif
-@@ -461,6 +470,18 @@ int main(int argc, char* argv[]) {
+@@ -461,6 +471,18 @@ int main(int argc, char* argv[]) {
          }
      }
  
@@ -1229,13 +2258,16 @@ index 13733ed..dd2a15b 100644
  #ifdef ENABLE_BACHATA_RUNTIME
      Core::Loader::Elf executable;
      executable.Open(ebootPath);
-@@ -524,6 +545,15 @@ int main(int argc, char* argv[]) {
+@@ -524,6 +546,18 @@ int main(int argc, char* argv[]) {
      emulator->onRuntimeStopped = [&runtime_client](int exit_code) {
          runtime_client.SendStopped(exit_code);
      };
 +#endif
 +#ifdef ENABLE_CATONIX_ANDROID
-+    emulator->onRuntimeRunning = [] { Platform::Catonix::ReportStage("RUNNING"); };
++    emulator->onRuntimeRunning = [] {
++        Platform::Catonix::ReportStage("RUNNING");
++        Platform::Catonix::StartStallReport();
++    };
 +    emulator->onRuntimeError = [](std::string_view code) {
 +        Platform::Catonix::ReportError(code, "");
 +    };
@@ -1247,10 +2279,10 @@ index 13733ed..dd2a15b 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..e39db1e
+index 0000000..4cca8f8
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,334 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1474,11 +2506,41 @@ index 0000000..e39db1e
 +};
 +
 +RecentPictures recent_pictures;
++std::atomic<Clock::rep> newest_picture{Clock::now().time_since_epoch().count()};
++
++/// The same clock as Android's SystemClock.elapsedRealtime().
++long long MillisecondsSinceBoot() {
++    timespec now{};
++    clock_gettime(CLOCK_BOOTTIME, &now);
++    return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
++}
 +
 +} // namespace
 +
 +float GameFps() {
 +    return recent_pictures.Fps(Clock::now());
++}
++
++double SecondsSinceGamePicture() {
++    const Clock::time_point newest{Clock::duration{newest_picture.load(std::memory_order_relaxed)}};
++    return std::chrono::duration<double>(Clock::now() - newest).count();
++}
++
++std::string RunTime() {
++    static const long long started = [] {
++        const std::string play = Env("CATONIX_PLAY_PRESSED_MS");
++        const long long pressed = play.empty() ? 0 : std::strtoll(play.c_str(), nullptr, 10);
++        return pressed > 0 ? pressed : MillisecondsSinceBoot();
++    }();
++    const long long seconds = std::max(0LL, MillisecondsSinceBoot() - started) / 1000;
++    char text[32];
++    if (seconds < 3600) {
++        std::snprintf(text, sizeof(text), "%lld:%02lld", seconds / 60, seconds % 60);
++    } else {
++        std::snprintf(text, sizeof(text), "%lld:%02lld:%02lld", seconds / 3600, seconds / 60 % 60,
++                      seconds % 60);
++    }
++    return text;
 +}
 +
 +void OnGameFrame() {
@@ -1491,6 +2553,7 @@ index 0000000..e39db1e
 +    // Only the presenting thread calls this.
 +    const auto now = Clock::now();
 +    recent_pictures.Add(now);
++    newest_picture.store(now.time_since_epoch().count(), std::memory_order_relaxed);
 +    if (last_frame == Clock::time_point{}) {
 +        ReportStage("FIRST_FRAME");
 +        window_start = last_frame = now;
@@ -1556,15 +2619,16 @@ index 0000000..e39db1e
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.h b/src/platform/catonix/catonix_android.h
 new file mode 100644
-index 0000000..71d0643
+index 0000000..e3f34c3
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.h
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,44 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
 +
++#include <string>
 +#include <string_view>
 +
 +/// Glue between the PS4 core and the Android app that hosts it.
@@ -1592,6 +2656,12 @@ index 0000000..71d0643
 +/// Call it on the presenting thread.
 +float GameFps();
 +
++/// Seconds since the game last showed a new picture, or since it was started. Any thread.
++double SecondsSinceGamePicture();
++
++/// How long the player has been in this run, counted from PLAY, as "m:ss" or "h:mm:ss".
++std::string RunTime();
++
 +/// Opens the Vulkan loader, with the player's own driver when CATONIX_DRIVER_DIR and
 +/// CATONIX_DRIVER_NAME are set. Returns vkGetInstanceProcAddr, or null.
 +void* LoadVulkan();
@@ -1599,10 +2669,10 @@ index 0000000..71d0643
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/crash_report.cpp b/src/platform/catonix/crash_report.cpp
 new file mode 100644
-index 0000000..4b57a61
+index 0000000..27e52e5
 --- /dev/null
 +++ b/src/platform/catonix/crash_report.cpp
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,238 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1663,8 +2733,8 @@ index 0000000..4b57a61
 +}
 +
 +Place Locate(std::uintptr_t address) {
-+    static char buffer[4096];
-+    static char line[512];
++    char buffer[1024];
++    char line[512];
 +    Place place;
 +    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
 +    if (fd < 0) {
@@ -1775,13 +2845,78 @@ index 0000000..4b57a61
 +    }
 +}
 +
++namespace {
++
++void ReportRepeatedFault(const siginfo_t* info, const void* raw_context) {
++    static std::atomic_flag busy = ATOMIC_FLAG_INIT;
++    static int reports = 0;
++    if (busy.test_and_set(std::memory_order_acquire)) {
++        return;
++    }
++    if (reports < 8) {
++        ++reports;
++        const auto& state = static_cast<const ucontext_t*>(raw_context)->uc_mcontext;
++#if defined(__aarch64__)
++        const auto pc = static_cast<std::uintptr_t>(state.pc);
++        const auto lr = static_cast<std::uintptr_t>(state.regs[30]);
++#else
++        const auto pc = static_cast<std::uintptr_t>(state.gregs[REG_RIP]);
++        const std::uintptr_t lr = 0;
++#endif
++        const auto address = reinterpret_cast<std::uintptr_t>(info->si_addr);
++        char thread[17]{};
++        prctl(PR_GET_NAME, thread);
++        // Not the buffers of the crash report: a crash can come while this runs.
++        char where[160];
++        char from[160];
++        char text[480];
++        Describe(pc, where, sizeof(where));
++        Describe(lr, from, sizeof(from));
++        std::snprintf(text, sizeof(text),
++                      "\nCATONIX_REPEATED_FAULT thread %s cannot go on%s: at %s, called from %s, "
++                      "address %#lx\n",
++                      thread, pc == address ? ", it runs game code outside the translator" : "",
++                      where, from, static_cast<unsigned long>(address));
++        Say(text);
++    }
++    busy.clear(std::memory_order_release);
++}
++
++} // namespace
++
++void CountHandledFault(const siginfo_t* info, const void* raw_context) noexcept {
++    struct Last {
++        std::uintptr_t pc;
++        std::uintptr_t address;
++        std::uint32_t count;
++    };
++    static thread_local constinit Last last{};
++    if (info == nullptr || raw_context == nullptr) {
++        return;
++    }
++    const auto& state = static_cast<const ucontext_t*>(raw_context)->uc_mcontext;
++#if defined(__aarch64__)
++    const auto pc = static_cast<std::uintptr_t>(state.pc);
++#else
++    const auto pc = static_cast<std::uintptr_t>(state.gregs[REG_RIP]);
++#endif
++    const auto address = reinterpret_cast<std::uintptr_t>(info->si_addr);
++    if (pc != last.pc || address != last.address) {
++        last = {pc, address, 1};
++        return;
++    }
++    if (++last.count == 5000) {
++        ReportRepeatedFault(info, raw_context);
++    }
++}
++
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/crash_report.h b/src/platform/catonix/crash_report.h
 new file mode 100644
-index 0000000..0ffd7bf
+index 0000000..9ffcd80
 --- /dev/null
 +++ b/src/platform/catonix/crash_report.h
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,19 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1795,6 +2930,11 @@ index 0000000..0ffd7bf
 +/// that led there. Goes to stdout, and in one line to the status file. Only the first one counts.
 +void ReportFatalSignal(int signal, const siginfo_t* info, const void* raw_context);
 +
++/// Counts faults that were handled. One that comes back at the same place without end is a thread
++/// that can never go on, and nothing else in the log would show it: it gets a line on stdout that
++/// starts with CATONIX_REPEATED_FAULT. Safe in a signal handler.
++void CountHandledFault(const siginfo_t* info, const void* raw_context) noexcept;
++
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/exports.map b/src/platform/catonix/exports.map
 new file mode 100644
@@ -1806,6 +2946,212 @@ index 0000000..640ffd2
 +    global: SDL_main;
 +    local: *;
 +};
+diff --git a/src/platform/catonix/stall_report.cpp b/src/platform/catonix/stall_report.cpp
+new file mode 100644
+index 0000000..4a63f19
+--- /dev/null
++++ b/src/platform/catonix/stall_report.cpp
+@@ -0,0 +1,182 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <unistd.h>
++
++#include "common/logging/log.h"
++#include "common/singleton.h"
++#include "common/thread.h"
++#include "core/aerolib/aerolib.h"
++#include "core/guest_cpu/thread_activity.h"
++#include "core/linker.h"
++#include "core/module.h"
++#include "platform/catonix/catonix_android.h"
++#include "platform/catonix/stall_report.h"
++
++namespace Platform::Catonix {
++namespace {
++
++using namespace std::chrono_literals;
++using Clock = std::chrono::steady_clock;
++
++constexpr auto SampleEvery = 5s;
++/// Seconds without a new picture at which the threads are written down.
++constexpr std::array ReportAt{25, 45, 75, 120, 240, 480, 900};
++constexpr std::size_t MaxReports = 18;
++
++struct Seen {
++    u64 calls = 0;
++    u64 calls_before = 0;
++    long ticks = 0;
++    long ticks_before = 0;
++    Clock::time_point last_call{};
++    bool fresh = true;
++};
++
++std::string ReadTaskFile(pid_t tid, const char* file) {
++    char path[64];
++    std::snprintf(path, sizeof(path), "/proc/self/task/%d/%s", static_cast<int>(tid), file);
++    char text[512]{};
++    if (FILE* const f = std::fopen(path, "re")) {
++        const auto got = std::fread(text, 1, sizeof(text) - 1, f);
++        text[got] = '\0';
++        std::fclose(f);
++    }
++    return text;
++}
++
++/// Processor time the thread has used, in clock ticks.
++long TicksUsed(pid_t tid) {
++    const std::string stat = ReadTaskFile(tid, "stat");
++    // The name in brackets can hold spaces, the numbers start behind it.
++    const auto name_end = stat.rfind(')');
++    long user = 0;
++    long system = 0;
++    if (name_end == std::string::npos ||
++        std::sscanf(stat.c_str() + name_end + 1,
++                    " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %ld %ld", &user, &system) != 2) {
++        return 0;
++    }
++    return user + system;
++}
++
++/// "sceKernelWaitSema (libkernel)" from the "Zxa0VhQVTsk#libkernel#1#libkernel#Function" of a call.
++std::string Readable(const char* function) {
++    if (function == nullptr) {
++        return "nothing yet";
++    }
++    const std::string full{function};
++    const auto id_end = full.find('#');
++    if (id_end == std::string::npos) {
++        return full;
++    }
++    const std::string id = full.substr(0, id_end);
++    const std::string library = full.substr(id_end + 1, full.find('#', id_end + 1) - id_end - 1);
++    const auto* const known = Core::AeroLib::FindByNid(id.c_str());
++    return fmt::format("{} ({})", known != nullptr ? known->name : id.c_str(), library);
++}
++
++std::string CodePlace(u64 address) {
++    auto* const linker = Common::Singleton<Core::Linker>::Instance();
++    if (const auto* const module = linker->FindByAddress(address)) {
++        return fmt::format("{}+{:#x}", module->name, address - module->GetBaseAddress());
++    }
++    return fmt::format("{:#x}", address);
++}
++
++class StallReporter {
++public:
++    void Serve() {
++        Common::SetCurrentThreadName("CatonixStall");
++        const long ticks_per_sample =
++            sysconf(_SC_CLK_TCK) *
++            std::chrono::duration_cast<std::chrono::seconds>(SampleEvery).count();
++        std::size_t next = 0;
++        auto last_silence = 0.0;
++        while (reports < MaxReports) {
++            std::this_thread::sleep_for(SampleEvery);
++            Sample();
++            const double silence = SecondsSinceGamePicture();
++            if (silence < last_silence) {
++                next = 0; // a picture came, the next stop counts from the start
++            }
++            last_silence = silence;
++            if (next < ReportAt.size() && silence >= ReportAt[next]) {
++                Report(silence, ticks_per_sample);
++                ++reports;
++                while (next < ReportAt.size() && silence >= ReportAt[next]) {
++                    ++next;
++                }
++            }
++        }
++    }
++
++private:
++    void Sample() {
++        const auto now = Clock::now();
++        threads = Core::GuestCpu::SnapshotThreads();
++        for (const auto& thread : threads) {
++            auto& seen = history[thread.tid];
++            seen.ticks_before = seen.ticks;
++            seen.ticks = TicksUsed(thread.tid);
++            seen.calls_before = seen.calls;
++            seen.calls = thread.calls;
++            if (seen.fresh || seen.calls != seen.calls_before) {
++                seen.last_call = now;
++            }
++            if (seen.fresh) {
++                seen.ticks_before = seen.ticks;
++                seen.calls_before = seen.calls;
++                seen.fresh = false;
++            }
++        }
++        std::erase_if(history, [this](const auto& item) {
++            return std::ranges::none_of(threads,
++                                        [&](const auto& t) { return t.tid == item.first; });
++        });
++    }
++
++    void Report(double silence, long ticks_per_sample) {
++        const auto now = Clock::now();
++        LOG_WARNING(Render_Vulkan, "CATONIX_STUCK no new game picture for {:.0f} s, {} threads",
++                    silence, threads.size());
++        for (const auto& thread : threads) {
++            const auto& seen = history[thread.tid];
++            std::string name = ReadTaskFile(thread.tid, "comm");
++            while (!name.empty() && name.back() == '\n') {
++                name.pop_back();
++            }
++            const long busy =
++                100 * (seen.ticks - seen.ticks_before) / std::max(ticks_per_sample, 1L);
++            LOG_WARNING(Render_Vulkan,
++                        "CATONIX_STUCK {} busy={}% new_calls={} quiet_s={:.0f} {} {} from {}", name,
++                        busy, seen.calls - seen.calls_before,
++                        std::chrono::duration<double>(now - seen.last_call).count(),
++                        thread.inside ? "in" : "in game code after", Readable(thread.function),
++                        CodePlace(thread.return_address));
++        }
++    }
++
++    std::size_t reports = 0;
++    std::vector<Core::GuestCpu::ThreadSnapshot> threads;
++    std::unordered_map<pid_t, Seen> history;
++};
++
++} // namespace
++
++void StartStallReport() {
++    std::thread{[] {
++        StallReporter reporter;
++        reporter.Serve();
++    }}.detach();
++}
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/stall_report.h b/src/platform/catonix/stall_report.h
+new file mode 100644
+index 0000000..c82fe4c
+--- /dev/null
++++ b/src/platform/catonix/stall_report.h
+@@ -0,0 +1,12 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++namespace Platform::Catonix {
++
++/// Starts a thread that writes down what every thread of the game is doing whenever the game has
++/// shown no new picture for a while: the function, where it was called from and how busy it is.
++void StartStallReport();
++
++} // namespace Platform::Catonix
 diff --git a/src/sdl_window.cpp b/src/sdl_window.cpp
 index ffa42d3..0f79f9c 100644
 --- a/src/sdl_window.cpp

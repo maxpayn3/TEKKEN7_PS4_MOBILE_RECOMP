@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Crashes on purpose, four calls deep, and lets the core's own crash report describe it. Build it
+// Crashes on purpose, four calls deep, and lets the core's own crash report describe it. Then runs into a
+// fault that never ends, which has to be named too. Build it
 // static for arm64 with frame pointers and run it with qemu-aarch64-static: it prints PASS or FAIL.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <pthread.h>
 #include <sys/wait.h>
@@ -45,20 +47,37 @@ static void* Crash(void*) {
     return nullptr;
 }
 
-int main() {
+// What a library call straight into game code does: the handler says all is well, every time.
+static void OnHandled(int, siginfo_t* info, void* context) {
+    static int faults = 0;
+    Platform::Catonix::CountHandledFault(info, context);
+    if (++faults == 12000) {
+        _exit(7);
+    }
+}
+
+static void* RunGameCode(void*) {
+    pthread_setname_np(pthread_self(), "sound");
+    alignas(16) static unsigned char game_code[16] = {0xc3};
+    reinterpret_cast<void (*)()>(game_code)();
+    return nullptr;
+}
+
+static std::string RunChild(void (*handler)(int, siginfo_t*, void*), void* (*body)(void*), int& status) {
     int pipes[2];
     if (pipe(pipes) != 0) {
-        return 1;
+        std::exit(1);
     }
+    std::fflush(stdout);
     const pid_t child = fork();
     if (child == 0) {
         dup2(pipes[1], STDOUT_FILENO);
         struct sigaction action{};
-        action.sa_sigaction = OnSignal;
+        action.sa_sigaction = handler;
         action.sa_flags = SA_SIGINFO;
         sigaction(SIGSEGV, &action, nullptr);
         pthread_t thread;
-        pthread_create(&thread, nullptr, Crash, nullptr);
+        pthread_create(&thread, nullptr, body, nullptr);
         pthread_join(thread, nullptr);
         _exit(0);
     }
@@ -69,9 +88,21 @@ int main() {
     while ((got = read(pipes[0], buffer, sizeof(buffer))) > 0) {
         text.append(buffer, static_cast<std::size_t>(got));
     }
-    int status = 0;
+    close(pipes[0]);
     waitpid(child, &status, 0);
     std::fputs(text.c_str(), stdout);
+    return text;
+}
+
+int main() {
+    int status = 0;
+    const std::string repeated = RunChild(OnHandled, RunGameCode, status);
+    const auto line = repeated.find("CATONIX_REPEATED_FAULT thread sound cannot go on, it runs game code");
+    const bool named = status == 7 << 8 && line != std::string::npos &&
+                       repeated.find("CATONIX_REPEATED_FAULT", line + 1) == std::string::npos;
+    std::puts(named ? "PASS repeated fault" : "FAIL repeated fault");
+
+    const std::string text = RunChild(OnSignal, Crash, status);
 
     // The first three places must be in Inner, then just after the calls in Middle and Outer.
     unsigned long at[3]{};
@@ -92,5 +123,5 @@ int main() {
                        text.find("thread present, address 0xbc") != std::string::npos &&
                        text.find("status error=CRASH", 1) == std::string::npos;
     std::puts(right ? "PASS crash report" : "FAIL crash report");
-    return right ? 0 : 1;
+    return right && named ? 0 : 1;
 }

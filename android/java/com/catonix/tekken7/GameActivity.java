@@ -5,6 +5,7 @@ package com.catonix.tekken7;
 import android.app.AlertDialog;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.provider.DocumentsContract;
@@ -83,6 +84,7 @@ public final class GameActivity extends SDLActivity {
         env("TMPDIR", getCacheDir().getPath());
         env("CATONIX_STATUS_FILE", Prefs.statusFile(this).getPath());
         env("CATONIX_STDIO_FILE", Prefs.stdioFile(this).getPath());
+        env("CATONIX_PLAY_PRESSED_MS", String.valueOf(SystemClock.elapsedRealtime()));
         env("CATONIX_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir);
         env("BACHATA_CRASH_REGISTERS", "1");
         env("CATONIX_FEX_TSO", prefs.fastCpu() ? "0" : "1");

@@ -114,7 +114,7 @@ index e374d8572..7c37b65e5 100644
  
      // Used if the JIT needs to have its interrupt fault code emitted.
 diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
-index 74d6f61bb..12bdcd4bb 100644
+index 74d6f61bb..c2622bae3 100644
 --- a/FEXCore/Source/Interface/Core/CPUID.cpp
 +++ b/FEXCore/Source/Interface/Core/CPUID.cpp
 @@ -21,6 +21,11 @@ $end_info$
@@ -129,7 +129,7 @@ index 74d6f61bb..12bdcd4bb 100644
  
  namespace FEXCore {
  namespace ProductNames {
-@@ -142,13 +147,50 @@ constexpr uint32_t FAMILY_IDENTIFIER = GenerateFamily(CPUFamily {
+@@ -142,13 +147,58 @@ constexpr uint32_t FAMILY_IDENTIFIER = GenerateFamily(CPUFamily {
  #endif
  
  #ifdef ARCHITECTURE_arm64
@@ -159,6 +159,14 @@ index 74d6f61bb..12bdcd4bb 100644
 +}
 +#endif
 +
++bool HasWaitForEvent() {
++#ifdef __ANDROID__
++  return !RunsUnderNativeBridge();
++#else
++  return true;
++#endif
++}
++
  uint64_t GetCycleCounterFrequency() {
 +#ifdef __ANDROID__
 +  if (RunsUnderNativeBridge()) {
@@ -180,6 +188,19 @@ index 74d6f61bb..12bdcd4bb 100644
    uint64_t Result {};
    __asm("mrs %[Res], TPIDRRO_EL0" : [Res] "=r"(Result));
    return Result;
+diff --git a/FEXCore/Source/Interface/Core/CPUID.h b/FEXCore/Source/Interface/Core/CPUID.h
+index f7f32571b..c594993aa 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.h
++++ b/FEXCore/Source/Interface/Core/CPUID.h
+@@ -15,6 +15,8 @@ namespace Context {
+ }
+ 
+ uint64_t GetCycleCounterFrequency();
++// False under a translator that has no WFE.
++bool HasWaitForEvent();
+ 
+ // Debugging define to switch what family of CPU we execute as.
+ // Might be useful if an application makes an assumption about a CPU.
 diff --git a/FEXCore/Source/Utils/AllocatorHooks.cpp b/FEXCore/Source/Utils/AllocatorHooks.cpp
 index fd6947fdf..4bfe0fe7f 100644
 --- a/FEXCore/Source/Utils/AllocatorHooks.cpp
@@ -198,10 +219,10 @@ index fd6947fdf..4bfe0fe7f 100644
  int posix_memalign(void** r, size_t a, size_t s) {
    return ::posix_memalign(r, a, s);
 diff --git a/FEXCore/Source/Utils/SpinWaitLock.cpp b/FEXCore/Source/Utils/SpinWaitLock.cpp
-index 3dba2d564..41e43d573 100644
+index 3dba2d564..6b0df29c3 100644
 --- a/FEXCore/Source/Utils/SpinWaitLock.cpp
 +++ b/FEXCore/Source/Utils/SpinWaitLock.cpp
-@@ -1,27 +1,24 @@
+@@ -1,27 +1,25 @@
  // SPDX-License-Identifier: MIT
  #include <FEXCore/Utils/SpinWaitLock.h>
  
@@ -233,8 +254,78 @@ index 3dba2d564..41e43d573 100644
 -uint64_t CycleCounterFrequency = GetCycleCounterFrequency();
 +uint64_t CycleCounterFrequency = FEXCore::GetCycleCounterFrequency();
  uint64_t CyclesPerNanosecond = CalculateCyclesPerNanosecond();
++bool HasWaitForEvent = FEXCore::HasWaitForEvent();
  #endif
  } // namespace FEXCore::Utils::SpinWaitLock
+diff --git a/FEXCore/include/FEXCore/Utils/SpinWaitLock.h b/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
+index af59a6efb..dd1b30adf 100644
+--- a/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
++++ b/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
+@@ -35,10 +35,9 @@ namespace FEXCore::Utils::SpinWaitLock {
+   /* Prime the exclusive monitor with the passed in address. */ \
+   #LoadExclusiveOp " %" #RegSize "[Result], [%[Futex]];\n"
+ 
+-#define SPINLOOP_BODY(LoadAtomicOp, RegSize)                               \
+-  /* WFE will wait for either the memory to change or spurious wake-up. */ \
+-  "wfe;\n" /* Load with acquire to get the result of memory. */            \
+-    #LoadAtomicOp " %" #RegSize "[Result], [%[Futex]];\n"
++#define SPINLOOP_BODY(LoadAtomicOp, RegSize)             \
++  /* Load with acquire to get the result of memory. */ \
++  #LoadAtomicOp " %" #RegSize "[Result], [%[Futex]];\n"
+ 
+ #define SPINLOOP_WFE_LDX_8BIT LOADEXCLUSIVE(ldaxrb, w)
+ #define SPINLOOP_WFE_LDX_16BIT LOADEXCLUSIVE(ldaxrh, w)
+@@ -54,6 +53,18 @@ FEX_DEFAULT_VISIBILITY extern uint64_t CycleCounterFrequency;
+ 
+ FEX_DEFAULT_VISIBILITY extern uint64_t CyclesPerNanosecond;
+ 
++///< False only under Android's arm64 translator on x86 emulators, which has no WFE.
++FEX_DEFAULT_VISIBILITY extern bool HasWaitForEvent;
++
++///< WFE will wait for either the memory to change or spurious wake-up.
++static inline void WaitForEvent() {
++  if (HasWaitForEvent) [[likely]] {
++    __asm volatile("wfe" ::: "memory");
++  } else {
++    __asm volatile("yield" ::: "memory");
++  }
++}
++
+ ///< Get the raw cycle counter which is synchronizing.
+ /// `CNTVCTSS_EL0` also does the same thing, but requires the FEAT_ECV feature.
+ static inline uint64_t GetCycleCounter() {
+@@ -103,6 +114,7 @@ static inline uint64_t LoadExclusive(uint64_t* Futex) {
+ 
+ static inline uint8_t WFELoadAtomic(uint8_t* Futex) {
+   uint8_t Result {};
++  WaitForEvent();
+   __asm volatile(SPINLOOP_8BIT : [Result] "=r"(Result), [Futex] "+r"(Futex)::"memory");
+ 
+   return Result;
+@@ -110,6 +122,7 @@ static inline uint8_t WFELoadAtomic(uint8_t* Futex) {
+ 
+ static inline uint16_t WFELoadAtomic(uint16_t* Futex) {
+   uint16_t Result {};
++  WaitForEvent();
+   __asm volatile(SPINLOOP_16BIT : [Result] "=r"(Result), [Futex] "+r"(Futex)::"memory");
+ 
+   return Result;
+@@ -117,6 +130,7 @@ static inline uint16_t WFELoadAtomic(uint16_t* Futex) {
+ 
+ static inline uint32_t WFELoadAtomic(uint32_t* Futex) {
+   uint32_t Result {};
++  WaitForEvent();
+   __asm volatile(SPINLOOP_32BIT : [Result] "=r"(Result), [Futex] "+r"(Futex)::"memory");
+ 
+   return Result;
+@@ -124,6 +138,7 @@ static inline uint32_t WFELoadAtomic(uint32_t* Futex) {
+ 
+ static inline uint64_t WFELoadAtomic(uint64_t* Futex) {
+   uint64_t Result {};
++  WaitForEvent();
+   __asm volatile(SPINLOOP_64BIT : [Result] "=r"(Result), [Futex] "+r"(Futex)::"memory");
+ 
+   return Result;
 diff --git a/FEXCore/include/FEXCore/fextl/functional.h b/FEXCore/include/FEXCore/fextl/functional.h
 index 628e5ff21..716b3127e 100644
 --- a/FEXCore/include/FEXCore/fextl/functional.h

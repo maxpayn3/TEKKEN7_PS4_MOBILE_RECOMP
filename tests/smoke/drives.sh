@@ -2,7 +2,7 @@
 # is picked in Android's own folder picker and read by path, then through the picker's permission.
 # Then a FAT drive is mounted the way Android mounts a USB pendrive: no /storage path, only
 # /mnt/media_rw for apps that may manage all files.
-FAILED=0
+FAILED=${FAILED:-0}
 D=/data/data/$P
 verdict() { # what, the way that status.txt must name
     local st; st=$(adb shell "cat $D/files/run/status.txt" | tr -d '\r'); echo "$st" > "out/status-$1.txt"
@@ -11,6 +11,8 @@ verdict() { # what, the way that status.txt must name
     else
         echo "CHECK FAIL $1: wanted $2, got $(tr '\n' ' ' <<< "$st")"; FAILED=1
     fi
+    # The log goes on over all starts, so the last lines are this one's.
+    echo "  its numbers: $(adb shell "cat $D/files/core/shadPS4/log/shad_log.txt" 2>/dev/null | grep -aoE "say_[a-z]_[0-9]+" | tail -5 | tr '\n' ' ')"
 }
 seen() { python3 - <<'PY'
 import re

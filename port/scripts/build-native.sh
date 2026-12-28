@@ -15,7 +15,7 @@ COMMON=(-G Ninja -DCMAKE_TOOLCHAIN_FILE="$N/build/cmake/android.toolchain.cmake"
 cmake -S "$F" -B "$W/fex-build" "${COMMON[@]}" -DTUNE_CPU=none -DTUNE_ARCH=generic \
     -DBUILD_FEXCORE_ONLY=ON -DFEXCORE_PROJECT_SOURCE_DIR="$C/src" \
     -DFEXCORE_SMOKE_SOURCE="$C/runtime/probes/fexcore-smoke.cpp" \
-    "-DFEXCORE_GUEST_HARNESS_SOURCES=$C/src/core/fex/fex_guest_engine.cpp;$C/src/core/guest_cpu/fex_guest_cpu.cpp;$C/src/core/guest_cpu/hle_call_adapter.cpp;$C/src/core/guest_cpu/fex_hle_bridge.cpp;$C/runtime/probes/fexcore-guest-harness.cpp" \
+    "-DFEXCORE_GUEST_HARNESS_SOURCES=$C/src/core/fex/fex_guest_engine.cpp;$C/src/core/guest_cpu/fex_guest_cpu.cpp;$C/src/core/guest_cpu/hle_call_adapter.cpp;$C/src/core/guest_cpu/fex_hle_bridge.cpp;$C/src/core/guest_cpu/thread_activity.cpp;$C/runtime/probes/fexcore-guest-harness.cpp" \
     -DBUILD_TESTING=OFF -DBUILD_FEX_LINUX_TESTS=OFF -DBUILD_THUNKS=OFF -DBUILD_FEXCONFIG=OFF -DENABLE_LTO=OFF \
     -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_FEX_ALLOCATOR=OFF -DENABLE_OFFLINE_TELEMETRY=OFF -DENABLE_CCACHE=OFF
 ninja -C "$W/fex-build" fexcore-smoke fexcore-guest-harness
