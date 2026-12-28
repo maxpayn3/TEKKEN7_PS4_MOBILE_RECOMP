@@ -95,11 +95,13 @@ public final class LauncherTests {
         check("the game keeps its own settings", "", GameSettings.text(0));
         for (int level = 1; level < GameSettings.LEVELS.length; level++) {
             String text = GameSettings.text(level);
-            check("settings " + level + " are for both sections", true, text.startsWith("[SystemSettings]\nr.ScreenPercentage=")
-                    && text.contains("\n\n[ConsoleVariables]\nr.ScreenPercentage="));
+            check("settings " + level + " are for both sections", true, text.startsWith("[SystemSettings]\nr.MotionBlurQuality=")
+                    && text.contains("\n\n[ConsoleVariables]\nr.MotionBlurQuality="));
             check("settings " + level + " have only plain lines", true,
                     text.lines().allMatch(l -> l.matches("|\\[[A-Za-z]+\\]|r(\\.[A-Za-z]+)+=\\d+")));
         }
+        check("pixel work saved per level", "0 0 1 2", java.util.stream.IntStream.range(0, GameSettings.LEVELS.length)
+                .mapToObj(l -> String.valueOf(GameSettings.savedShading(l))).collect(java.util.stream.Collectors.joining(" ")));
         check("settings are left out after a run without a picture", true,
                 GameSettings.stoppedLastRun("stage=STARTING\nstage=RUNNING\nstage=SETTINGS_READ\n"));
         check("settings stay after a run with a picture", false,

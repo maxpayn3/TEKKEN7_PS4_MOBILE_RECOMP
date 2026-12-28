@@ -102,7 +102,7 @@ public final class MainActivity extends Activity {
         driverBox = new Spinner(this);
         graphics.addView(driverBox);
         graphics.addView(button("Add driver zip", false, v -> pickDriver()));
-        graphics.addView(text("3D picture (smaller is faster)", 13, SOFT));
+        graphics.addView(text("3D picture", 13, SOFT));
         Spinner picture = new Spinner(this);
         fill(picture, java.util.Arrays.asList(GameSettings.LEVELS), prefs.picture(), prefs::picture);
         graphics.addView(picture);
