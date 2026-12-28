@@ -94,7 +94,14 @@ public final class ConvertActivity extends Activity {
             try (InputStream in = getAssets().open("native_check.bin")) {
                 Files.copy(in, pack.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
-            report += converter.check(pack, folder);
+            try {
+                report += converter.check(pack, folder);
+            } catch (NativeConverter.Stopped e) {
+                throw e;
+            } catch (IOException e) {
+                // Converting only writes a file, so it can still go on.
+                report += "processor check: " + e.getMessage() + "\n";
+            }
             NativeConverter.write(this, report + "converting\n");
             say("Converting your game's code…");
             report += convert(done -> runOnUiThread(() -> bar.setProgress(done)));

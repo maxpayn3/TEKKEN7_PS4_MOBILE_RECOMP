@@ -11,3 +11,6 @@ any part of shadPS4 and has none of its code. Its source is not in this reposito
 under this repository's licence. All rights are with CATONIX.
 
 It decrypts nothing: a protected or compressed program is refused.
+
+`tests/converter/ps4convert-static` is the same program without Android's loader, so that the tests
+can run it on a simulated processor.

@@ -6,4 +6,4 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 python3 tests/homebrew/make_game.py "$W/games/card" >/dev/null
 P=android/java/com/catonix/tekken7
 javac -nowarn -d "$W/c" -cp "$ANDROID_JAR" $P/{ParamSfo,GameCheck,GameSource,PickedTree,DriverStore,StoragePath,DpadMath,RunReport,Prefs,LogExport,GameSettings,NativeConverter}.java tests/java/com/catonix/tekken7/LauncherTests.java
-java -cp "$W/c:$ANDROID_JAR" com.catonix.tekken7.LauncherTests "$W/games/card" "$PWD/port/prebuilt/arm64-v8a/libps4convert.so" "$PWD/android/assets/native_check.bin"
+java -cp "$W/c:$ANDROID_JAR" com.catonix.tekken7.LauncherTests "$W/games/card" "$PWD/tests/converter/ps4convert-static" "$PWD/android/assets/native_check.bin"
