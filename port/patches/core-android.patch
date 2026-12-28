@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..23ddadb 100644
+index e56c54a..d4c3c67 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -46,7 +46,7 @@ index e56c54a..23ddadb 100644
          src/core/fex/fex_guest_engine.cpp
          src/core/fex/fex_guest_engine.h
          src/core/guest_cpu/fex_guest_cpu.cpp
-@@ -1253,7 +1266,21 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1266,22 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -55,6 +55,7 @@ index e56c54a..23ddadb 100644
 +    # SDLActivity loads libmain.so and calls SDL_main in it.
 +    add_library(shadps4 SHARED src/platform/catonix/catonix_android.cpp
 +        src/platform/catonix/crash_report.cpp
++        src/platform/catonix/memory_watch.cpp
 +        src/platform/catonix/stall_report.cpp)
 +    set_target_properties(shadps4 PROPERTIES OUTPUT_NAME main)
 +    target_compile_definitions(shadps4 PRIVATE ENABLE_CATONIX_ANDROID)
@@ -69,7 +70,7 @@ index e56c54a..23ddadb 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1296,13 @@ add_executable(shadps4
+@@ -1269,6 +1297,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -83,7 +84,7 @@ index e56c54a..23ddadb 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1360,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1361,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -1579,6 +1580,22 @@ index 46b4d81..898779f 100644
      const auto ret = pthread_kill(pthr, native_signum);
      if (ret != 0) {
          LOG_ERROR(Kernel, "Failed to send exception signal to thread '{}': {}", thread->name,
+diff --git a/src/core/libraries/kernel/threads/pthread_spec.cpp b/src/core/libraries/kernel/threads/pthread_spec.cpp
+index 5859d69..2250cf4 100644
+--- a/src/core/libraries/kernel/threads/pthread_spec.cpp
++++ b/src/core/libraries/kernel/threads/pthread_spec.cpp
+@@ -105,7 +105,10 @@ void _thread_cleanupspecific() {
+     }
+ }
+ 
+-int PS4_SYSV_ABI posix_pthread_setspecific(PthreadKeyT key, const void* value) {
++int PS4_SYSV_ABI posix_pthread_setspecific(PthreadKeyT key, uintptr_t raw_value) {
++    // Games also store plain numbers here. As a pointer argument, a small one is refused before
++    // this function runs, and the thread reads back an old value.
++    const void* const value = reinterpret_cast<const void*>(raw_value);
+     Pthread* pthread = g_curthread;
+ 
+     if (!pthread->specific) {
 diff --git a/src/core/libraries/kernel/time.cpp b/src/core/libraries/kernel/time.cpp
 index cf120d6..6a62b86 100644
 --- a/src/core/libraries/kernel/time.cpp
@@ -2279,10 +2296,10 @@ index 13733ed..7c75977 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..4cca8f8
+index 0000000..c2b015b
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,339 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2312,6 +2329,7 @@ index 0000000..4cca8f8
 +#include "common/logging/log.h"
 +#include "common/types.h"
 +#include "platform/catonix/catonix_android.h"
++#include "platform/catonix/memory_watch.h"
 +
 +extern "C" {
 +int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*),
@@ -2574,9 +2592,13 @@ index 0000000..4cca8f8
 +        }
 +        std::fclose(statm);
 +    }
-+    LOG_INFO(Render_Vulkan, "CATONIX_PERF fps={:.1f} worst_frame_ms={:.1f} memory_mb={} thermal={}",
++    const GpuMemory gpu = LastGpuMemory();
++    LOG_INFO(Render_Vulkan,
++             "CATONIX_PERF fps={:.1f} worst_frame_ms={:.1f} memory_mb={} thermal={} "
++             "phone_free_mb={} textures_mb={} kept_textures_mb={} buffers_mb={}",
 +             frames / seconds, worst_ms, resident_pages * sysconf(_SC_PAGESIZE) / (1024 * 1024),
-+             thermal != nullptr ? static_cast<int>(AThermal_getCurrentThermalStatus(thermal)) : -1);
++             thermal != nullptr ? static_cast<int>(AThermal_getCurrentThermalStatus(thermal)) : -1,
++             FreePhoneMemoryMb(), gpu.textures >> 20, gpu.kept_textures >> 20, gpu.buffers >> 20);
 +    window_start = now;
 +    frames = 0;
 +    worst_ms = 0.0;
@@ -2946,6 +2968,108 @@ index 0000000..640ffd2
 +    global: SDL_main;
 +    local: *;
 +};
+diff --git a/src/platform/catonix/memory_watch.cpp b/src/platform/catonix/memory_watch.cpp
+new file mode 100644
+index 0000000..291b032
+--- /dev/null
++++ b/src/platform/catonix/memory_watch.cpp
+@@ -0,0 +1,63 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++
++#include "platform/catonix/memory_watch.h"
++
++namespace Platform::Catonix {
++
++namespace {
++
++constexpr u32 Unknown = 1u << 20;
++constexpr s64 ReadEveryMs = 500;
++
++std::atomic<u32> free_mb{Unknown};
++std::atomic<s64> next_read_ms{0};
++std::atomic<u64> texture_bytes{0};
++std::atomic<u64> buffer_bytes{0};
++std::atomic<u64> kept_bytes{0};
++
++u32 ReadFreeMb() {
++    FILE* const file = std::fopen("/proc/meminfo", "re");
++    if (file == nullptr) {
++        return Unknown;
++    }
++    char line[128];
++    unsigned long long kb = 0;
++    bool found = false;
++    while (!found && std::fgets(line, sizeof(line), file) != nullptr) {
++        found = std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1;
++    }
++    std::fclose(file);
++    return found ? static_cast<u32>(kb / 1024) : Unknown;
++}
++
++} // namespace
++
++u32 FreePhoneMemoryMb() {
++    const s64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    s64 due = next_read_ms.load(std::memory_order_relaxed);
++    if (now >= due && next_read_ms.compare_exchange_strong(due, now + ReadEveryMs)) {
++        free_mb.store(ReadFreeMb(), std::memory_order_relaxed);
++    }
++    return free_mb.load(std::memory_order_relaxed);
++}
++
++void NoteGpuMemory(const GpuMemory& memory) {
++    texture_bytes.store(memory.textures, std::memory_order_relaxed);
++    buffer_bytes.store(memory.buffers, std::memory_order_relaxed);
++    kept_bytes.store(memory.kept_textures, std::memory_order_relaxed);
++}
++
++GpuMemory LastGpuMemory() {
++    return {texture_bytes.load(std::memory_order_relaxed),
++            buffer_bytes.load(std::memory_order_relaxed),
++            kept_bytes.load(std::memory_order_relaxed)};
++}
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/memory_watch.h b/src/platform/catonix/memory_watch.h
+new file mode 100644
+index 0000000..de68d5a
+--- /dev/null
++++ b/src/platform/catonix/memory_watch.h
+@@ -0,0 +1,27 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "common/types.h"
++
++/// On a phone the GPU's memory is the phone's own RAM. The game, the graphics caches and Android all
++/// live in it, and Android ends the app when it runs out.
++namespace Platform::Catonix {
++
++/// RAM the phone could still give out, in MB. Reads the phone's figure at most twice a second.
++/// Large when it can't be read, so that nothing is thrown away for no reason. Any thread.
++u32 FreePhoneMemoryMb();
++
++struct GpuMemory {
++    u64 textures{};
++    u64 buffers{};
++    u64 kept_textures{}; ///< Old pictures drawn by the GPU, which the cache can't free.
++};
++
++/// The GPU thread leaves the sizes of its caches here for the log.
++void NoteGpuMemory(const GpuMemory& memory);
++
++GpuMemory LastGpuMemory();
++
++} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/stall_report.cpp b/src/platform/catonix/stall_report.cpp
 new file mode 100644
 index 0000000..4a63f19
@@ -3273,19 +3397,61 @@ index c6c970e..e4bb40f 100644
 +
  } // namespace Shader::Backend::SPIRV
 diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
-index 6aeedcf..13eabcc 100644
+index 6aeedcf..62bea8b 100644
 --- a/src/video_core/amdgpu/liverpool.cpp
 +++ b/src/video_core/amdgpu/liverpool.cpp
-@@ -148,7 +148,7 @@ void Liverpool::Process(std::stop_token stoken) {
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -129,6 +130,7 @@ void Liverpool::Process(std::stop_token stoken) {
+         VideoCore::StartCapture();
+ 
+         curr_qid = -1;
++        u32 idle_turns = 0;
+ 
+         while (num_submits || num_commands) {
+             ProcessCommands();
+@@ -146,10 +148,13 @@ void Liverpool::Process(std::stop_token stoken) {
+                 task = queue.submits.front();
+             }
              in_gfx_task.store(true, std::memory_order_relaxed);
++#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
++            still_waiting = false;
++#endif
              task.resume();
              in_gfx_task.store(false, std::memory_order_relaxed);
 -#ifdef ENABLE_BACHATA_RUNTIME
+-            if (++debug_resume_count % 1'000 == 0) {
 +#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
-             if (++debug_resume_count % 1'000 == 0) {
++            if (++debug_resume_count % 1'000'000 == 0) {
                  LOG_WARNING(Render_Vulkan,
                              "GPU coroutine active resumes={} queue={} opcode={:#x} submits={}",
-@@ -230,7 +230,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+                             debug_resume_count, curr_qid, debug_last_opcode, num_submits.load());
+@@ -166,6 +171,18 @@ void Liverpool::Process(std::stop_token stoken) {
+                 std::scoped_lock lock2{submit_mutex};
+                 submit_cv.notify_all();
+             }
++#ifdef ENABLE_CATONIX_ANDROID
++            // When every queue only waits for the game to change a value, asking again at once keeps
++            // a whole core busy and warm. Rest a moment instead. New work wakes this thread.
++            idle_turns = still_waiting && num_submits ? idle_turns + 1 : 0;
++            if (idle_turns >= 256) {
++                std::unique_lock lk{submit_mutex};
++                const u32 submits_before = num_submits;
++                submit_cv.wait_for(lk, std::chrono::microseconds{50}, [&] {
++                    return num_commands || num_submits != submits_before;
++                });
++            }
++#endif
+         }
+ 
+         if (submit_done) {
+@@ -230,7 +247,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
          }
  
          const PM4ItOpcode opcode = header->type3.opcode;
@@ -3294,7 +3460,7 @@ index 6aeedcf..13eabcc 100644
          debug_last_opcode = static_cast<u32>(opcode);
  #endif
          const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
-@@ -260,7 +260,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
+@@ -260,7 +277,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
              u64 wdecd_iters = 0;
              while ((cblock.de_count - cblock.ce_count) >= diff) {
                  YIELD_CE();
@@ -3303,7 +3469,7 @@ index 6aeedcf..13eabcc 100644
                  if (ShouldLogStallIteration(++wdecd_iters)) {
                      LOG_WARNING(Render_Vulkan,
                                  "PM4 WAIT_ON_DE_COUNTER_DIFF stalled (CE) iterations={} diff={} "
-@@ -370,7 +370,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -370,7 +387,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
          case 3:
              const u32 count = header->type3.NumWords();
              const PM4ItOpcode opcode = header->type3.opcode;
@@ -3312,7 +3478,7 @@ index 6aeedcf..13eabcc 100644
              debug_last_opcode = static_cast<u32>(opcode);
  #endif
              switch (opcode) {
-@@ -905,7 +905,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -905,7 +922,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  } else {
                      u64 sem_iters = 0;
                      while (!mem_semaphore->Signaled()) {
@@ -3321,7 +3487,7 @@ index 6aeedcf..13eabcc 100644
                          if (ShouldLogStallIteration(++sem_iters)) {
                              LOG_WARNING(Render_Vulkan,
                                          "PM4 MEM_SEMAPHORE stalled queue=gfx iterations={}",
-@@ -929,7 +929,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -929,7 +946,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
                  u64 rewind_iters = 0;
                  while (!rewind->Valid()) {
@@ -3330,16 +3496,17 @@ index 6aeedcf..13eabcc 100644
                      if (ShouldLogStallIteration(++rewind_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 REWIND stalled queue=gfx iterations={}", rewind_iters);
-@@ -965,7 +965,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -965,7 +982,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  }
                  u64 wait_iterations = 0;
                  while (!wait_reg_mem->Test(regs.reg_array)) {
 -#ifdef ENABLE_BACHATA_RUNTIME
 +#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
++                    still_waiting = wait_iterations != 0;
                      if (ShouldLogStallIteration(++wait_iterations)) {
                          const bool is_memory = wait_reg_mem->mem_space.Value() ==
                                                 PM4CmdWaitRegMem::MemSpace::Memory;
-@@ -1003,7 +1003,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1003,7 +1021,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  while (!task.handle.done()) {
                      YIELD_GFX();
                      RESUME_GFX(task);
@@ -3348,7 +3515,7 @@ index 6aeedcf..13eabcc 100644
                      if (ShouldLogStallIteration(++ib_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 INDIRECT_BUFFER nested gfx stalled iterations={}", ib_iters);
-@@ -1020,7 +1020,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1020,7 +1038,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                  u64 woce_iters = 0;
                  while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
                      RESUME_GFX(ce_task);
@@ -3357,7 +3524,7 @@ index 6aeedcf..13eabcc 100644
                      if (ShouldLogStallIteration(++woce_iters)) {
                          LOG_WARNING(Render_Vulkan,
                                      "PM4 WAIT_ON_CE_COUNTER stalled queue=gfx iterations={} "
-@@ -1082,7 +1082,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+@@ -1082,7 +1100,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
          u64 cedrain_iters = 0;
          while (!ce_task.handle.done()) {
              RESUME_GFX(ce_task);
@@ -3366,7 +3533,7 @@ index 6aeedcf..13eabcc 100644
              if (ShouldLogStallIteration(++cedrain_iters)) {
                  LOG_WARNING(Render_Vulkan,
                              "PM4 CE_DRAIN stalled (post-dcb ce_task) iterations={} "
-@@ -1195,7 +1195,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+@@ -1195,7 +1213,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
          }
  
          const PM4ItOpcode opcode = header->type3.opcode;
@@ -3375,20 +3542,21 @@ index 6aeedcf..13eabcc 100644
          debug_last_opcode = static_cast<u32>(opcode);
  #endif
  
-@@ -1392,7 +1392,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+@@ -1392,7 +1410,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
              }
              u64 wait_iterations = 0;
              while (!wait_reg_mem->Test(regs.reg_array)) {
 -#ifdef ENABLE_BACHATA_RUNTIME
 +#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
++                still_waiting = wait_iterations != 0;
                  if (ShouldLogStallIteration(++wait_iterations)) {
                      const bool is_memory = wait_reg_mem->mem_space.Value() ==
                                             PM4CmdWaitRegMem::MemSpace::Memory;
 diff --git a/src/video_core/amdgpu/liverpool.h b/src/video_core/amdgpu/liverpool.h
-index ba5dbfa..48816cd 100644
+index ba5dbfa..984acfb 100644
 --- a/src/video_core/amdgpu/liverpool.h
 +++ b/src/video_core/amdgpu/liverpool.h
-@@ -249,7 +249,7 @@ private:
+@@ -249,9 +249,11 @@ private:
      std::thread::id gpu_id;
      std::atomic<bool> in_gfx_task{false};
      s32 curr_qid{-1};
@@ -3396,7 +3564,188 @@ index ba5dbfa..48816cd 100644
 +#if defined(ENABLE_BACHATA_RUNTIME) || defined(ENABLE_CATONIX_ANDROID)
      u32 debug_last_opcode{};
      u64 debug_resume_count{};
++    /// Set by a task that was resumed, found its value in memory unchanged and gave up its turn.
++    bool still_waiting{};
  #endif
+ };
+ 
+diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
+index 7e83c4c..f437e3d 100644
+--- a/src/video_core/buffer_cache/buffer_cache.cpp
++++ b/src/video_core/buffer_cache/buffer_cache.cpp
+@@ -23,7 +23,12 @@
+ namespace VideoCore {
+ 
+ static constexpr size_t DataShareBufferSize = 64_KB;
++#ifdef ENABLE_CATONIX_ANDROID
++// This is the phone's own RAM. Bigger uploads get a buffer of their own.
++static constexpr size_t StagingBufferSize = 128_MB;
++#else
+ static constexpr size_t StagingBufferSize = 512_MB;
++#endif
+ static constexpr size_t DownloadBufferSize = 32_MB;
+ static constexpr size_t UboStreamBufferSize = 64_MB;
+ static constexpr size_t DeviceBufferSize = 128_MB;
+@@ -402,6 +407,7 @@ std::pair<Buffer*, u32> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, b
+         buffer_id = FindBuffer(device_addr, size);
+     }
+     Buffer& buffer = slot_buffers[buffer_id];
++    TouchBuffer(buffer);
+     SynchronizeBuffer(buffer, device_addr, size, is_written, is_texel_buffer);
+     if (is_written) {
+         gpu_modified_ranges.Add(device_addr, size);
+@@ -677,6 +683,7 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
+     if (buffer_id) {
+         if (Buffer& buffer = slot_buffers[buffer_id]; buffer.IsInBounds(gpu_addr, size)) {
+             EnsureDetileSourceWritable(buffer, size);
++            TouchBuffer(buffer);
+             SynchronizeBuffer(buffer, gpu_addr, size, false, false);
+             return {&buffer, buffer.Offset(gpu_addr)};
+         }
+@@ -686,6 +693,9 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
+         return ObtainBuffer(gpu_addr, size, false, false);
+     }
+ 
++    if (size + 16 > StagingBufferSize) {
++        return ObtainBuffer(gpu_addr, size, false, false);
++    }
+     // Baseline: CPU copy into shared staging StreamBuffer ring.
+     const auto [data, offset] = staging_buffer.Map(size, 16);
+     memory->CopySparseMemory(gpu_addr, data, size);
+@@ -888,7 +898,9 @@ void BufferCache::ChangeRegister(BufferId buffer_id) {
+     const VAddr device_addr_end = device_addr_begin + size;
+     const u64 page_begin = device_addr_begin / CACHING_PAGESIZE;
+     const u64 page_end = Common::DivCeil(device_addr_end, CACHING_PAGESIZE);
+-    const u64 size_pages = page_end - page_begin;
++    // Pages above the table can't hold guest memory, and shaders find nothing there.
++    const u64 size_pages =
++        std::min(page_end, CACHING_NUMPAGES) - std::min(page_begin, CACHING_NUMPAGES);
+     for (u64 page = page_begin; page != page_end; ++page) {
+         if constexpr (insert) {
+             page_table[page].buffer_id = buffer_id;
+@@ -905,14 +917,18 @@ void BufferCache::ChangeRegister(BufferId buffer_id) {
+             vk::DeviceAddress addr = buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS);
+             bda_addrs.push_back(addr);
+         }
+-        WriteDataBuffer(bda_pagetable_buffer, page_begin * sizeof(vk::DeviceAddress),
+-                        bda_addrs.data(), bda_addrs.size() * sizeof(vk::DeviceAddress));
++        if (size_pages != 0) {
++            WriteDataBuffer(bda_pagetable_buffer, page_begin * sizeof(vk::DeviceAddress),
++                            bda_addrs.data(), bda_addrs.size() * sizeof(vk::DeviceAddress));
++        }
+         buffer_ranges.Add(buffer.CpuAddr(), buffer.SizeBytes(), buffer_id);
+     } else {
+         total_used_memory -= Common::AlignUp(size, CACHING_PAGESIZE);
+         lru_cache.Free(buffer.LRUId());
+-        const u64 offset = bda_pagetable_buffer.Offset(page_begin * sizeof(vk::DeviceAddress));
+-        bda_pagetable_buffer.Fill(offset, size_pages * sizeof(vk::DeviceAddress), 0);
++        if (size_pages != 0) {
++            const u64 offset = bda_pagetable_buffer.Offset(page_begin * sizeof(vk::DeviceAddress));
++            bda_pagetable_buffer.Fill(offset, size_pages * sizeof(vk::DeviceAddress), 0);
++        }
+         buffer_ranges.Subtract(buffer.CpuAddr(), buffer.SizeBytes());
+     }
+ }
+@@ -1126,19 +1142,30 @@ void BufferCache::RunGarbageCollector() {
+     if (total_used_memory < trigger_gc_memory) {
+         return;
+     }
+-    const bool aggressive = total_used_memory >= critical_gc_memory;
+-    const u64 ticks_to_destroy = std::min<u64>(aggressive ? 80 : 160, gc_tick);
+-    int max_deletions = aggressive ? 64 : 32;
+-    const auto clean_up = [&](BufferId buffer_id) {
++    // Once per frame. Only buffers that hold nothing but a copy of guest memory are freed: the next
++    // use uploads them again. What the GPU wrote stays.
++    static constexpr u64 AddressedReadsLast = 600;
++    const bool addressed_reads =
++        addressed_reads_tick && gc_tick - *addressed_reads_tick < AddressedReadsLast;
++    const bool aggressive = !addressed_reads && total_used_memory >= critical_gc_memory;
++    const u64 ticks_to_destroy = addressed_reads ? AddressedReadsLast : aggressive ? 20 : 120;
++    if (gc_tick < ticks_to_destroy) {
++        return;
++    }
++    int max_deletions = aggressive ? 128 : 32;
++    lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, [&](BufferId buffer_id) {
+         if (max_deletions == 0) {
+-            return;
++            return true;
+         }
+-        --max_deletions;
+         Buffer& buffer = slot_buffers[buffer_id];
+-        // InvalidateMemory(buffer.CpuAddr(), buffer.SizeBytes());
+-        DownloadBufferMemory<true>(buffer, buffer.CpuAddr(), buffer.SizeBytes(), true);
++        if (IsRegionGpuModified(buffer.CpuAddr(), buffer.SizeBytes())) {
++            return false;
++        }
++        --max_deletions;
++        memory_tracker->MarkRegionAsCpuModified(buffer.CpuAddr(), buffer.SizeBytes());
+         DeleteBuffer(buffer_id);
+-    };
++        return false;
++    });
+ }
+ 
+ void BufferCache::TouchBuffer(const Buffer& buffer) {
+diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
+index fce109a..c2ea4eb 100644
+--- a/src/video_core/buffer_cache/buffer_cache.h
++++ b/src/video_core/buffer_cache/buffer_cache.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include <optional>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -43,12 +44,23 @@ public:
+     static constexpr u32 CACHING_PAGEBITS = 14;
+     static constexpr u64 CACHING_PAGESIZE = u64{1} << CACHING_PAGEBITS;
+     static constexpr u64 DEVICE_PAGESIZE = 16_KB;
++#ifdef ENABLE_CATONIX_ANDROID
++    // Guest memory ends below 1 << 38 here (USER_MAX in address_space.cpp). The table for 40 bits
++    // would take 512 MB of the phone's RAM.
++    static constexpr u64 CACHING_NUMPAGES = u64{1} << (38 - CACHING_PAGEBITS);
++#else
+     static constexpr u64 CACHING_NUMPAGES = u64{1} << (40 - CACHING_PAGEBITS);
++#endif
+     static constexpr u64 BDA_PAGETABLE_SIZE = CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
+ 
+     // Default values for garbage collection
++#ifdef ENABLE_CATONIX_ANDROID
++    static constexpr s64 DEFAULT_TRIGGER_GC_MEMORY = 192_MB;
++    static constexpr s64 DEFAULT_CRITICAL_GC_MEMORY = 384_MB;
++#else
+     static constexpr s64 DEFAULT_TRIGGER_GC_MEMORY = 1_GB;
+     static constexpr s64 DEFAULT_CRITICAL_GC_MEMORY = 2_GB;
++#endif
+     static constexpr s64 TARGET_GC_THRESHOLD = 8_GB;
+ 
+     struct PageData {
+@@ -168,6 +180,15 @@ public:
+     /// Runs the garbage collector.
+     void RunGarbageCollector();
+ 
++    /// A shader reads guest memory by address, so uses of single buffers can't be seen.
++    void NoteAddressedReads() {
++        addressed_reads_tick = gc_tick;
++    }
++
++    [[nodiscard]] u64 GetUsedMemory() const noexcept {
++        return total_used_memory;
++    }
++
+ private:
+     template <typename Func>
+     void ForEachBufferInRange(VAddr device_addr, u64 size, Func&& func) {
+@@ -260,6 +281,7 @@ private:
+     u64 total_used_memory = 0;
+     u64 trigger_gc_memory = 0;
+     u64 critical_gc_memory = 0;
++    std::optional<u64> addressed_reads_tick{};
+     u64 gc_tick = 0;
+     Common::LeastRecentlyUsedCache<BufferId, u64> lru_cache;
+     RangeSet gpu_modified_ranges;
 diff --git a/src/video_core/buffer_cache/region_manager.h b/src/video_core/buffer_cache/region_manager.h
 index 7422687..677469d 100644
 --- a/src/video_core/buffer_cache/region_manager.h
@@ -3556,7 +3905,7 @@ index a6cbdc1..e20e93c 100644
      ASSERT(cs_rcas_module);
      SetObjectName(device, cs_rcas_module, "fsr.comp [RCAS]");
 diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
-index ba0a3af..d403cf0 100644
+index ba0a3af..9ad6852 100644
 --- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
 @@ -1,6 +1,7 @@
@@ -3567,12 +3916,17 @@ index ba0a3af..d403cf0 100644
  #include <boost/container/small_vector.hpp>
  
  #include "shader_recompiler/info.h"
-@@ -109,8 +110,10 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+@@ -109,8 +110,15 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
      };
      auto [pipeline_result, pipe] =
          instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
 -    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
 -               vk::to_string(pipeline_result));
++    if (pipeline_result != vk::Result::eSuccess) {
++        auto again = instance.GetDevice().createComputePipelineUnique({}, compute_pipeline_ci);
++        pipeline_result = again.result;
++        pipe = std::move(again.value);
++    }
 +    if (pipeline_result != vk::Result::eSuccess) {
 +        // The cache catches this and leaves out the dispatches that need this pipeline.
 +        throw std::runtime_error("the driver refused it: " + vk::to_string(pipeline_result));
@@ -3641,7 +3995,7 @@ index 3721e5d..56cc6b2 100644
  }
  
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
-index a097766..8592f15 100644
+index a097766..e03ca89 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
 +++ b/src/video_core/renderer_vulkan/vk_instance.cpp
 @@ -199,16 +199,38 @@ std::string Instance::GetDriverVersionName() {
@@ -3712,7 +4066,18 @@ index a097766..8592f15 100644
      vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
      vk12_props = properties_chain.get<vk::PhysicalDeviceVulkan12Properties>();
      vk13_props = properties_chain.get<vk::PhysicalDeviceVulkan13Properties>();
-@@ -767,6 +793,15 @@ void Instance::CollectPhysicalMemoryInfo() {
+@@ -694,6 +720,10 @@ void Instance::CreateAllocator() {
+         .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+         .physicalDevice = physical_device,
+         .device = *device,
++#ifdef ENABLE_CATONIX_ANDROID
++        // Memory goes back to the phone only when a whole block is empty, so keep blocks small.
++        .preferredLargeHeapBlockSize = 32_MB,
++#endif
+         .pVulkanFunctions = &functions,
+         .instance = *instance,
+         .vulkanApiVersion = TargetVulkanApiVersion,
+@@ -767,6 +797,15 @@ void Instance::CollectPhysicalMemoryInfo() {
          total_memory_budget -= system_memory;
          return;
      }
@@ -3729,10 +4094,88 @@ index a097766..8592f15 100644
      const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
      total_memory_budget =
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..25c4a80 100644
+index b0ce8a3..4ba8b5a 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-@@ -390,9 +390,15 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+@@ -14,6 +14,9 @@
+ #include "shader_recompiler/info.h"
+ #include "shader_recompiler/recompiler.h"
+ #include "shader_recompiler/runtime_info.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/memory_watch.h"
++#endif
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/cache_storage.h"
+ #include "video_core/renderer_vulkan/legacy_vertex_attributes.h"
+@@ -25,6 +28,14 @@
+ 
+ namespace Vulkan {
+ 
++static u32 FreeMemoryForLog() {
++#ifdef ENABLE_CATONIX_ANDROID
++    return Platform::Catonix::FreePhoneMemoryMb();
++#else
++    return 0;
++#endif
++}
++
+ using Shader::LogicalStage;
+ using Shader::Output;
+ using Shader::Stage;
+@@ -331,12 +342,34 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+ 
+ PipelineCache::~PipelineCache() = default;
+ 
++bool PipelineCache::MayTryAgain(u64 pipeline_hash) const {
++    static constexpr u32 MaxTries = 6;
++    const auto it = refused_pipelines.find(pipeline_hash);
++    return it != refused_pipelines.end() && it->second.times < MaxTries &&
++           std::chrono::steady_clock::now() >= it->second.try_again;
++}
++
++void PipelineCache::NoteRefused(u64 pipeline_hash) {
++    auto& refused = refused_pipelines[pipeline_hash];
++    refused.try_again = std::chrono::steady_clock::now() + std::chrono::seconds{1 << refused.times};
++    ++refused.times;
++}
++
++void PipelineCache::NoteAccepted(u64 pipeline_hash) {
++    const auto it = refused_pipelines.find(pipeline_hash);
++    if (it != refused_pipelines.end()) {
++        LOG_WARNING(Render_Vulkan, "CATONIX_REFUSED pipeline {:#x} was accepted on try {}",
++                    pipeline_hash, it->second.times + 1);
++        refused_pipelines.erase(it);
++    }
++}
++
+ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+     if (!RefreshGraphicsKey()) {
+         return nullptr;
+     }
+     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+-    if (is_new) {
++    if (is_new || (!it->second && MayTryAgain(std::hash<GraphicsPipelineKey>{}(graphics_key)))) {
+         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
+         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+ 
+@@ -361,8 +394,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+                       ex.what());
+             it.value().reset();
+             fetch_shader.reset();
++            NoteRefused(pipeline_hash);
+             return nullptr;
+         }
++        NoteAccepted(pipeline_hash);
+ 
+         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
+         ++num_new_pipelines;
+@@ -385,14 +420,28 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+         return nullptr;
+     }
+     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
+-    if (is_new) {
++    if (is_new || (!it->second && MayTryAgain(std::hash<ComputePipelineKey>{}(compute_key)))) {
+         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
          LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
  
          ComputePipeline::SerializationSupport sdata{};
@@ -3744,14 +4187,22 @@ index b0ce8a3..25c4a80 100644
 +                                                           *pipeline_cache, compute_key, *infos[0],
 +                                                           modules[0], sdata, false);
 +        } catch (const std::exception& ex) {
-+            LOG_ERROR(Render_Vulkan, "CATONIX_REFUSED compute pipeline {:#x}: {}", pipeline_hash,
-+                      ex.what());
++            const auto& cs = runtime_infos[0].cs_info;
++            LOG_ERROR(Render_Vulkan,
++                      "CATONIX_REFUSED compute pipeline {:#x}: {}. Shader {:#x}, group {}x{}x{}, "
++                      "shared memory {}, buffers {}, images {}, samplers {}, phone free {} MB",
++                      pipeline_hash, ex.what(), infos[0]->pgm_hash, cs.workgroup_size[0],
++                      cs.workgroup_size[1], cs.workgroup_size[2], cs.shared_memory_size,
++                      infos[0]->buffers.size(), infos[0]->images.size(), infos[0]->samplers.size(),
++                      FreeMemoryForLog());
++            NoteRefused(pipeline_hash);
 +            return nullptr;
 +        }
++        NoteAccepted(pipeline_hash);
          RegisterPipelineData(compute_key, sdata);
          ++num_new_pipelines;
  
-@@ -541,6 +547,11 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -541,6 +590,11 @@ bool PipelineCache::RefreshGraphicsStages() {
      }
  
      const auto* fs_info = infos[static_cast<u32>(LogicalStage::Fragment)];
@@ -3763,6 +4214,37 @@ index b0ce8a3..25c4a80 100644
      key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
      key.num_color_attachments = std::bit_width(key.mrt_mask);
  
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 7543972..1706d8f 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++#include <unordered_map>
+ #include <variant>
+ #include <tsl/robin_map.h>
+ #include "shader_recompiler/profile.h"
+@@ -125,6 +127,17 @@ private:
+     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
+     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
+     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
++
++    /// Pipelines the driver refused. It can refuse one while the phone is out of memory and accept
++    /// the same one a moment later, so they are tried again, a few times and ever more rarely.
++    struct RefusedPipeline {
++        u32 times{};
++        std::chrono::steady_clock::time_point try_again{};
++    };
++    std::unordered_map<u64, RefusedPipeline> refused_pipelines;
++    [[nodiscard]] bool MayTryAgain(u64 pipeline_hash) const;
++    void NoteRefused(u64 pipeline_hash);
++    void NoteAccepted(u64 pipeline_hash);
+     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
+     std::array<const Shader::Info*, MaxShaderStages> infos{};
+     std::array<vk::ShaderModule, MaxShaderStages> modules{};
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 index ebfbe61..4564d0e 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
@@ -3900,6 +4382,42 @@ index afcd3d8..e1e0db3 100644
      // Recreate the swapchain if the window was resized.
      if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
          swapchain.Recreate(window.GetWidth(), window.GetHeight());
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 99db695..c9e1688 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -5,6 +5,9 @@
+ #include "core/emulator_settings.h"
+ #include "core/memory.h"
+ #include "shader_recompiler/runtime_info.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/memory_watch.h"
++#endif
+ #include "video_core/amdgpu/liverpool.h"
+ #include "common/alignment.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+@@ -386,6 +389,13 @@ void Rasterizer::OnSubmit() {
+     texture_cache.ProcessDownloadImages();
+     texture_cache.RunGarbageCollector();
+     buffer_cache.RunGarbageCollector();
++#ifdef ENABLE_CATONIX_ANDROID
++    Platform::Catonix::NoteGpuMemory({
++        .textures = texture_cache.GetUsedMemory(),
++        .buffers = buffer_cache.GetUsedMemory(),
++        .kept_textures = texture_cache.GetKeptMemory(),
++    });
++#endif
+ }
+ 
+ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -419,6 +429,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+ 
+     if (uses_dma) {
+         // We only use fault buffer for DMA right now.
++        buffer_cache.NoteAddressedReads();
+         Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+         for (auto& range : mapped_ranges) {
+             buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
 diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
 index 97d222a..f31bda3 100644
 --- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
@@ -4090,3 +4608,122 @@ index 826705d..491bb46 100644
      bool needs_hdr = false;    // The game requested HDR swapchain
      bool supports_hdr = false; // SC supports HDR output
  };
+diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
+index d653c83..3f66471 100644
+--- a/src/video_core/texture_cache/texture_cache.cpp
++++ b/src/video_core/texture_cache/texture_cache.cpp
+@@ -16,6 +16,9 @@
+ #include "common/scope_exit.h"
+ #include "core/emulator_settings.h"
+ #include "core/memory.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/memory_watch.h"
++#endif
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "video_core/page_manager.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -1133,25 +1136,43 @@ void TextureCache::RunGarbageCollector() {
+     const auto configure = [&](bool allow_aggressive) {
+         pressured = total_used_memory >= pressure_gc_memory;
+         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
++#ifdef ENABLE_CATONIX_ANDROID
++        // Ticks are frames. The more memory is short, the sooner an unused image goes.
++        const u32 phone_free_mb = Platform::Catonix::FreePhoneMemoryMb();
++        pressured |= phone_free_mb < 700;
++        aggresive |= allow_aggressive && phone_free_mb < 400;
++        ticks_to_destroy = aggresive ? 10 : pressured ? 60 : 600;
++        num_deletions = aggresive ? 256 : pressured ? 48 : 10;
++#else
+         ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
+-        ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
+         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
++#endif
++        ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
+     };
++    kept_memory = 0;
+     const auto clean_up = [&](ImageId image_id) {
+         if (num_deletions == 0) {
+             return true;
+         }
+-        --num_deletions;
+         auto& image = slot_images[image_id];
+         const bool download = image.SafeToDownload();
+         const bool tiled = image.info.IsTiled();
+         if (tiled && download) {
+             // This is a workaround for now. We can't handle non-linear image downloads.
++            kept_memory += image.info.guest_size;
+             return false;
+         }
+-        if (download && !pressured) {
++#ifdef ENABLE_CATONIX_ANDROID
++        const bool may_download = aggresive;
++#else
++        const bool may_download = pressured;
++#endif
++        if (download && !may_download) {
++            kept_memory += image.info.guest_size;
+             return false;
+         }
++        // Only what is really freed counts, or old images that must stay use up every turn.
++        --num_deletions;
+         if (download) {
+             DownloadImageMemory(image_id);
+         }
+@@ -1174,8 +1195,14 @@ void TextureCache::RunGarbageCollector() {
+     configure(false);
+     lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+ 
+-    if (total_used_memory >= critical_gc_memory) {
++#ifdef ENABLE_CATONIX_ANDROID
++    const bool phone_is_full = Platform::Catonix::FreePhoneMemoryMb() < 400;
++#else
++    constexpr bool phone_is_full = false;
++#endif
++    if (total_used_memory >= critical_gc_memory || phone_is_full) {
+         // If we are still over the critical limit, run an aggressive GC
++        kept_memory = 0;
+         configure(true);
+         lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+     }
+diff --git a/src/video_core/texture_cache/texture_cache.h b/src/video_core/texture_cache/texture_cache.h
+index aed0c94..07c4d4a 100644
+--- a/src/video_core/texture_cache/texture_cache.h
++++ b/src/video_core/texture_cache/texture_cache.h
+@@ -32,8 +32,13 @@ class PageManager;
+ 
+ class TextureCache {
+     // Default values for garbage collection
++#ifdef ENABLE_CATONIX_ANDROID
++    static constexpr s64 DEFAULT_PRESSURE_GC_MEMORY = 512_MB;
++    static constexpr s64 DEFAULT_CRITICAL_GC_MEMORY = 896_MB;
++#else
+     static constexpr s64 DEFAULT_PRESSURE_GC_MEMORY = 1_GB + 512_MB;
+     static constexpr s64 DEFAULT_CRITICAL_GC_MEMORY = 3_GB;
++#endif
+     static constexpr s64 TARGET_GC_THRESHOLD = 8_GB;
+ 
+     using ImageIds = boost::container::small_vector<ImageId, 16>;
+@@ -214,6 +219,15 @@ public:
+     /// Runs the garbage collector.
+     void RunGarbageCollector();
+ 
++    [[nodiscard]] u64 GetUsedMemory() const noexcept {
++        return total_used_memory;
++    }
++
++    /// Old GPU written images that the garbage collector had to leave alone last time.
++    [[nodiscard]] u64 GetKeptMemory() const noexcept {
++        return kept_memory;
++    }
++
+     template <typename Func>
+     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
+         using FuncReturn = typename std::invoke_result<Func, ImageId, Image&>::type;
+@@ -331,6 +345,7 @@ private:
+     u64 trigger_gc_memory = 0;
+     u64 pressure_gc_memory = 0;
+     u64 critical_gc_memory = 0;
++    u64 kept_memory = 0;
+     u64 gc_tick = 0;
+     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
+     bool readback_linear_images;
