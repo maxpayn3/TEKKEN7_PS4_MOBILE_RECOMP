@@ -16,8 +16,10 @@ IMPORTS = [("Up36PTk687E", "libSceVideoOut"), ("w3BY+tAEiQY", "libSceVideoOut"),
            ("1G3lF1Gg1k8", "libkernel"), ("Cg4srZ6TKbU", "libkernel"), ("+r3rMFwItV4", "libkernel"),
            ("UK2Tl2DWUns", "libkernel"), ("zwY0YV91TTI", "libSceGnmDriver"),
            ("yvZ73uQUqrk", "libSceGnmDriver"), ("6UgtwV+0zb4", "libkernel"), ("onNY9Byn-W8", "libkernel"),
-           ("4J2sUJmuHZQ", "libkernel")]
-LIBS = ["libkernel", "libSceVideoOut", "libSceGnmDriver"]
+           ("4J2sUJmuHZQ", "libkernel"), ("hVYD7Ou2pCQ", "libSceFiber"), ("JeNX5F-NzQU", "libSceFiber"),
+           ("a0LLrZWac0M", "libSceFiber"), ("PFT2S-tJ7Uk", "libSceFiber"), ("p+zLIOg27zU", "libSceFiber"),
+           ("B0ZX2hx9DMw", "libSceFiber"), ("mPYgU4oYpuY", "libSceNgs2"), ("CATONIXnone", "libkernel")]
+LIBS = ["libkernel", "libSceVideoOut", "libSceGnmDriver", "libSceFiber", "libSceNgs2"]
 PROC = DATA + 0x100
 SCRIPT = f"""
 SECTIONS {{

@@ -89,7 +89,13 @@ adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/
 adb pull /data/data/$P/files/core/shadPS4/screenshots out/ > /dev/null 2>&1; adb pull /data/anr out/ > /dev/null 2>&1; adb pull /data/tombstones out/ > /dev/null 2>&1
 for t in out/tombstones/tombstone_0?; do head -c 60000 "$t" > "$t.txt"; done 2>/dev/null
 grep -h CATONIX_PERF -r out/log | tail -5
-echo "test program: $(grep -ahoE "say_[a-z]_[0-9]+" -r out/log | sort -u | tr '\n' ' ') (t = ms for its threads, n = threads that ran, g = GPU lists before the screen opened)"
+echo "test program: $(grep -ahoE "say_[a-z]_[0-9]+" -r out/log | sort -u | tr '\n' ' ') (t = ms for its threads, n = threads that ran, g = GPU lists before the screen opened, f and a = 9 when fibers and the sound set-up work)"
+said() { if grep -aq "say_$1" -r out/log; then echo "CHECK PASS $2"; else echo "CHECK FAIL $2"; FAILED=1; fi; }
+said f_000009 "fibers"
+said a_000009 "sound set-up"
+if grep -aq "CATONIX_STUCK no new game picture" -r out/log; then echo "CHECK PASS stuck report"; else echo "CHECK FAIL stuck report"; FAILED=1; fi
+grep -ah "CATONIX_STUCK" -r out/log | head -12 | cut -c1-260
+grep -ah "CATONIX_REPEATED_FAULT" -r out/run | head -4
 grep -ah "CATONIX_GUEST_START" -r out/run | head -5
 source tests/smoke/drives.sh
 
