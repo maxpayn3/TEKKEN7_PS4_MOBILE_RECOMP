@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..678d284 100644
+index e56c54a..5098cfa 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -61,7 +61,7 @@ index e56c54a..678d284 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -1253,7 +1274,22 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1274,23 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -71,6 +71,7 @@ index e56c54a..678d284 100644
 +    add_library(shadps4 SHARED src/platform/catonix/catonix_android.cpp
 +        src/platform/catonix/crash_report.cpp
 +        src/platform/catonix/memory_watch.cpp
++        src/platform/catonix/speed_watch.cpp
 +        src/platform/catonix/stall_report.cpp)
 +    set_target_properties(shadps4 PROPERTIES OUTPUT_NAME main)
 +    target_compile_definitions(shadps4 PRIVATE ENABLE_CATONIX_ANDROID)
@@ -85,7 +86,7 @@ index e56c54a..678d284 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1305,13 @@ add_executable(shadps4
+@@ -1269,6 +1306,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -99,7 +100,7 @@ index e56c54a..678d284 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1369,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1370,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -2364,10 +2365,10 @@ index 13733ed..7c75977 100644
  
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..86672dd
+index 0000000..59fce42
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,367 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2398,6 +2399,7 @@ index 0000000..86672dd
 +#include "common/types.h"
 +#include "platform/catonix/catonix_android.h"
 +#include "platform/catonix/memory_watch.h"
++#include "platform/catonix/speed_watch.h"
 +
 +extern "C" {
 +int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*),
@@ -2693,6 +2695,7 @@ index 0000000..86672dd
 +             frames / seconds, worst_ms, resident_pages * sysconf(_SC_PAGESIZE) / (1024 * 1024),
 +             thermal != nullptr ? static_cast<int>(AThermal_getCurrentThermalStatus(thermal)) : -1,
 +             FreePhoneMemoryMb(), gpu.textures >> 20, gpu.kept_textures >> 20, gpu.buffers >> 20);
++    LOG_INFO(Render_Vulkan, "CATONIX_SPEED {}", DescribeSpeed(seconds, frames));
 +    window_start = now;
 +    frames = 0;
 +    worst_ms = 0.0;
@@ -3165,6 +3168,167 @@ index 0000000..de68d5a
 +void NoteGpuMemory(const GpuMemory& memory);
 +
 +GpuMemory LastGpuMemory();
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/speed_watch.cpp b/src/platform/catonix/speed_watch.cpp
+new file mode 100644
+index 0000000..ff80ab5
+--- /dev/null
++++ b/src/platform/catonix/speed_watch.cpp
+@@ -0,0 +1,121 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <unistd.h>
++
++#include <fmt/format.h>
++
++#include "platform/catonix/speed_watch.h"
++
++namespace Platform::Catonix {
++
++namespace {
++
++constexpr size_t MaxThreads = 6;
++
++std::atomic<u64> gpu_wait_ns{};
++std::atomic<u32> gpu_waits{};
++
++struct Thread {
++    std::string name;
++    u64 ticks;
++};
++
++/// Processor time of a thread so far, in clock ticks.
++bool ReadThread(int task_dir, const char* id, Thread& out) {
++    char path[64];
++    std::snprintf(path, sizeof(path), "%s/stat", id);
++    const int fd = openat(task_dir, path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return false;
++    }
++    std::array<char, 512> text;
++    const ssize_t size = read(fd, text.data(), text.size() - 1);
++    close(fd);
++    if (size <= 0) {
++        return false;
++    }
++    text[size] = '\0';
++    // id (name) state ... with user and system time as the 14th and 15th field
++    const char* open = std::strchr(text.data(), '(');
++    const char* end = std::strrchr(text.data(), ')');
++    if (!open || !end) {
++        return false;
++    }
++    out.name.assign(open + 1, end);
++    unsigned long long user = 0;
++    unsigned long long system = 0;
++    if (std::sscanf(end + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &user,
++                    &system) != 2) {
++        return false;
++    }
++    out.ticks = user + system;
++    return true;
++}
++
++} // namespace
++
++GpuWait::~GpuWait() {
++    char name[16]{};
++    pthread_getname_np(pthread_self(), name, sizeof(name));
++    if (std::strstr(name, "GpuComm") == nullptr) {
++        return;
++    }
++    gpu_wait_ns += std::chrono::nanoseconds{std::chrono::steady_clock::now() - start}.count();
++    ++gpu_waits;
++}
++
++std::string DescribeSpeed(double seconds, u32 frames) {
++    static std::unordered_map<std::string, u64> last_ticks; // by thread id
++    const double wait_ms = static_cast<double>(gpu_wait_ns.exchange(0)) / 1e6;
++    const u32 waits = gpu_waits.exchange(0);
++    auto out = fmt::format("frames={} gpu_wait_ms_per_frame={:.1f} gpu_waits={}", frames,
++                           wait_ms / std::max(frames, 1u), waits);
++
++    DIR* const dir = opendir("/proc/self/task");
++    if (!dir) {
++        return out;
++    }
++    std::unordered_map<std::string, u64> ticks;
++    std::vector<Thread> busy;
++    u64 all = 0;
++    while (const dirent* entry = readdir(dir)) {
++        Thread thread;
++        if (entry->d_name[0] == '.' || !ReadThread(dirfd(dir), entry->d_name, thread)) {
++            continue;
++        }
++        const std::string id = entry->d_name;
++        ticks[id] = thread.ticks;
++        const auto before = last_ticks.find(id);
++        thread.ticks -= before != last_ticks.end() ? std::min(before->second, thread.ticks) : 0;
++        all += thread.ticks;
++        busy.push_back(std::move(thread));
++    }
++    closedir(dir);
++    last_ticks = std::move(ticks);
++
++    const double percent = 100.0 / (seconds * static_cast<double>(sysconf(_SC_CLK_TCK)));
++    out += fmt::format(" all_threads={:.0f}%", static_cast<double>(all) * percent);
++    const size_t count = std::min(busy.size(), MaxThreads);
++    std::partial_sort(busy.begin(), busy.begin() + count, busy.end(),
++                      [](const Thread& a, const Thread& b) { return a.ticks > b.ticks; });
++    for (size_t i = 0; i < count; ++i) {
++        out += fmt::format(" [{}]={:.0f}%", busy[i].name,
++                           static_cast<double>(busy[i].ticks) * percent);
++    }
++    return out;
++}
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/speed_watch.h b/src/platform/catonix/speed_watch.h
+new file mode 100644
+index 0000000..8ab8faf
+--- /dev/null
++++ b/src/platform/catonix/speed_watch.h
+@@ -0,0 +1,28 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <chrono>
++#include <string>
++
++#include "common/types.h"
++
++namespace Platform::Catonix {
++
++/// Counts how long the current thread waits for the GPU while it lives. Only the GPU thread's waits
++/// hold up a frame, other threads may wait as they like.
++class GpuWait {
++public:
++    GpuWait() : start{std::chrono::steady_clock::now()} {}
++    ~GpuWait();
++
++private:
++    std::chrono::steady_clock::time_point start;
++};
++
++/// What the time since the last call went into: waits for the GPU, and the busiest threads. For the
++/// log, to tell whether the GPU or one of the threads sets the frame rate.
++std::string DescribeSpeed(double seconds, u32 frames);
 +
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/stall_report.cpp b/src/platform/catonix/stall_report.cpp
@@ -6544,6 +6708,30 @@ index 4afd726..f3bba88 100644
      bool IsSubgroupSize64Supported() const {
          return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
      }
+diff --git a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+index d2faec8..af308c8 100644
+--- a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
++++ b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
+@@ -7,6 +7,9 @@
+ #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+ 
+ #include "common/assert.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include "platform/catonix/speed_watch.h"
++#endif
+ 
+ namespace Vulkan {
+ 
+@@ -65,6 +68,9 @@ void MasterSemaphore::Wait(u64 tick) {
+         .pValues = &tick,
+     };
+ 
++#ifdef ENABLE_CATONIX_ANDROID
++    const Platform::Catonix::GpuWait wait;
++#endif
+     while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) != vk::Result::eSuccess) {
+     }
+     Refresh();
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 index b0ce8a3..33cf76f 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
