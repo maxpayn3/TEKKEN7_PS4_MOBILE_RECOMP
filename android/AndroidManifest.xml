@@ -52,5 +52,13 @@
             android:excludeFromRecents="false"
             android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:preferMinimalPostProcessing="true" />
+
+        <!-- A process of its own again: whatever goes wrong while converting stays there. -->
+        <activity
+            android:name=".ConvertActivity"
+            android:process=":convert"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode" />
     </application>
 </manifest>

@@ -53,6 +53,8 @@ final class LogExport {
             add(zip, "how_it_ended.txt", exits(c));
             addFile(zip, scrub, "status.txt", Prefs.statusFile(c));
             addFile(zip, scrub, "stdio.txt", Prefs.stdioFile(c));
+            // Counts only. The converted code next to it stays on the phone.
+            addFile(zip, scrub, "native.txt", new File(c.getFilesDir(), "native/report.txt"));
             File[] logs = new File(Prefs.coreDir(c), "log").listFiles(File::isFile);
             if (logs != null) for (File f : logs) addFile(zip, scrub, "core/" + f.getName(), f);
             add(zip, "logcat.txt", scrub.clean(logcat()));
@@ -127,6 +129,7 @@ final class LogExport {
                 + "\nram: " + (m.totalMem >> 20) + " MB, free now " + (m.availMem >> 20) + " MB"
                 + "\ndriver: " + (p.driver().isEmpty() ? "phone's own" : p.driver())
                 + "\nresolution: " + Prefs.RESOLUTIONS[p.resolution()]
+                + "\n3d picture: " + p.pictureNote()
                 + "\ngame folder: " + (p.sourceNote().isEmpty() ? "not picked" : p.sourceNote())
                 + "\nfast cpu: " + p.fastCpu() + "\n";
     }

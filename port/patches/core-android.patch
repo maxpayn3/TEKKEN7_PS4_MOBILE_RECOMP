@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..609b78c 100644
+index e56c54a..971447e 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -46,11 +46,13 @@ index e56c54a..609b78c 100644
          src/core/fex/fex_guest_engine.cpp
          src/core/fex/fex_guest_engine.h
          src/core/guest_cpu/fex_guest_cpu.cpp
-@@ -1138,6 +1151,14 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1138,6 +1151,16 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/liverpool_to_vk.h
                 src/video_core/renderer_vulkan/vk_common.cpp
                 src/video_core/renderer_vulkan/vk_common.h
 +               src/video_core/renderer_vulkan/frame_record.cpp
++               src/video_core/renderer_vulkan/pass_clock.cpp
++               src/video_core/renderer_vulkan/pass_clock.h
 +               src/video_core/renderer_vulkan/pass_check.cpp
 +               src/video_core/renderer_vulkan/pass_check.h
 +               src/video_core/renderer_vulkan/small_readback.cpp
@@ -61,7 +63,7 @@ index e56c54a..609b78c 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -1161,6 +1182,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1161,6 +1184,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/readconst_snapshot_diag.h
                 src/video_core/renderer_vulkan/vk_resource_pool.cpp
                 src/video_core/renderer_vulkan/vk_resource_pool.h
@@ -72,7 +74,7 @@ index e56c54a..609b78c 100644
                 src/video_core/renderer_vulkan/vk_scheduler.cpp
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_shader_hle.cpp
-@@ -1253,7 +1278,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1280,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -98,7 +100,7 @@ index e56c54a..609b78c 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1311,13 @@ add_executable(shadps4
+@@ -1269,6 +1313,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -112,7 +114,7 @@ index e56c54a..609b78c 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1375,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1377,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -1239,6 +1241,31 @@ index 0000000..d931edc
 +};
 +
 +} // namespace Core::Fex
+diff --git a/src/core/file_sys/fs.cpp b/src/core/file_sys/fs.cpp
+index e9157d4..63232ad 100644
+--- a/src/core/file_sys/fs.cpp
++++ b/src/core/file_sys/fs.cpp
+@@ -6,6 +6,7 @@
+ #include "core/file_sys/devices/logger.h"
+ #include "core/file_sys/devices/nop_device.h"
+ #include "core/file_sys/fs.h"
++#include "platform/catonix/game_settings.h"
+ 
+ namespace Core::FileSys {
+ 
+@@ -63,6 +64,12 @@ std::filesystem::path MntPoints::GetHostPath(std::string_view path, bool* is_rea
+         *is_read_only = mount->read_only;
+     }
+ 
++    if (path_type == HostPathType::Default && mount->read_only) {
++        if (auto own = Platform::Catonix::OwnSettingsFile(corrected_path); !own.empty()) {
++            return own;
++        }
++    }
++
+     const auto corrected_path_sanitized = RemoveTrailingSlashes(corrected_path);
+     std::filesystem::path host_path = mount->host_path;
+ 
 diff --git a/src/core/guest_cpu/fex_hle_bridge.cpp b/src/core/guest_cpu/fex_hle_bridge.cpp
 index 9362cb7..f07d502 100644
 --- a/src/core/guest_cpu/fex_hle_bridge.cpp
@@ -1977,10 +2004,22 @@ index 2eb4171..a7ca422 100644
      }
  
 diff --git a/src/core/libraries/kernel/file_system.cpp b/src/core/libraries/kernel/file_system.cpp
-index 95c4e93..0e1f89f 100644
+index 95c4e93..8302d56 100644
 --- a/src/core/libraries/kernel/file_system.cpp
 +++ b/src/core/libraries/kernel/file_system.cpp
-@@ -130,8 +130,12 @@ s32 PS4_SYSV_ABI open(const char* raw_path, s32 flags, u16 mode) {
+@@ -28,6 +28,11 @@
+ #include "core/libraries/network/sockets.h"
+ #include "core/memory.h"
+ #include "kernel.h"
++#ifdef ENABLE_CATONIX_ANDROID
++#include <mutex>
++#include "platform/catonix/catonix_android.h"
++#include "platform/catonix/game_settings.h"
++#endif
+ 
+ #ifdef _WIN32
+ #include <io.h>
+@@ -130,8 +135,12 @@ s32 PS4_SYSV_ABI open(const char* raw_path, s32 flags, u16 mode) {
  
      bool read_only = false;
      file->m_guest_name = path;
@@ -1995,7 +2034,24 @@ index 95c4e93..0e1f89f 100644
      s32 e = 0;
  
      if (create) {
-@@ -671,10 +675,17 @@ s32 PS4_SYSV_ABI posix_stat(const char* path, OrbisKernelStat* sb) {
+@@ -261,6 +270,16 @@ s32 PS4_SYSV_ABI open(const char* raw_path, s32 flags, u16 mode) {
+     }
+ 
+     file->is_opened = true;
++#ifdef ENABLE_CATONIX_ANDROID
++    if (read_only && file->m_host_name == Platform::Catonix::OwnSettingsFile(file->m_guest_name)) {
++        static std::once_flag once;
++        std::call_once(once, [&] {
++            Platform::Catonix::ReportStage("SETTINGS_READ");
++            LOG_WARNING(Kernel_Fs, "CATONIX_SETTINGS the game opened its settings file, {} bytes",
++                        file->f.GetSize());
++        });
++    }
++#endif
+     return handle;
+ }
+ 
+@@ -671,10 +690,17 @@ s32 PS4_SYSV_ABI posix_stat(const char* path, OrbisKernelStat* sb) {
          return -1;
      }
      auto* mnt = Common::Singleton<Core::FileSys::MntPoints>::Instance();
@@ -2875,10 +2931,10 @@ index 0000000..9ab2d68
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..dd6c08a
+index 0000000..59519a0
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,394 @@
+@@ -0,0 +1,395 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2899,10 +2955,10 @@ index 0000000..dd6c08a
 +#include <pthread.h>
 +#include <unistd.h>
 +
++#include <SDL3/SDL_system.h>
 +#include <adrenotools/driver.h>
 +#include <android/log.h>
 +#include <android/thermal.h>
-+#include <SDL3/SDL_system.h>
 +
 +#include "common/io_file.h"
 +#include "common/logging/log.h"
@@ -2983,8 +3039,7 @@ index 0000000..dd6c08a
 +        auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
 +        const jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
 +        const jclass type = env->GetObjectClass(activity);
-+        const jmethodID open_file =
-+            env->GetMethodID(type, "openGameFile", "(Ljava/lang/String;)I");
++        const jmethodID open_file = env->GetMethodID(type, "openGameFile", "(Ljava/lang/String;)I");
 +        std::unique_lock lock{mutex};
 +        while (true) {
 +            changed.wait(lock, [this] { return waiting; });
@@ -3220,10 +3275,12 @@ index 0000000..dd6c08a
 +    const GpuMemory gpu = LastGpuMemory();
 +    LOG_INFO(Render_Vulkan,
 +             "CATONIX_PERF fps={:.1f} worst_frame_ms={:.1f} drops={} memory_mb={} thermal={} "
-+             "phone_free_mb={} textures_mb={} kept_textures_mb={} buffers_mb={}",
-+             frames / seconds, worst_ms, drops, resident_pages * sysconf(_SC_PAGESIZE) / (1024 * 1024),
++             "phone_free_mb={} textures_mb={} kept_textures_mb={} buffers_mb={} scene={}",
++             frames / seconds, worst_ms, drops,
++             resident_pages * sysconf(_SC_PAGESIZE) / (1024 * 1024),
 +             thermal != nullptr ? static_cast<int>(AThermal_getCurrentThermalStatus(thermal)) : -1,
-+             FreePhoneMemoryMb(), gpu.textures >> 20, gpu.kept_textures >> 20, gpu.buffers >> 20);
++             FreePhoneMemoryMb(), gpu.textures >> 20, gpu.kept_textures >> 20, gpu.buffers >> 20,
++             TakeSceneSize());
 +    LOG_INFO(Render_Vulkan, "CATONIX_SPEED {}", DescribeSpeed(seconds, frames));
 +    LOG_INFO(Render_Vulkan, "CATONIX_BREAKS per frame:{}", DescribeBreaks(frames));
 +    static u32 windows = 0;
@@ -3605,6 +3662,49 @@ index 0000000..640ffd2
 +    global: SDL_main;
 +    local: *;
 +};
+diff --git a/src/platform/catonix/game_settings.h b/src/platform/catonix/game_settings.h
+new file mode 100644
+index 0000000..82f7d39
+--- /dev/null
++++ b/src/platform/catonix/game_settings.h
+@@ -0,0 +1,37 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <algorithm>
++#include <cctype>
++#include <cstdlib>
++#include <filesystem>
++#include <string_view>
++
++namespace Platform::Catonix {
++
++/// The settings file that the game looks for in its Saved folder and that no disc has. The launcher
++/// writes one into the folder CATONIX_GAME_SETTINGS. Gives its place on the phone when `guest` is
++/// that file and there is one, else an empty path. The game folder stays as it is.
++inline std::filesystem::path OwnSettingsFile(std::string_view guest) {
++    static const std::filesystem::path file = [] {
++        const char* const folder = std::getenv("CATONIX_GAME_SETTINGS");
++        std::filesystem::path path;
++        std::error_code error;
++        if (folder != nullptr && *folder != '\0') {
++            path = std::filesystem::path{folder} / "engine.ini";
++            if (std::filesystem::file_size(path, error) == 0 || error) {
++                path.clear();
++            }
++        }
++        return path;
++    }();
++    constexpr std::string_view Name = "/app0/tekkengame/saved/config/ps4/engine.ini";
++    const auto same = [](char a, char b) {
++        return a == std::tolower(static_cast<unsigned char>(b));
++    };
++    return std::ranges::equal(Name, guest, same) ? file : std::filesystem::path{};
++}
++
++} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/memory_watch.cpp b/src/platform/catonix/memory_watch.cpp
 new file mode 100644
 index 0000000..291b032
@@ -3709,10 +3809,10 @@ index 0000000..de68d5a
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/speed_watch.cpp b/src/platform/catonix/speed_watch.cpp
 new file mode 100644
-index 0000000..5c13762
+index 0000000..30683f5
 --- /dev/null
 +++ b/src/platform/catonix/speed_watch.cpp
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,262 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3898,6 +3998,23 @@ index 0000000..5c13762
 +    return out;
 +}
 +
++namespace {
++std::atomic<u64> scene_size{};
++}
++
++void NoteTargets(u32 width, u32 height, u32 colors) {
++    // The GPU thread is the only writer.
++    const u64 size = u64{width} << 32 | height;
++    if (colors >= 4 && size > scene_size.load(std::memory_order_relaxed)) {
++        scene_size.store(size, std::memory_order_relaxed);
++    }
++}
++
++std::string TakeSceneSize() {
++    const u64 size = scene_size.exchange(0, std::memory_order_relaxed);
++    return size == 0 ? "none" : fmt::format("{}x{}", size >> 32, size & 0xffffffff);
++}
++
 +void AddGpuTime(u64 nanoseconds) {
 +    gpu_ns.fetch_add(nanoseconds, std::memory_order_relaxed);
 +}
@@ -3960,10 +4077,10 @@ index 0000000..5c13762
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/speed_watch.h b/src/platform/catonix/speed_watch.h
 new file mode 100644
-index 0000000..50d04dc
+index 0000000..d1ef186
 --- /dev/null
 +++ b/src/platform/catonix/speed_watch.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,111 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -4046,6 +4163,12 @@ index 0000000..50d04dc
 +/// The places that ended the most passes since the last call, per frame.
 +std::string DescribeBreaks(u32 frames);
 +
++/// Remembers the size of the game's 3D picture: the targets that several values are drawn into at
++/// once.
++void NoteTargets(u32 width, u32 height, u32 colors);
++/// The largest of them since the last call, as "1536x864", or "none".
++std::string TakeSceneSize();
++
 +/// Adds time that the GPU itself was busy.
 +void AddGpuTime(u64 nanoseconds);
 +
@@ -4062,10 +4185,12 @@ index 0000000..50d04dc
 +        Platform::Catonix::Step::what                                                              \
 +    }
 +#define COUNT_BREAK(why) Platform::Catonix::CountBreak(why)
++#define NOTE_TARGETS(width, height, colors) Platform::Catonix::NoteTargets(width, height, colors)
 +#else
 +#define COUNT_WORK(what) (void(0))
 +#define TIME_STEP(what) (void(0))
 +#define COUNT_BREAK(why) (void(0))
++#define NOTE_TARGETS(width, height, colors) (void(0))
 +#endif
 diff --git a/src/platform/catonix/stall_report.cpp b/src/platform/catonix/stall_report.cpp
 new file mode 100644
@@ -7751,6 +7876,197 @@ index 0000000..7b94515
 +};
 +
 +} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/pass_clock.cpp b/src/video_core/renderer_vulkan/pass_clock.cpp
+new file mode 100644
+index 0000000..aa17a27
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/pass_clock.cpp
+@@ -0,0 +1,117 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <map>
++#include <fmt/format.h>
++
++#include "common/logging/log.h"
++#include "video_core/renderer_vulkan/pass_clock.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_master_semaphore.h"
++
++namespace Vulkan {
++
++constexpr std::chrono::seconds Pause{15};
++constexpr size_t MaxToLog = 14;
++
++PassClock::PassClock(const Instance& instance_) : instance{instance_} {
++    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
++    const u32 bits = families[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
++    if (bits == 0) {
++        return;
++    }
++    valid_bits = bits >= 64 ? ~u64{0} : (u64{1} << bits) - 1;
++    period = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
++    auto [result, created] = instance.GetDevice().createQueryPoolUnique({
++        .queryType = vk::QueryType::eTimestamp,
++        .queryCount = MaxPasses * 2,
++    });
++    if (result == vk::Result::eSuccess) {
++        pool = std::move(created);
++    }
++}
++
++void PassClock::StartCommands(vk::CommandBuffer cmdbuf) {
++    if (!pool || measuring || waiting || std::chrono::steady_clock::now() - last < Pause) {
++        return;
++    }
++    cmdbuf.resetQueryPool(*pool, 0, MaxPasses * 2);
++    names.clear();
++    parts = 0;
++    measuring = true;
++}
++
++void PassClock::Open(vk::CommandBuffer cmdbuf, std::string name) {
++    if (names.size() == MaxPasses) {
++        return;
++    }
++    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool, u32(names.size()) * 2);
++    names.push_back(std::move(name));
++    open = true;
++}
++
++void PassClock::Stop(vk::CommandBuffer cmdbuf) {
++    if (!open) {
++        return;
++    }
++    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool,
++                          u32(names.size()) * 2 - 1);
++    open = false;
++}
++
++void PassClock::EndCommands(vk::CommandBuffer cmdbuf, u64 tick) {
++    if (!measuring) {
++        return;
++    }
++    Stop(cmdbuf);
++    if (++parts == PartsPerFrame) {
++        measuring = false;
++        waiting = true;
++        last_tick = tick;
++    }
++}
++
++void PassClock::Collect(const MasterSemaphore& semaphore) {
++    if (!waiting || !semaphore.IsFree(last_tick)) {
++        return;
++    }
++    waiting = false;
++    last = std::chrono::steady_clock::now();
++    if (names.empty()) {
++        return;
++    }
++    std::vector<u64> times(names.size() * 2);
++    const auto result = instance.GetDevice().getQueryPoolResults(
++        *pool, 0, u32(times.size()), times.size() * sizeof(u64), times.data(), sizeof(u64),
++        vk::QueryResultFlagBits::e64);
++    if (result != vk::Result::eSuccess) {
++        return;
++    }
++    struct Sum {
++        double ms{};
++        u32 passes{};
++    };
++    std::map<std::string, Sum> sums;
++    double all = 0.0;
++    for (size_t i = 0; i < names.size(); ++i) {
++        const u64 start = times[i * 2] & valid_bits;
++        const u64 end = times[i * 2 + 1] & valid_bits;
++        const double ms = end > start ? double(end - start) * period / 1e6 : 0.0;
++        auto& sum = sums[names[i]];
++        sum.ms += ms;
++        ++sum.passes;
++        all += ms;
++    }
++    std::vector<std::pair<std::string, Sum>> sorted(sums.begin(), sums.end());
++    std::ranges::sort(sorted,
++                      [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
++    std::string text;
++    for (size_t i = 0; i < std::min(sorted.size(), MaxToLog); ++i) {
++        const auto& [name, sum] = sorted[i];
++        text += fmt::format(" [{}]={:.1f}ms/{}", name, sum.ms, sum.passes);
++    }
++    LOG_INFO(Render_Vulkan, "CATONIX_GPU_TIME {:.1f} ms in {} passes:{}", all, names.size(), text);
++}
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/pass_clock.h b/src/video_core/renderer_vulkan/pass_clock.h
+new file mode 100644
+index 0000000..ed5342d
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/pass_clock.h
+@@ -0,0 +1,62 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <chrono>
++#include <string>
++#include <vector>
++
++#include "common/types.h"
++#include "video_core/renderer_vulkan/vk_common.h"
++
++namespace Vulkan {
++
++class Instance;
++class MasterSemaphore;
++
++/// Now and then asks the GPU how long each pass of one frame takes, and logs the costliest ones. A
++/// frame's time as a whole doesn't tell what to make cheaper.
++class PassClock {
++public:
++    explicit PassClock(const Instance& instance);
++
++    /// A command buffer starts or ends.
++    void StartCommands(vk::CommandBuffer cmdbuf);
++    void EndCommands(vk::CommandBuffer cmdbuf, u64 tick);
++
++    /// Work of one kind starts or ends. Never inside a rendering scope. `name` is only asked while
++    /// a frame is being measured.
++    template <typename Name>
++    void Start(vk::CommandBuffer cmdbuf, Name&& name) {
++        if (measuring && !open) {
++            Open(cmdbuf, name());
++        }
++    }
++    void Stop(vk::CommandBuffer cmdbuf);
++
++    /// Logs a frame that the GPU is through with.
++    void Collect(const MasterSemaphore& semaphore);
++
++private:
++    static constexpr u32 MaxPasses = 512;
++    /// The game hands its frame over in this many parts.
++    static constexpr u32 PartsPerFrame = 3;
++
++    void Open(vk::CommandBuffer cmdbuf, std::string name);
++
++    const Instance& instance;
++    vk::UniqueQueryPool pool;
++    double period{};
++    u64 valid_bits{};
++    std::vector<std::string> names;
++    std::chrono::steady_clock::time_point last{std::chrono::steady_clock::now()};
++    u64 last_tick{};
++    u32 parts{};
++    bool measuring{};
++    bool waiting{};
++    bool open{};
++};
++
++} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/pipeline_store.cpp b/src/video_core/renderer_vulkan/pipeline_store.cpp
 new file mode 100644
 index 0000000..aaad36c
@@ -10227,7 +10543,7 @@ index afcd3d8..5d692e5 100644
      while (wait() != vk::Result::eSuccess) {
          if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..95e179e 100644
+index 99db695..e3c57ba 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -5,8 +5,14 @@
@@ -10408,18 +10724,20 @@ index 99db695..95e179e 100644
          return;
      }
  
-@@ -335,7 +419,10 @@ void Rasterizer::DispatchDirect() {
+@@ -335,7 +419,12 @@ void Rasterizer::DispatchDirect() {
  
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
 +    COUNT_WORK(Dispatch);
++    scheduler.StartTiming([&] { return fmt::format("compute {:x}", cs.pgm_hash); });
      cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
++    scheduler.StopTiming();
 +    frame_record.AfterDispatch(cs.pgm_hash, "ran");
 +    NoteSmallTargets(false);
  
      ResetBindings();
  }
-@@ -346,8 +433,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -346,8 +435,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -10430,7 +10748,7 @@ index 99db695..95e179e 100644
          return;
      }
  
-@@ -363,6 +452,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -363,6 +454,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
      cmdbuf.dispatchIndirect(buffer->Handle(), base);
@@ -10440,7 +10758,7 @@ index 99db695..95e179e 100644
  
      ResetBindings();
  }
-@@ -378,14 +470,233 @@ void Rasterizer::Finish() {
+@@ -378,14 +472,233 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -10676,7 +10994,7 @@ index 99db695..95e179e 100644
  }
  
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -405,6 +716,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -405,6 +718,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      // Bind resource buffers and textures.
      Shader::Backend::Bindings binding{};
      push_data = MakeUserData(liverpool->regs);
@@ -10684,7 +11002,7 @@ index 99db695..95e179e 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -414,11 +726,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -414,11 +728,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
          stage->PushUd(binding, push_data);
          BindBuffers(*stage, binding, push_data);
          BindTextures(*stage, binding);
@@ -10700,7 +11018,7 @@ index 99db695..95e179e 100644
          Common::RecursiveSharedLock lock{mapped_ranges_mutex};
          for (auto& range : mapped_ranges) {
              buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
-@@ -688,18 +1004,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -688,18 +1006,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
  
  std::unique_ptr<VideoCore::Buffer> Rasterizer::IsolateReadConstGuestBuffer(VAddr addr, u64 size) {
      const u64 alloc_size = std::max<u64>(size, instance.NonCoherentAtomSize());
@@ -10723,7 +11041,7 @@ index 99db695..95e179e 100644
          const VkResult flush_result =
              vmaFlushAllocation(instance.GetAllocator(), isolated->buffer.allocation, 0, flush_size);
          ASSERT_MSG(flush_result == VK_SUCCESS, "vmaFlushAllocation failed: {}",
-@@ -835,8 +1149,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -835,8 +1151,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              // The image is either bound as storage in a separate descriptor or bound as render
              // target in feedback loop. Depth images are excluded because they can't be bound as
              // storage and feedback loop doesn't make sense for them
@@ -10738,7 +11056,7 @@ index 99db695..95e179e 100644
                  image.Transit(instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                                        image.binding.is_target
                                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-@@ -869,6 +1187,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -869,6 +1189,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
          }
      }
  
@@ -10747,7 +11065,7 @@ index 99db695..95e179e 100644
      u32 image_info_idx = first_image_idx;
      u32 image_binding_idx = 0;
      for (u32 array_size : image_descriptor_array_sizes) {
-@@ -908,11 +1228,97 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -908,11 +1230,97 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
      }
  }
  
@@ -10846,7 +11164,7 @@ index 99db695..95e179e 100644
      state.width = instance.GetMaxFramebufferWidth();
      state.height = instance.GetMaxFramebufferHeight();
      state.num_layers = std::numeric_limits<u16>::max();
-@@ -984,21 +1390,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -984,21 +1392,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
  
@@ -10870,7 +11188,7 @@ index 99db695..95e179e 100644
  
          state.width = std::min<u32>(state.width, image.info.size.width);
          state.height = std::min<u32>(state.height, image.info.size.height);
-@@ -1021,14 +1414,31 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1021,14 +1416,31 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
  
          image.usage.depth_target = true;
@@ -10904,7 +11222,7 @@ index 99db695..95e179e 100644
      return state;
  }
  
-@@ -1113,6 +1523,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1113,6 +1525,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
  }
  
  void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -11007,7 +11325,7 @@ index a1dc5fd..8dc0b73 100644
  
  } // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-index 290a78a..b632141 100644
+index 290a78a..41594c5 100644
 --- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
 @@ -5,6 +5,8 @@
@@ -11019,7 +11337,7 @@ index 290a78a..b632141 100644
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_scheduler.h"
  
-@@ -30,12 +32,121 @@ Scheduler::~Scheduler() {
+@@ -30,12 +32,122 @@ Scheduler::~Scheduler() {
  #endif
  }
  
@@ -11136,17 +11454,25 @@ index 290a78a..b632141 100644
 +        COUNT_BREAK(NewScopeReason(render_state, new_state));
 +        is_rendering = false;
 +        current_cmdbuf.endRendering();
++        pass_clock.Stop(current_cmdbuf);
 +    }
      is_rendering = true;
 +    ++last_scope;
      render_state = new_state;
  
      std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
-@@ -82,17 +193,98 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
+@@ -82,15 +194,104 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
          .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
      };
  
 +    COUNT_WORK(Pass);
++    NOTE_TARGETS(render_state.width, render_state.height, render_state.num_color_attachments);
++    pass_clock.Start(current_cmdbuf, [&] {
++        return fmt::format("{}x{}{} {}{}", render_state.width, render_state.height,
++                           render_state.num_layers > 1 ? fmt::format("x{}", render_state.num_layers)
++                                                       : "",
++                           render_state.num_color_attachments, db.has_depth ? "+depth" : "");
++    });
      current_cmdbuf.beginRendering(rendering_info);
 +    // The targets are cleared once, when the scope opens.
 +    render_state = WithoutClears(render_state);
@@ -11180,8 +11506,9 @@ index 290a78a..b632141 100644
 +    COUNT_BREAK(where);
      is_rendering = false;
      current_cmdbuf.endRendering();
- }
- 
++    pass_clock.Stop(current_cmdbuf);
++}
++
 +GpuClock::GpuClock(const Instance& instance_) : instance{instance_} {
 +    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
 +    const u32 bits = families[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
@@ -11237,27 +11564,28 @@ index 290a78a..b632141 100644
 +        }
 +        last_end = std::max(end, last_end);
 +    }
-+}
-+
+ }
+ 
  void Scheduler::Flush(SubmitInfo& info) {
-     // When flushing, we only send data to the driver; no waiting is necessary.
-     SubmitExecution(info);
-@@ -141,6 +333,9 @@ void Scheduler::AllocateWorkerCommandBuffers() {
+@@ -141,6 +342,10 @@ void Scheduler::AllocateWorkerCommandBuffers() {
  
      // Invalidate dynamic state so it gets applied to the new command buffer.
      dynamic_state.Invalidate();
 +#ifdef ENABLE_CATONIX_ANDROID
 +    gpu_clock.Start(current_cmdbuf);
++    pass_clock.StartCommands(current_cmdbuf);
 +#endif
  
  #if TRACY_GPU_ENABLED
      auto* profiler_ctx = instance.GetProfilerContext();
-@@ -168,7 +363,27 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -168,7 +373,29 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
  #endif
  
      EndRendering();
 +#ifdef ENABLE_CATONIX_ANDROID
 +    COUNT_WORK(Submit);
++    pass_clock.EndCommands(current_cmdbuf, signal_value);
++    pass_clock.Collect(master_semaphore);
 +    gpu_clock.Stop(current_cmdbuf, signal_value);
 +    gpu_clock.Collect(master_semaphore);
 +#endif
@@ -11280,7 +11608,7 @@ index 290a78a..b632141 100644
  
      const vk::Semaphore timeline = master_semaphore.Handle();
      info.AddSignal(timeline, signal_value);
-@@ -190,8 +405,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -190,8 +417,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
          .waitSemaphoreCount = info.num_wait_semas,
          .pWaitSemaphores = info.wait_semas.data(),
          .pWaitDstStageMask = wait_stage_masks.data(),
@@ -11291,7 +11619,7 @@ index 290a78a..b632141 100644
          .signalSemaphoreCount = info.num_signal_semas,
          .pSignalSemaphores = info.signal_semas.data(),
      };
-@@ -200,6 +415,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -200,6 +427,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
      auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
      ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
  
@@ -11300,10 +11628,10 @@ index 290a78a..b632141 100644
  
      // Apply pending operations
 diff --git a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
-index f381ca4..fe5aab9 100644
+index f381ca4..c7b8e63 100644
 --- a/src/video_core/renderer_vulkan/vk_scheduler.h
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.h
-@@ -5,6 +5,7 @@
+@@ -5,12 +5,14 @@
  
  #include <condition_variable>
  #include <mutex>
@@ -11311,7 +11639,14 @@ index f381ca4..fe5aab9 100644
  #include <thread>
  #include <queue>
  
-@@ -345,6 +346,31 @@ struct DynamicState {
+ #include "common/unique_function.h"
+ #include "video_core/amdgpu/regs_color.h"
+ #include "video_core/amdgpu/regs_primitive.h"
++#include "video_core/renderer_vulkan/pass_clock.h"
+ #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+ #include "video_core/renderer_vulkan/vk_resource_pool.h"
+ 
+@@ -345,6 +347,31 @@ struct DynamicState {
      }
  };
  
@@ -11343,9 +11678,19 @@ index f381ca4..fe5aab9 100644
  class Scheduler {
  public:
      explicit Scheduler(const Instance& instance);
-@@ -371,7 +397,22 @@ public:
+@@ -370,8 +397,32 @@ public:
+     /// Starts a new rendering scope with provided state.
      void BeginRendering(const RenderState& new_state);
  
++    /// Lets the pass clock take the time of work outside of rendering scopes.
++    template <typename Name>
++    void StartTiming(Name&& name) {
++        pass_clock.Start(current_cmdbuf, name);
++    }
++    void StopTiming() {
++        pass_clock.Stop(current_cmdbuf);
++    }
++
      /// Ends current rendering scope.
 -    void EndRendering();
 +    void EndRendering(std::source_location where = std::source_location::current());
@@ -11367,7 +11712,7 @@ index f381ca4..fe5aab9 100644
  
      /// Returns the current render state.
      const RenderState& GetRenderState() const {
-@@ -438,6 +479,7 @@ private:
+@@ -438,6 +489,7 @@ private:
      CommandPool command_pool;
      DynamicState dynamic_state;
      vk::CommandBuffer current_cmdbuf;
@@ -11375,7 +11720,7 @@ index f381ca4..fe5aab9 100644
      std::condition_variable_any event_cv;
      struct PendingOp {
          Common::UniqueFunction<void> callback;
-@@ -449,8 +491,15 @@ private:
+@@ -449,8 +501,16 @@ private:
      std::condition_variable_any priority_pending_ops_cv;
      std::jthread priority_pending_ops_thread;
      RenderState render_state;
@@ -11387,6 +11732,7 @@ index f381ca4..fe5aab9 100644
      tracy::VkCtxScope* profiler_scope{};
 +#ifdef ENABLE_CATONIX_ANDROID
 +    GpuClock gpu_clock{instance};
++    PassClock pass_clock{instance};
 +#endif
  };
  

@@ -67,6 +67,20 @@ static int file_is_right(unsigned char* room) {
     return ok;
 }
 
+// The launcher's settings for the game stand where the game looks for them, and can't be changed.
+static u64 settings_work(unsigned char* room) {
+    static const char name[] = "/app0/tekkengame/saved/config/ps4/engine.ini";
+    static const char start[] = "[SystemSettings]\nr.ScreenPercentage=";
+    const int file = imports.open(name, 0, 0);
+    if (file < 0) return 1;
+    if (imports.read(file, room, sizeof(start) - 1) != sizeof(start) - 1) return 2;
+    imports.close(file);
+    for (u32 i = 0; i < sizeof(start) - 1; ++i) if (room[i] != start[i]) return 3;
+    if (imports.open(name, 0x601, 0777) >= 0) return 4; // write, create, empty
+    if (imports.open("/app0/tekkengame/saved/config/ps4/game.ini", 0, 0) >= 0) return 5;
+    return 9;
+}
+
 enum { THREADS = 6, FILLS = 200 };
 
 static void* worker(void* ran) {
@@ -199,6 +213,7 @@ static void load(void* room) {
 
     say('f', fibers_work(room)); // 9 when all of it works, else the step that didn't
     say('a', sound_works(room));
+    say('c', settings_work(room));
 
     // Fills of the GPU's small own memory: no picture, but each one records barriers and a copy.
     u32* const list = (u32*)room + 0x4000;

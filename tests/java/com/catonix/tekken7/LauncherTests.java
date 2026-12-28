@@ -91,6 +91,23 @@ public final class LauncherTests {
         check("memory kill is named", true, RunReport.describe("stage=STARTING\nstage=RUNNING\nstage=FIRST_FRAME\n", 3).contains("memory"));
         check("no false success", true, RunReport.describe("stage=STARTING\n", 5).startsWith("The core stopped before"));
         check("driver failure", true, RunReport.describe("stage=STARTING\nerror=DRIVER_LOAD_FAILED detail=x.so\n", 5).contains("driver didn't load"));
+
+        check("the game keeps its own settings", "", GameSettings.text(0));
+        for (int level = 1; level < GameSettings.LEVELS.length; level++) {
+            String text = GameSettings.text(level);
+            check("settings " + level + " are for both sections", true, text.startsWith("[SystemSettings]\nr.ScreenPercentage=")
+                    && text.contains("\n\n[ConsoleVariables]\nr.ScreenPercentage="));
+            check("settings " + level + " have only plain lines", true,
+                    text.lines().allMatch(l -> l.matches("|\\[[A-Za-z]+\\]|r(\\.[A-Za-z]+)+=\\d+")));
+        }
+        check("settings are left out after a run without a picture", true,
+                GameSettings.stoppedLastRun("stage=STARTING\nstage=RUNNING\nstage=SETTINGS_READ\n"));
+        check("settings stay after a run with a picture", false,
+                GameSettings.stoppedLastRun("stage=RUNNING\nstage=SETTINGS_READ\nstage=FIRST_FRAME\nerror=CRASH\n"));
+        check("settings stay when the game never read them", false, GameSettings.stoppedLastRun("stage=RUNNING\n"));
+
+        converter(new File(args[1]), new File(args[2]), new File(game, "eboot.bin"));
+
         System.out.println(failed == 0 ? "ALL PASS" : failed + " FAILED");
         if (failed != 0) System.exit(1);
     }
@@ -132,6 +149,53 @@ public final class LauncherTests {
         public java.io.InputStream open(String path) throws IOException {
             if (broken) throw new IOException();
             return new java.io.ByteArrayInputStream(files.get(path));
+        }
+    }
+
+    /** The real converter program, on a simulated phone processor. */
+    private static void converter(File program, File pack, File eboot) throws IOException {
+        File folder = Files.createTempDirectory("convert").toFile(), start = new File(folder, "start");
+        Files.writeString(start.toPath(), "#!/bin/sh\nexec qemu-aarch64-static -cpu cortex-a710 " + program + " \"$@\"\n");
+        check("the converter can start", true, start.setExecutable(true));
+        check("own test programs", "own test programs on this processor: 699 of 699 right",
+                new NativeConverter(start).check(pack, folder).lines().findFirst().orElse(""));
+        File out = new File(folder, "a.native"), piped = new File(folder, "b.native");
+        int[] last = {-1};
+        String report = new NativeConverter(start).convert(eboot, out, n -> last[0] = n);
+        check("a program with a path is converted", true, report.contains("\nfunctions ") && out.length() > 0);
+        check("progress ends at the end", 1000, last[0]);
+        try (java.io.InputStream in = Files.newInputStream(eboot.toPath())) {
+            new NativeConverter(start).convert(in, piped, n -> {});
+        }
+        check("a program from a stream gives the same", -1L, Files.mismatch(out.toPath(), piped.toPath()));
+        check("a file that is no program", "this is not a PS4 program", failure(new NativeConverter(start), pack, piped));
+        check("a missing file", "the game's program can't be opened",
+                failure(new NativeConverter(start), new File(folder, "none"), piped));
+        NativeConverter stopped = new NativeConverter(start);
+        stopped.stop();
+        check("stopped before the start", "stopped", failure(stopped, eboot, piped));
+        File sleeper = new File(folder, "sleeper");
+        Files.writeString(sleeper.toPath(), "#!/bin/sh\necho progress 5\nexec sleep 60\n");
+        check("the sleeper can start", true, sleeper.setExecutable(true));
+        NativeConverter slow = new NativeConverter(sleeper);
+        String why = null;
+        try {
+            slow.convert(eboot, piped, n -> slow.stop());
+        } catch (IOException e) {
+            why = e.getMessage();
+        }
+        check("stopped while it works", "stopped", why);
+        try (java.util.stream.Stream<Path> files = Files.list(folder.toPath())) {
+            check("nothing half done stays", 4L, files.count());
+        }
+    }
+
+    private static String failure(NativeConverter converter, File in, File out) {
+        try {
+            converter.convert(in, out, n -> {});
+            return null;
+        } catch (IOException e) {
+            return e.getMessage();
         }
     }
 

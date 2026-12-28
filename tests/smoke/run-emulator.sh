@@ -100,6 +100,9 @@ echo "test program: $(grep -ahoE "say_[a-z]_[0-9]+" -r out/log | sort -u | tr '\
 said() { if grep -aq "say_$1" -r out/log; then echo "CHECK PASS $2"; else echo "CHECK FAIL $2"; FAILED=1; fi; }
 said f_000009 "fibers"
 said a_000009 "sound set-up"
+said c_000009 "settings file"
+if grep -q "stage=SETTINGS_READ" out/status.txt; then echo "CHECK PASS settings are noted"; else echo "CHECK FAIL settings are noted"; FAILED=1; fi
+grep -ahE "CATONIX_SETTINGS|CATONIX_GPU_TIME" -r out/log | tail -4 | cut -c1-300
 # The report comes after 25 s without a picture. A fast machine is through before that.
 at() { grep -a "CATONIX : stage=$1" out/logcat.txt | head -1 | awk '{print $2}' | awk -F: '{print int($1 * 3600 + $2 * 60 + $3)}'; }
 WAITED=$(( $(at FIRST_FRAME) + 0 - $(at STARTING) ))
@@ -111,6 +114,12 @@ grep -ah "CATONIX_REPEATED_FAULT" -r out/run | head -4
 grep -ah "CATONIX_GUEST_START" -r out/run | head -5
 if [ -n "${SHORT:-}" ]; then echo "SHORT CHECK: the drives and the crash report were not tried"; exit ${FAILED:-0}; fi
 source tests/smoke/drives.sh
+
+echo "== converter"
+fresh; tap_like "Convert PS4 code"; sleep 15; dump; shot 15-converter
+adb shell "cat $D/files/native/report.txt" | tr -d '\r' | tee out/native.txt | head -20
+if grep -q "^functions .* whole" out/native.txt && grep -q 'text="Close"' out/ui.xml; then echo "CHECK PASS converter"; else echo "CHECK FAIL converter"; FAILED=1; fi
+adb shell input keyevent BACK; sleep 2
 
 echo "== crash report"
 fresh; play; sleep 30

@@ -88,6 +88,7 @@ public final class GameActivity extends SDLActivity {
         env("CATONIX_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir);
         env("BACHATA_CRASH_REGISTERS", "1");
         env("CATONIX_CAREFUL_DRAWING", prefs.carefulDrawing() ? "1" : "0");
+        env("CATONIX_GAME_SETTINGS", Prefs.settingsDir(this).getPath());
         env("CATONIX_FEX_TSO", prefs.fastCpu() ? "0" : "1");
         env("CATONIX_GAME_SOURCE", String.valueOf(getIntent().getStringExtra(EXTRA_SOURCE)));
         env("CATONIX_GAME_ROOT", String.valueOf(getIntent().getStringExtra(EXTRA_ROOT)));

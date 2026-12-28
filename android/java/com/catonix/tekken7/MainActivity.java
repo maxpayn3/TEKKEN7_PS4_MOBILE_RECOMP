@@ -102,6 +102,10 @@ public final class MainActivity extends Activity {
         driverBox = new Spinner(this);
         graphics.addView(driverBox);
         graphics.addView(button("Add driver zip", false, v -> pickDriver()));
+        graphics.addView(text("3D picture (smaller is faster)", 13, SOFT));
+        Spinner picture = new Spinner(this);
+        fill(picture, java.util.Arrays.asList(GameSettings.LEVELS), prefs.picture(), prefs::picture);
+        graphics.addView(picture);
         graphics.addView(text("Resolution the game is told to use", 13, SOFT));
         Spinner res = new Spinner(this);
         fill(res, java.util.Arrays.asList(Prefs.RESOLUTIONS), prefs.resolution(), prefs::resolution);
@@ -121,6 +125,11 @@ public final class MainActivity extends Activity {
 
         play = button("PLAY", true, v -> start());
         page.addView(play);
+
+        LinearLayout nativeCode = card(page, "Native code (first test)");
+        nativeCode.addView(text("Converts your game's PS4 code into code for this phone's processor, once, and keeps it "
+                + "in this app. The game doesn't use it yet.", 13, SOFT));
+        nativeCode.addView(button("Convert PS4 code", false, v -> convert()));
 
         LinearLayout last = card(page, "Last run");
         lastRun = text("", 14, Color.WHITE);
@@ -259,6 +268,7 @@ public final class MainActivity extends Activity {
             if (from != null) refresh();
             return;
         }
+        String before = lastStatus();
         File run = Prefs.runDir(this);
         DriverStore.delete(run);
         if (!run.mkdirs()) {
@@ -267,6 +277,7 @@ public final class MainActivity extends Activity {
         }
         try {
             prefs.writeCoreConfig();
+            prefs.writeGameSettings(before);
         } catch (IOException e) {
             toast("Settings could not be saved: " + e.getMessage());
             return;
@@ -302,15 +313,28 @@ public final class MainActivity extends Activity {
         }, "read drive").start();
     }
 
-    /** What really happened, from the core's own status lines and Android's record of the process. */
-    private String describeLastRun() {
-        String status = "";
+    private void convert() {
+        if (starting) return;
+        if (source == null || !source.check.canStart()) {
+            toast(source == null ? "Pick your game folder first." : source.check.describe());
+            return;
+        }
+        startActivity(new Intent(this, ConvertActivity.class));
+    }
+
+    private String lastStatus() {
         File f = Prefs.statusFile(this);
         try {
-            if (f.isFile()) status = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            return f.isFile() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : "";
         } catch (IOException e) {
-            status = "";
+            return "";
         }
+    }
+
+    /** What really happened, from the core's own status lines and Android's record of the process. */
+    private String describeLastRun() {
+        File f = Prefs.statusFile(this);
+        String status = lastStatus();
         if (status.isEmpty()) return "No run yet.";
         ApplicationExitInfo exit = LogExport.lastGameExit(this);
         if (exit != null && exit.getTimestamp() < f.lastModified() - 1000) exit = null;

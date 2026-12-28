@@ -28,6 +28,8 @@ find "$W/classes" -name '*.class' > "$W/classlist"
 "$BUILD_TOOLS/d8" --release --min-api 31 --lib "$ANDROID_JAR" --output "$W/dex" @"$W/classlist"
 
 cp "$LIBS"/lib{main,SDL3,adrenotools,hook_impl,main_hook,file_redirect_hook,gsl_alloc_hook}.so "$W/apk/lib/arm64-v8a/"
+# ps4recomp is a program of its own that the launcher starts. See port/prebuilt/README.md.
+cp "$HERE/../port/prebuilt/arm64-v8a/libps4convert.so" "$W/apk/lib/arm64-v8a/"
 cp "$W/dex/classes.dex" "$W/apk/"
 (cd "$W/apk" && zip -q -r "$W/base.apk" classes.dex lib)
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$W/base.apk" "$W/aligned.apk"

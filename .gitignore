@@ -6,3 +6,5 @@
 *.mp4
 *.bk2
 /build/
+# The converter's source stays out of this repository; see port/prebuilt/README.md
+/port/ps4recomp/

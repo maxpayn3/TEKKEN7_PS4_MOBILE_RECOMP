@@ -42,6 +42,26 @@ final class Prefs {
     /** Leaves out the shortcuts that make drawing faster. */
     boolean carefulDrawing() { return p.getBoolean("careful_drawing", false); }
     void carefulDrawing(boolean v) { p.edit().putBoolean("careful_drawing", v).apply(); }
+    /** Which of GameSettings.LEVELS the player wants. */
+    int picture() { return Math.min(p.getInt("picture", GameSettings.DEFAULT_LEVEL), GameSettings.LEVELS.length - 1); }
+    void picture(int v) { p.edit().putInt("picture", v).apply(); }
+    /** What the last start really used, for the log. */
+    String pictureNote() { return p.getString("picture_note", ""); }
+
+    /**
+     * Writes the game's settings file for the next start. Leaves it out once when the last run read
+     * it and showed no picture, so that a bad setting can't lock the player out.
+     */
+    void writeGameSettings(String lastStatus) throws IOException {
+        boolean leaveOut = GameSettings.stoppedLastRun(lastStatus);
+        String text = leaveOut ? "" : GameSettings.text(picture());
+        File file = new File(settingsDir(context), "engine.ini");
+        Files.createDirectories(settingsDir(context).toPath());
+        Files.write(file.toPath(), text.getBytes(StandardCharsets.UTF_8));
+        p.edit().putString("picture_note", GameSettings.LEVELS[picture()]
+                + (leaveOut ? ", left out: the run before showed no picture" : "")).apply();
+    }
+
     boolean fps() { return p.getBoolean("fps", true); }
     void fps(boolean v) { p.edit().putBoolean("fps", v).apply(); }
     boolean touch() { return p.getBoolean("touch", true); }
@@ -50,6 +70,7 @@ final class Prefs {
     /** XDG_DATA_HOME of the core; it keeps its own files in shadPS4 below it. */
     static File dataHome(Context c) { return new File(c.getFilesDir(), "core"); }
     static File coreDir(Context c) { return new File(dataHome(c), "shadPS4"); }
+    static File settingsDir(Context c) { return new File(c.getFilesDir(), "settings"); }
     static File runDir(Context c) { return new File(c.getFilesDir(), "run"); }
     static File mirrorDir(Context c) { return new File(c.getFilesDir(), "drive/game"); }
     static File mirrorIndex(Context c) { return new File(c.getFilesDir(), "drive/index.txt"); }

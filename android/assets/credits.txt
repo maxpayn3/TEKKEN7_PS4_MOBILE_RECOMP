@@ -13,7 +13,10 @@ The PS4 game code is translated while you play. These open source projects do th
 - libadrenotools and linkernsbypass, by Billy Laws (BSD-2-Clause): loads your own graphics driver
 - SDL 3 (zlib), FFmpeg (LGPL-2.1-or-later), Fraunhofer FDK AAC Codec Library for Android (its own licence), OpenAL Soft (LGPL-2.0-or-later), Dear ImGui (MIT), Vulkan Memory Allocator (MIT), sirit (BSD-3-Clause), glslang (BSD and others), LibreSSL, Boost (BSL-1.0), fmt (MIT), spdlog (MIT), FreeType, libpng, zlib-ng, Zydis (MIT), xxHash (BSD-2-Clause), Tracy (BSD-3-Clause), LibAtrac9 and more. Every licence text comes with the source code.
 
+A PROGRAM OF ITS OWN
+- ps4recomp, by CATONIX: turns the PS4 code of your own game into code for your phone. It is a separate program that comes with this app. The app starts it with a file and gets a file back; the two share no code. It is not part of shadPS4 and not under the licence below.
+
 YOUR RIGHTS
-The app as a whole is under the GNU General Public License, version 2. You may use, study, share and change it. There is NO WARRANTY.
+The app itself, without ps4recomp, is under the GNU General Public License, version 2. You may use, study, share and change it. There is NO WARRANTY.
 
 Whoever gives you this app must also give you its complete source code, or a written offer for it. Ask the person you got it from. For CATONIX builds, ask CATONIX.
