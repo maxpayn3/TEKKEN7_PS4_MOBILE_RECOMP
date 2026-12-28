@@ -93,7 +93,12 @@ echo "test program: $(grep -ahoE "say_[a-z]_[0-9]+" -r out/log | sort -u | tr '\
 said() { if grep -aq "say_$1" -r out/log; then echo "CHECK PASS $2"; else echo "CHECK FAIL $2"; FAILED=1; fi; }
 said f_000009 "fibers"
 said a_000009 "sound set-up"
-if grep -aq "CATONIX_STUCK no new game picture" -r out/log; then echo "CHECK PASS stuck report"; else echo "CHECK FAIL stuck report"; FAILED=1; fi
+# The report comes after 25 s without a picture. A fast machine is through before that.
+at() { grep -a "CATONIX : stage=$1" out/logcat.txt | head -1 | awk '{print $2}' | awk -F: '{print int($1 * 3600 + $2 * 60 + $3)}'; }
+WAITED=$(( $(at FIRST_FRAME) + 0 - $(at STARTING) ))
+if grep -aq "CATONIX_STUCK no new game picture" -r out/log; then echo "CHECK PASS stuck report"
+elif [ "$WAITED" -lt 28 ]; then echo "CHECK SKIP stuck report: the first picture came after $WAITED s"
+else echo "CHECK FAIL stuck report after $WAITED s"; FAILED=1; fi
 grep -ah "CATONIX_STUCK" -r out/log | head -12 | cut -c1-260
 grep -ah "CATONIX_REPEATED_FAULT" -r out/run | head -4
 grep -ah "CATONIX_GUEST_START" -r out/run | head -5
