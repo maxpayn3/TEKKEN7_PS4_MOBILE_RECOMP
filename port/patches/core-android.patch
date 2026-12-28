@@ -3236,6 +3236,42 @@ index 74526c6..06d5756 100644
      void SetIcon(const std::filesystem::path& path);
  
      void WaitEvent();
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp
+index 48aa9f8..f13ed55 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp
+@@ -335,4 +335,19 @@ std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type, const FragmentRuntim
+     return ctx.Assemble();
+ }
+ 
++std::vector<u32> EmitEmptyFragmentShader() {
++    Sirit::Module ctx{SPIRV_VERSION_1_5};
++    ctx.AddCapability(spv::Capability::Shader);
++    ctx.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
++    const Id void_id{ctx.TypeVoid()};
++    const Id main{
++        ctx.OpFunction(void_id, spv::FunctionControlMask::MaskNone, ctx.TypeFunction(void_id))};
++    ctx.AddExecutionMode(main, spv::ExecutionMode::OriginUpperLeft);
++    ctx.AddEntryPoint(spv::ExecutionModel::Fragment, main, "main");
++    ctx.AddLabel(ctx.OpLabel());
++    ctx.OpReturn();
++    ctx.OpFunctionEnd();
++    return ctx.Assemble();
++}
++
+ } // namespace Shader::Backend::SPIRV
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.h b/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.h
+index c6c970e..e4bb40f 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.h
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.h
+@@ -21,4 +21,7 @@ enum class AuxShaderType : u32 {
+ [[nodiscard]] std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type,
+                                                       const FragmentRuntimeInfo& fs_info);
+ 
++/// A fragment shader that does nothing, for drivers that refuse a pipeline without one.
++[[nodiscard]] std::vector<u32> EmitEmptyFragmentShader();
++
+ } // namespace Shader::Backend::SPIRV
 diff --git a/src/video_core/amdgpu/liverpool.cpp b/src/video_core/amdgpu/liverpool.cpp
 index 6aeedcf..13eabcc 100644
 --- a/src/video_core/amdgpu/liverpool.cpp
@@ -3519,6 +3555,91 @@ index a6cbdc1..e20e93c 100644
                  });
      ASSERT(cs_rcas_module);
      SetObjectName(device, cs_rcas_module, "fsr.comp [RCAS]");
+diff --git a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+index ba0a3af..d403cf0 100644
+--- a/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <stdexcept>
+ #include <boost/container/small_vector.hpp>
+ 
+ #include "shader_recompiler/info.h"
+@@ -109,8 +110,10 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+     };
+     auto [pipeline_result, pipe] =
+         instance.GetDevice().createComputePipelineUnique(pipeline_cache, compute_pipeline_ci);
+-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",
+-               vk::to_string(pipeline_result));
++    if (pipeline_result != vk::Result::eSuccess) {
++        // The cache catches this and leaves out the dispatches that need this pipeline.
++        throw std::runtime_error("the driver refused it: " + vk::to_string(pipeline_result));
++    }
+     pipeline = std::move(pipe);
+     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+ }
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 3721e5d..56cc6b2 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <stdexcept>
+ #include <utility>
+ #include <boost/container/small_vector.hpp>
+ 
+@@ -370,11 +371,42 @@ GraphicsPipeline::GraphicsPipeline(
+         .layout = *pipeline_layout,
+     };
+ 
+-    auto [pipeline_result, pipe] =
+-        device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+-    ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
+-               vk::to_string(pipeline_result));
+-    pipeline = std::move(pipe);
++    auto created = device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
++    if (created.result != vk::Result::eSuccess) {
++        // A driver may refuse a single pipeline. Say what it was, then try what can't change the
++        // picture: without the driver's cache, and with a fragment shader that does nothing.
++        const bool has_fs = infos[u32(Shader::LogicalStage::Fragment)] != nullptr;
++        LOG_ERROR(Render_Vulkan,
++                  "CATONIX_REFUSED {} pipeline {}: primitive {}, stages {}, fragment shader {}, "
++                  "z format {}, stencil format {}, color targets {}, samples {}/{}, polygon mode "
++                  "{}, clip space {}, depth clamp {}, depth clip {}, sample shading {}",
++                  vk::to_string(created.result), debug_str, u32(key.prim_type),
++                  shader_stages.size(), has_fs, u32(key.z_format), u32(key.stencil_format),
++                  u32(key.num_color_attachments), u32(key.num_samples), u32(key.depth_samples),
++                  u32(key.polygon_mode), u32(key.clip_space), bool(key.depth_clamp_enable),
++                  bool(key.depth_clip_enable), bool(sdata.multisampling.sampleShadingEnable));
++        created = device.createGraphicsPipelineUnique(VK_NULL_HANDLE, pipeline_info);
++        LOG_ERROR(Render_Vulkan, "CATONIX_REFUSED again without the driver's cache: {}",
++                  vk::to_string(created.result));
++        if (created.result != vk::Result::eSuccess && !has_fs) {
++            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
++                .stage = vk::ShaderStageFlagBits::eFragment,
++                .module = CompileSPV(Shader::Backend::SPIRV::EmitEmptyFragmentShader(), device),
++                .pName = "main",
++            });
++            auto with_fs = pipeline_info;
++            with_fs.stageCount = static_cast<u32>(shader_stages.size());
++            with_fs.pStages = shader_stages.data();
++            created = device.createGraphicsPipelineUnique(VK_NULL_HANDLE, with_fs);
++            LOG_ERROR(Render_Vulkan, "CATONIX_REFUSED again with an empty fragment shader: {}",
++                      vk::to_string(created.result));
++        }
++        if (created.result != vk::Result::eSuccess) {
++            // The cache catches this and leaves out the draws that need this pipeline.
++            throw std::runtime_error("the driver refused it: " + vk::to_string(created.result));
++        }
++    }
++    pipeline = std::move(created.value);
+     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+ }
+ 
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
 index a097766..8592f15 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
@@ -3607,6 +3728,41 @@ index a097766..8592f15 100644
      // Leave at least 8 GB for the system on integrated GPUs.
      const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
      total_memory_budget =
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index b0ce8a3..25c4a80 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -390,9 +390,15 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
+         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+ 
+         ComputePipeline::SerializationSupport sdata{};
+-        it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+-                                                       *pipeline_cache, compute_key, *infos[0],
+-                                                       modules[0], sdata, false);
++        try {
++            it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
++                                                           *pipeline_cache, compute_key, *infos[0],
++                                                           modules[0], sdata, false);
++        } catch (const std::exception& ex) {
++            LOG_ERROR(Render_Vulkan, "CATONIX_REFUSED compute pipeline {:#x}: {}", pipeline_hash,
++                      ex.what());
++            return nullptr;
++        }
+         RegisterPipelineData(compute_key, sdata);
+         ++num_new_pipelines;
+ 
+@@ -541,6 +547,11 @@ bool PipelineCache::RefreshGraphicsStages() {
+     }
+ 
+     const auto* fs_info = infos[static_cast<u32>(LogicalStage::Fragment)];
++    if (!fs_info) {
++        // Without a fragment shader, what the previous draw left here must not decide which
++        // parameters the generated rect and quad shaders expect from the vertex shader.
++        runtime_infos[static_cast<u32>(LogicalStage::Fragment)].Initialize(Stage::Fragment);
++    }
+     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
+     key.num_color_attachments = std::bit_width(key.mrt_mask);
+ 
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 index ebfbe61..4564d0e 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp

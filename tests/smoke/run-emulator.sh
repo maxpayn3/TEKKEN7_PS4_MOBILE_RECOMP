@@ -102,6 +102,7 @@ else echo "CHECK FAIL stuck report after $WAITED s"; FAILED=1; fi
 grep -ah "CATONIX_STUCK" -r out/log | head -12 | cut -c1-260
 grep -ah "CATONIX_REPEATED_FAULT" -r out/run | head -4
 grep -ah "CATONIX_GUEST_START" -r out/run | head -5
+if [ -n "${SHORT:-}" ]; then echo "SHORT CHECK: the drives and the crash report were not tried"; exit ${FAILED:-0}; fi
 source tests/smoke/drives.sh
 
 echo "== crash report"

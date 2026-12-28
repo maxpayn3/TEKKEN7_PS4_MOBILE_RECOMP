@@ -116,6 +116,8 @@ jobs:
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
       - name: Emulator
         run: tests/smoke/run-emulator.sh
+        env: # a commit message with [short] leaves out the drives and the crash report
+          SHORT: ${{ contains(github.event.head_commit.message, '[short]') && '1' || '' }}
       - if: always()
         name: Results
         run: tests/smoke/print-results.sh
