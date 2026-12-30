@@ -128,7 +128,7 @@ final class LogExport {
                 + "\nandroid: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
                 + "\nram: " + (m.totalMem >> 20) + " MB, free now " + (m.availMem >> 20) + " MB"
                 + "\ndriver: " + (p.driver().isEmpty() ? "phone's own" : p.driver())
-                + "\nresolution: " + Prefs.RESOLUTIONS[p.resolution()]
+                + "\npicture size: " + Prefs.SIZES[p.size()]
                 + "\n3d picture: " + p.pictureNote()
                 + "\ngame folder: " + (p.sourceNote().isEmpty() ? "not picked" : p.sourceNote())
                 + "\nfast cpu: " + p.fastCpu() + "\n";

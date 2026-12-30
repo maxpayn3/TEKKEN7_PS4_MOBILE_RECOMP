@@ -106,10 +106,10 @@ public final class MainActivity extends Activity {
         Spinner picture = new Spinner(this);
         fill(picture, java.util.Arrays.asList(GameSettings.LEVELS), prefs.picture(), prefs::picture);
         graphics.addView(picture);
-        graphics.addView(text("Resolution the game is told to use", 13, SOFT));
-        Spinner res = new Spinner(this);
-        fill(res, java.util.Arrays.asList(Prefs.RESOLUTIONS), prefs.resolution(), prefs::resolution);
-        graphics.addView(res);
+        graphics.addView(text("Picture size", 13, SOFT));
+        Spinner size = new Spinner(this);
+        fill(size, java.util.Arrays.asList(Prefs.SIZES), prefs.size(), prefs::size);
+        graphics.addView(size);
 
         LinearLayout test = card(page, "Test settings");
         test.addView(toggle("Show FPS", prefs.fps(), prefs::fps));

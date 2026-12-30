@@ -12,8 +12,10 @@ import org.json.JSONObject;
 
 /** What the player chose, and how it reaches the PS4 core. */
 final class Prefs {
-    static final String[] RESOLUTIONS = {"960x540", "1280x720", "1600x900", "1920x1080"};
-    static final int DEFAULT_RESOLUTION = 1;
+    /** The size that the 3D picture is drawn at. Text and bars always have the full one. */
+    static final String[] SIZES = {"1080p (original)", "900p (faster, sharpened)", "720p (fastest, a bit softer)"};
+    /** Tekken 7 draws its 3D picture 864 lines high and stretches it itself, so the others are as much smaller. */
+    private static final String[] SCENE_LINES = {"0", "720", "576"};
 
     private final SharedPreferences p;
     private final Context context;
@@ -35,8 +37,9 @@ final class Prefs {
     void sourceNote(String v) { p.edit().putString("source_note", v).apply(); }
     String driver() { return p.getString("driver", ""); }
     void driver(String v) { p.edit().putString("driver", v).apply(); }
-    int resolution() { return Math.min(p.getInt("resolution", DEFAULT_RESOLUTION), RESOLUTIONS.length - 1); }
-    void resolution(int v) { p.edit().putInt("resolution", v).apply(); }
+    int size() { return Math.min(p.getInt("picture_size", 0), SIZES.length - 1); }
+    void size(int v) { p.edit().putInt("picture_size", v).apply(); }
+    String sceneLines() { return SCENE_LINES[size()]; }
     boolean fastCpu() { return p.getBoolean("fast_cpu", false); }
     void fastCpu(boolean v) { p.edit().putBoolean("fast_cpu", v).apply(); }
     /** Plays with the code that ConvertActivity made. */
@@ -93,11 +96,10 @@ final class Prefs {
                 root = new JSONObject();
             }
         }
-        String[] size = RESOLUTIONS[resolution()].split("x");
         try {
             JSONObject gpu = section(root, "GPU");
-            gpu.put("internal_screen_width", Integer.parseInt(size[0]));
-            gpu.put("internal_screen_height", Integer.parseInt(size[1]));
+            gpu.put("internal_screen_width", 1280);
+            gpu.put("internal_screen_height", 720);
             gpu.put("present_mode", "Mailbox");
             JSONObject general = section(root, "General");
             general.put("show_fps_counter", fps());
