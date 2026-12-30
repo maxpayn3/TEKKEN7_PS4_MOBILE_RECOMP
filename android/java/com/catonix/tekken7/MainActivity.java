@@ -382,21 +382,28 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean isAsking;
+
     /** Asks once after a crash. Nothing leaves the phone unless the player picks where it goes. */
     private void offerReport() {
         File f = Prefs.statusFile(this);
         String status = lastStatus();
-        if (status.isEmpty() || prefs.askedAbout() == f.lastModified()) return;
+        long run = f.lastModified();
+        if (isAsking || status.isEmpty() || prefs.askedAbout() == run) return;
         ApplicationExitInfo exit = LogExport.lastGameExit(this);
-        if (exit != null && exit.getTimestamp() < f.lastModified() - 1000) exit = null;
+        if (exit != null && exit.getTimestamp() < run - 1000) exit = null;
         if (!RunReport.crashed(status, exit == null ? -1 : exit.getReason())) return;
-        prefs.askedAbout(f.lastModified());
+        isAsking = true;
         new AlertDialog.Builder(this)
                 .setTitle("The game crashed")
                 .setMessage("Do you want to send a report? It holds the log of this run, your phone's model, the app's "
                         + "version and your settings. It holds no game files and no personal files.")
                 .setPositiveButton("Send a report", (d, w) -> sendReport())
                 .setNegativeButton("Not now", null)
+                .setOnDismissListener(d -> {
+                    isAsking = false;
+                    prefs.askedAbout(run);
+                })
                 .show();
     }
 
