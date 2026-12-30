@@ -137,27 +137,37 @@ int main(int, char** argv) {
     Vulkan::ChooseDropForm(instance, scheduler);
     const bool drops = Platform::Catonix::DropFormSwitch() == Platform::Catonix::DropForm::OwnDepth;
 
-    // The pipeline file: made, read back, and a broken one left alone.
-    const std::filesystem::path file = std::filesystem::path{argv[1]} / "pipelines.bin";
+    // The pipeline file: made, read back, kept through starts that end early, and a broken one
+    // left alone.
+    const std::filesystem::path dir = std::filesystem::path{argv[1]} / "kept";
+    std::filesystem::create_directories(dir);
+    const auto name = dir / "pipelines.bin";
     const auto save = [&] {
-        Vulkan::PipelineStore store{instance, file};
+        Vulkan::PipelineStore store{instance, name};
         store.NoteNew();
         std::this_thread::sleep_for(std::chrono::milliseconds{8100});
         store.SaveWhenQuiet();
     };
     save();
-    const auto size = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 0;
-    bool keeps = size > 32;
-    {
-        Vulkan::PipelineStore store{instance, file};
-        keeps &= !std::filesystem::exists(file); // gone until this start has proved itself
+    std::filesystem::path file;
+    for (const auto& entry : std::filesystem::directory_iterator{dir}) {
+        file = entry.path();
     }
+    const auto size = file.empty() ? 0 : std::filesystem::file_size(file);
+    bool keeps = size > 32;
+    const auto start = [&](bool builds) {
+        Vulkan::PipelineStore store{instance, name};
+        if (builds) {
+            store.NoteNew();
+        }
+        return std::filesystem::exists(file);
+    };
+    keeps &= !start(false); // has another name until this start has proved itself
+    keeps &= start(true);   // still found, and proved now
+    keeps &= !start(false) && !start(false) && !start(true); // the driver got it twice, so no more
     save();
     std::filesystem::resize_file(file, size / 2);
-    {
-        Vulkan::PipelineStore store{instance, file};
-        keeps &= std::filesystem::exists(file); // cut short, so not used and not removed either
-    }
+    keeps &= start(false); // cut short, so not used and not removed either
     const bool times = TimesPasses(instance, pool, scheduler.queue);
     const bool ok = works && drops && keeps && times && validation_errors == 0;
     std::printf("%s: layers %s, dropped pixels %s, pipeline file %s, pass clock %s, %d validation errors\n", ok ? "PASS" : "FAIL", works ? "right" : "wrong", drops ? "right" : "wrong",

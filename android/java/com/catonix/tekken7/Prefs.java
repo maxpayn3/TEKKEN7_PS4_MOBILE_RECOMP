@@ -48,6 +48,12 @@ final class Prefs {
     /** Leaves out the shortcuts that make drawing faster. */
     boolean carefulDrawing() { return p.getBoolean("careful_drawing", false); }
     void carefulDrawing(boolean v) { p.edit().putBoolean("careful_drawing", v).apply(); }
+    /** Keeps pictures in the graphics chip's own memory where it can. The picture stays the same. */
+    boolean saveTraffic() { return p.getBoolean("save_traffic", true); }
+    void saveTraffic(boolean v) { p.edit().putBoolean("save_traffic", v).apply(); }
+    /** Draws only every second frame of a match, while the game computes all of them. */
+    boolean frameSkip() { return p.getBoolean("frame_skip", false); }
+    void frameSkip(boolean v) { p.edit().putBoolean("frame_skip", v).apply(); }
     /** Which of GameSettings.LEVELS the player wants. Older versions kept a faster one under "picture". */
     int picture() { return Math.min(p.getInt("picture_level", GameSettings.DEFAULT_LEVEL), GameSettings.LEVELS.length - 1); }
     void picture(int v) { p.edit().putInt("picture_level", v).apply(); }

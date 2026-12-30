@@ -110,6 +110,9 @@ public final class MainActivity extends Activity {
         Spinner size = new Spinner(this);
         fill(size, java.util.Arrays.asList(Prefs.SIZES), prefs.size(), prefs::size);
         graphics.addView(size);
+        graphics.addView(toggle("Fewer drawing breaks (same picture, faster)", prefs.saveTraffic(), prefs::saveTraffic));
+        graphics.addView(toggle("Frame skip (draws every second frame, so the match runs faster)",
+                prefs.frameSkip(), prefs::frameSkip));
 
         LinearLayout test = card(page, "Test settings");
         test.addView(toggle("Show FPS", prefs.fps(), prefs::fps));
