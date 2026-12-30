@@ -5723,10 +5723,10 @@ index 0000000..9ffcd80
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/drop_form.h b/src/platform/catonix/drop_form.h
 new file mode 100644
-index 0000000..2daebff
+index 0000000..d661676
 --- /dev/null
 +++ b/src/platform/catonix/drop_form.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,68 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -5764,6 +5764,23 @@ index 0000000..2daebff
 +inline std::atomic<HazeTest>& HazeTestSwitch() {
 +    static std::atomic<HazeTest> test{HazeTest::AsItIs};
 +    return test;
++}
++
++/// How a scope that loads the scene's depth gets the nearer depth of its draws back to memory. On
++/// one phone's driver none of it arrived, while an open driver on the same phone kept it: what was
++/// not drawn before in a scope that clears the depth, such as cut-out clothes, was as good as not
++/// there for the sky after it. Each step holds what the ones before it do as well.
++enum class DepthStore : int {
++    Told,      ///< The pipelines name a depth state that writes, though the real one is dynamic.
++    Touched,   ///< One pixel in the corner is cleared as well, so the scope surely writes.
++    General,   ///< The depth has the general layout, which no driver takes shortcuts with.
++    OwnScopes, ///< Every draw that drops pixels gets a scope of its own.
++    Last = OwnScopes,
++};
++
++inline std::atomic<DepthStore>& DepthStoreSwitch() {
++    static std::atomic<DepthStore> store{DepthStore::Told};
++    return store;
 +}
 +
 +/// Bits of Shader::FragmentRuntimeInfo::drops.
@@ -9404,10 +9421,10 @@ index 6a4bcbd..df459aa 100644
  #endif
 diff --git a/src/video_core/renderer_vulkan/depth_check.cpp b/src/video_core/renderer_vulkan/depth_check.cpp
 new file mode 100644
-index 0000000..612df4e
+index 0000000..c2791c9
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/depth_check.cpp
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,461 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -9456,8 +9473,8 @@ index 0000000..612df4e
 +
 +vk::UniquePipeline MakePipeline(vk::Device device, vk::PipelineLayout layout,
 +                                vk::ShaderModule vertex, vk::ShaderModule fragment,
-+                                bool is_haze = false) {
-+    const u32 num_targets = is_haze ? 1 : NumTargets;
++                                bool is_haze = false, bool is_told = true, bool is_shape = false) {
++    const u32 num_targets = is_shape ? 0 : is_haze ? 1 : NumTargets;
 +    const std::array stages{
 +        vk::PipelineShaderStageCreateInfo{
 +            .stage = vk::ShaderStageFlagBits::eVertex, .module = vertex, .pName = "main"},
@@ -9481,7 +9498,12 @@ index 0000000..612df4e
 +    const vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples =
 +                                                             vk::SampleCountFlagBits::e1};
 +    // What the game's own pipelines leave open is left open here too.
-+    const vk::PipelineDepthStencilStateCreateInfo depth{};
++    const vk::PipelineDepthStencilStateCreateInfo depth{
++        .depthTestEnable = is_told,
++        .depthWriteEnable = is_told,
++        .depthCompareOp = is_told ? vk::CompareOp::eGreaterOrEqual : vk::CompareOp::eNever,
++        .maxDepthBounds = is_told ? 1.0f : 0.0f,
++    };
 +    constexpr std::array open{
 +        vk::DynamicState::eDepthTestEnable,
 +        vk::DynamicState::eDepthWriteEnable,
@@ -9531,8 +9553,9 @@ index 0000000..612df4e
 +};
 +
 +/// With `haze` it draws that between the two in a scope of its own, and counts by the picture.
++/// With `shape` the far depth is drawn before in a scope of its own, and the other scope loads it.
 +Found Try(const Instance& instance, Scheduler& scheduler, vk::Pipeline plain, vk::Pipeline dropping,
-+          vk::Pipeline haze = {}) {
++          vk::Pipeline haze = {}, vk::Pipeline shape = {}, bool touches = false) {
 +    const auto device = instance.GetDevice();
 +    std::vector<VideoCore::UniqueImage> images;
 +    images.reserve(NumTargets + 1);
@@ -9611,8 +9634,35 @@ index 0000000..612df4e
 +    };
 +    rendering.colorAttachmentCount = NumTargets;
 +    rendering.pColorAttachments = attachments.data();
++    if (shape) {
++        rendering.colorAttachmentCount = 0;
++        cmdbuf.beginRendering(rendering);
++        cmdbuf.setDepthTestEnable(true);
++        cmdbuf.setDepthWriteEnable(true);
++        cmdbuf.setDepthCompareOp(vk::CompareOp::eGreaterOrEqual);
++        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, shape);
++        cmdbuf.draw(3, 1, 0, 0);
++        cmdbuf.endRendering();
++        const vk::MemoryBarrier2 between{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllGraphics,
++            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics,
++            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
++        };
++        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &between});
++        rendering.colorAttachmentCount = NumTargets;
++        attachments[NumTargets].loadOp = vk::AttachmentLoadOp::eLoad;
++    }
 +    // As in the game: draws that find their depth there already, then one that brings its own.
 +    cmdbuf.beginRendering(rendering);
++    if (touches) {
++        const vk::ClearAttachment corner{
++            .aspectMask = vk::ImageAspectFlagBits::eDepth,
++            .clearValue = {.depthStencil = vk::ClearDepthStencilValue{.depth = Near}},
++        };
++        const vk::ClearRect area{.rect = {{0, 0}, {1, 1}}, .baseArrayLayer = 0, .layerCount = 1};
++        cmdbuf.clearAttachments(1, &corner, 1, &area);
++    }
 +    cmdbuf.setDepthTestEnable(true);
 +    cmdbuf.setDepthWriteEnable(true);
 +    cmdbuf.setDepthCompareOp(vk::CompareOp::eGreaterOrEqual);
@@ -9779,6 +9829,25 @@ index 0000000..612df4e
 +        }
 +    }
 +    Platform::Catonix::DropFormSwitch() = chosen;
++
++    // Does the depth of a scope that loads it get to memory? See DepthStore.
++    std::string store_text;
++    for (u32 way = 0; way < 3; ++way) {
++        const bool is_told = way != 0;
++        const auto shape =
++            MakePipeline(device, *layout, vertex, fragments[0], false, is_told, true);
++        const auto plain = MakePipeline(device, *layout, vertex, fragments[0], false, is_told);
++        const auto dropping =
++            MakePipeline(device, *layout, vertex, fragments[u32(chosen) + 1], false, is_told);
++        static constexpr std::array names{"not told", "told", "touched"};
++        if (!shape || !plain || !dropping) {
++            store_text += fmt::format(" {}:refused", names[way]);
++            continue;
++        }
++        const auto found = Try(instance, scheduler, *plain, *dropping, {}, *shape, way == 2);
++        store_text += fmt::format(" {}:kept {} dropped {}", names[way], found.kept, found.dropped);
++    }
++    LOG_WARNING(Render_Vulkan, "CATONIX_DEPTH_STORE_CHECK of {}:{}", Found::Half, store_text);
 +    LOG_WARNING(Render_Vulkan, "CATONIX_DROP_FORM {} chosen,{}", int(chosen), text);
 +
 +    // The haze of the distance against what the chosen form left behind.
@@ -9840,10 +9909,10 @@ index 0000000..e9abf93
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/depth_probe.cpp b/src/video_core/renderer_vulkan/depth_probe.cpp
 new file mode 100644
-index 0000000..f9d80f8
+index 0000000..d98d4a8
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/depth_probe.cpp
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,175 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -10009,7 +10078,9 @@ index 0000000..f9d80f8
 +}
 +
 +bool DepthProbe::WantsOwnScope(const AmdGpu::Regs& regs) {
-+    if (Platform::Catonix::DropFormSwitch().load(std::memory_order_relaxed) < DropForm::OwnPass) {
++    if (Platform::Catonix::DropFormSwitch().load(std::memory_order_relaxed) < DropForm::OwnPass &&
++        Platform::Catonix::DepthStoreSwitch().load(std::memory_order_relaxed) <
++            Platform::Catonix::DepthStore::OwnScopes) {
 +        return false;
 +    }
 +    const bool drops = DropsPixels(regs) && WritesDepth(regs);
@@ -10091,10 +10162,10 @@ index 0000000..70dc2d5
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/frame_record.cpp b/src/video_core/renderer_vulkan/frame_record.cpp
 new file mode 100644
-index 0000000..6dfa5a8
+index 0000000..b8ab8b6
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/frame_record.cpp
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,583 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -10114,6 +10185,7 @@ index 0000000..6dfa5a8
 +#include "common/hash.h"
 +#include "common/logging/log.h"
 +#include "common/path_util.h"
++#include "platform/catonix/drop_form.h"
 +#include "video_core/amdgpu/regs.h"
 +#include "video_core/buffer_cache/buffer.h"
 +#include "video_core/renderer_vulkan/frame_record.h"
@@ -10124,7 +10196,7 @@ index 0000000..6dfa5a8
 +
 +namespace {
 +
-+constexpr u32 MaxRecords = 6;
++constexpr u32 MaxRecords = 9;
 +constexpr u32 MinDepthDraws = 40; // menus draw nearly everything without depth
 +constexpr u32 MaxPasses = 160;
 +constexpr u32 MaxImagesPerPass = 16;
@@ -10133,7 +10205,7 @@ index 0000000..6dfa5a8
 +/// The scene's depth and picture are looked at in this many places, to see which pass changes them.
 +constexpr u32 GridWidth = 48, GridHeight = 27, GridPoints = GridWidth * GridHeight;
 +constexpr u32 MaxGrids = 40;
-+constexpr auto TimeBetweenRecords = std::chrono::seconds{12};
++constexpr auto TimeBetweenRecords = std::chrono::seconds{8};
 +
 +float SmallFloat(u32 bits, u32 mantissa_bits) {
 +    const u32 exponent = (bits >> mantissa_bits) & 0x1f;
@@ -10543,6 +10615,9 @@ index 0000000..6dfa5a8
 +/// and how many of the cut-out ones got another colour.
 +template <typename Passes>
 +static void LogDepthMap(u32 number, const Passes& passes, const u8* samples) {
++    using Platform::Catonix::DepthStore;
++    u32 num_nearer = 0;
++    bool saw_surfaces = false;
 +    std::array<float, GridPoints> depth{};
 +    std::array<u32, GridPoints> colour{};
 +    std::array<bool, GridPoints> cut_out{};
@@ -10594,12 +10669,29 @@ index 0000000..6dfa5a8
 +                    }
 +                    all_cut_out += cut_out[i];
 +                }
++                if (fills_surfaces && !is_first && pass.draws >= MinDepthDraws) {
++                    saw_surfaces = true;
++                    num_nearer += nearer;
++                }
 +                LOG_WARNING(Render_Vulkan,
 +                            "CATONIX_DEPTH_MAP {}.{} depth {:x}{}: {} places nearer, {} farther, "
 +                            "{} cut-out, {} of those moved",
 +                            number, pass_index, image.address, is_first ? " first" : "", nearer,
 +                            farther, all_cut_out, moved_cut_out);
 +            }
++        }
++    }
++    // Not one place of a whole scene came nearer: what the surfaces wrote never got to memory.
++    auto& store = Platform::Catonix::DepthStoreSwitch();
++    const auto now = store.load();
++    if (saw_surfaces) {
++        const bool is_lost = num_nearer == 0;
++        const bool goes_on = is_lost && now != DepthStore::Last;
++        LOG_WARNING(Render_Vulkan, "CATONIX_DEPTH_STORE way={}: {}{}", int(now),
++                    is_lost ? "the surfaces' depth is lost" : "the surfaces' depth is kept",
++                    goes_on ? ", next way" : "");
++        if (goes_on) {
++            store.store(DepthStore(int(now) + 1));
 +        }
 +    }
 +}
@@ -12881,7 +12973,7 @@ index 1cac720..a7b1165 100644
  
  private:
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-index 3721e5d..faf2155 100644
+index 3721e5d..62b9660 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 @@ -2,6 +2,7 @@
@@ -12902,16 +12994,38 @@ index 3721e5d..faf2155 100644
      : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
        fetch_shader{std::move(fetch_shader_)} {
      const vk::Device device = instance.GetDevice();
-@@ -355,6 +357,8 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -349,12 +351,19 @@ GraphicsPipeline::GraphicsPipeline(
+         .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
+     };
+ 
+-    // Required by spec unless VK_EXT_extended_dynamic_state3 is supported.
+-    // In practice, we use dynamic state for all of it.
+-    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
++    // All of it is dynamic state, so none of these values may count. A driver that looks at them
++    // all the same must not conclude that nothing writes the depth, see DepthStore in drop_form.h.
++    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {
++        .depthTestEnable = true,
++        .depthWriteEnable = true,
++        .depthCompareOp = vk::CompareOp::eGreaterOrEqual,
++        .maxDepthBounds = 1.0f,
++    };
  
      const vk::GraphicsPipelineCreateInfo pipeline_info = {
          .pNext = &pipeline_rendering_ci,
-+        .flags = optimize ? vk::PipelineCreateFlags{}
-+                          : vk::PipelineCreateFlagBits::eDisableOptimization,
++        .flags =
++            optimize ? vk::PipelineCreateFlags{} : vk::PipelineCreateFlagBits::eDisableOptimization,
          .stageCount = static_cast<u32>(shader_stages.size()),
          .pStages = shader_stages.data(),
          .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
-@@ -370,11 +374,42 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -363,18 +372,48 @@ GraphicsPipeline::GraphicsPipeline(
+         .pViewportState = &viewport_info,
+         .pRasterizationState = &raster_chain.get(),
+         .pMultisampleState = &sdata.multisampling,
+-        .pDepthStencilState =
+-            !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
++        .pDepthStencilState = &depth_stencil_info,
+         .pColorBlendState = &color_blending,
+         .pDynamicState = &dynamic_info,
          .layout = *pipeline_layout,
      };
  
@@ -14595,10 +14709,10 @@ index afcd3d8..eecbe9a 100644
      while (wait() != vk::Result::eSuccess) {
          if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..5922b98 100644
+index 99db695..62b6a3e 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -4,9 +4,17 @@
+@@ -4,9 +4,18 @@
  #include "common/debug.h"
  #include "core/emulator_settings.h"
  #include "core/memory.h"
@@ -14610,6 +14724,7 @@ index 99db695..5922b98 100644
 +#endif
  #include "common/alignment.h"
 +#include "platform/catonix/careful_drawing.h"
++#include "platform/catonix/drop_form.h"
 +#include "platform/catonix/speed_watch.h"
 +#include "video_core/amdgpu/liverpool.h"
 +#include "video_core/renderer_vulkan/depth_check.h"
@@ -14617,7 +14732,7 @@ index 99db695..5922b98 100644
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
  #include "video_core/renderer_vulkan/readconst_snapshot_diag.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
-@@ -44,11 +52,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
+@@ -44,11 +53,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
        buffer_cache{instance, scheduler, liverpool_, texture_cache, page_manager},
        texture_cache{instance, scheduler, liverpool_, buffer_cache, page_manager},
        liverpool{liverpool_}, memory{Core::Memory::Instance()},
@@ -14636,7 +14751,7 @@ index 99db695..5922b98 100644
  }
  
  Rasterizer::~Rasterizer() = default;
-@@ -114,6 +128,9 @@ bool Rasterizer::FilterDraw() {
+@@ -114,6 +129,9 @@ bool Rasterizer::FilterDraw() {
  }
  
  void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
@@ -14646,7 +14761,7 @@ index 99db695..5922b98 100644
      // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
      const auto& key = pipeline->GetGraphicsKey();
      const auto& regs = liverpool->regs;
-@@ -200,6 +217,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -200,6 +218,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!FilterDraw()) {
          return;
      }
@@ -14655,7 +14770,7 @@ index 99db695..5922b98 100644
  
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
-@@ -211,7 +230,33 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -211,7 +231,33 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!BindResources(pipeline)) {
          return;
      }
@@ -14689,7 +14804,7 @@ index 99db695..5922b98 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -220,7 +265,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -220,7 +266,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -14704,7 +14819,7 @@ index 99db695..5922b98 100644
  
      const auto& vs_info = pipeline->GetStage(Shader::LogicalStage::Vertex);
      const auto& fetch_shader = pipeline->GetFetchShader();
-@@ -229,13 +280,56 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -229,13 +281,56 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
  
@@ -14766,7 +14881,7 @@ index 99db695..5922b98 100644
  
      ResetBindings();
      RetireIsolatedReadConstSnapshots();
-@@ -250,6 +344,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -250,6 +345,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
      if (!FilterDraw()) {
          return;
      }
@@ -14775,7 +14890,7 @@ index 99db695..5922b98 100644
  
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
-@@ -261,6 +357,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -261,6 +358,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
          return;
      }
      const auto state = BeginRendering(pipeline);
@@ -14787,7 +14902,7 @@ index 99db695..5922b98 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -278,7 +379,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -278,7 +380,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -14796,7 +14911,7 @@ index 99db695..5922b98 100644
  
      // We can safely ignore both SGPR UD indices and results of fetch shader parsing, as vertex and
      // instance offsets will be automatically applied by Vulkan from indirect args buffer.
-@@ -316,8 +417,10 @@ void Rasterizer::DispatchDirect() {
+@@ -316,8 +418,10 @@ void Rasterizer::DispatchDirect() {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -14807,7 +14922,7 @@ index 99db695..5922b98 100644
          return;
      }
  
-@@ -335,7 +438,12 @@ void Rasterizer::DispatchDirect() {
+@@ -335,7 +439,12 @@ void Rasterizer::DispatchDirect() {
  
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
@@ -14820,7 +14935,7 @@ index 99db695..5922b98 100644
  
      ResetBindings();
  }
-@@ -346,8 +454,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -346,8 +455,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -14831,7 +14946,7 @@ index 99db695..5922b98 100644
          return;
      }
  
-@@ -363,6 +473,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -363,6 +474,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
      cmdbuf.dispatchIndirect(buffer->Handle(), base);
@@ -14841,7 +14956,7 @@ index 99db695..5922b98 100644
  
      ResetBindings();
  }
-@@ -378,14 +491,233 @@ void Rasterizer::Finish() {
+@@ -378,14 +492,233 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -15077,7 +15192,7 @@ index 99db695..5922b98 100644
  }
  
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -405,6 +737,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -405,6 +738,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      // Bind resource buffers and textures.
      Shader::Backend::Bindings binding{};
      push_data = MakeUserData(liverpool->regs);
@@ -15085,7 +15200,7 @@ index 99db695..5922b98 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -414,11 +747,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -414,11 +748,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
          stage->PushUd(binding, push_data);
          BindBuffers(*stage, binding, push_data);
          BindTextures(*stage, binding);
@@ -15101,7 +15216,7 @@ index 99db695..5922b98 100644
          Common::RecursiveSharedLock lock{mapped_ranges_mutex};
          for (auto& range : mapped_ranges) {
              buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
-@@ -656,8 +993,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -656,8 +994,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                  buffer_infos.emplace_back(null_buffer.Handle(), 0, VK_WHOLE_SIZE);
              }
          } else {
@@ -15116,7 +15231,7 @@ index 99db695..5922b98 100644
              const u32 offset_aligned = Common::AlignDown(offset, alignment);
              const u32 adjust = offset - offset_aligned;
              ASSERT(adjust % 4 == 0);
-@@ -688,18 +1030,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -688,18 +1031,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
  
  std::unique_ptr<VideoCore::Buffer> Rasterizer::IsolateReadConstGuestBuffer(VAddr addr, u64 size) {
      const u64 alloc_size = std::max<u64>(size, instance.NonCoherentAtomSize());
@@ -15139,7 +15254,7 @@ index 99db695..5922b98 100644
          const VkResult flush_result =
              vmaFlushAllocation(instance.GetAllocator(), isolated->buffer.allocation, 0, flush_size);
          ASSERT_MSG(flush_result == VK_SUCCESS, "vmaFlushAllocation failed: {}",
-@@ -752,6 +1092,53 @@ void Rasterizer::RetireIsolatedReadConstSnapshots() {
+@@ -752,6 +1093,53 @@ void Rasterizer::RetireIsolatedReadConstSnapshots() {
      isolated_readconst_buffers.clear();
  }
  
@@ -15193,7 +15308,7 @@ index 99db695..5922b98 100644
  void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
      image_bindings.clear();
      const u32 first_image_idx = image_infos.size();
-@@ -835,8 +1222,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -835,8 +1223,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              // The image is either bound as storage in a separate descriptor or bound as render
              // target in feedback loop. Depth images are excluded because they can't be bound as
              // storage and feedback loop doesn't make sense for them
@@ -15208,7 +15323,7 @@ index 99db695..5922b98 100644
                  image.Transit(instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                                        image.binding.is_target
                                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-@@ -864,11 +1255,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -864,11 +1256,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              image.usage.storage |= is_storage;
              image.usage.texture |= !is_storage;
  
@@ -15229,7 +15344,7 @@ index 99db695..5922b98 100644
      u32 image_info_idx = first_image_idx;
      u32 image_binding_idx = 0;
      for (u32 array_size : image_descriptor_array_sizes) {
-@@ -908,11 +1308,99 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -908,11 +1309,105 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
      }
  }
  
@@ -15300,6 +15415,12 @@ index 99db695..5922b98 100644
 +        // A draw that only tests is fine with what the one before it used.
 +        return {now.layout, now.access_mask};
 +    }
++    if (Platform::Catonix::DepthStoreSwitch().load(std::memory_order_relaxed) >=
++            Platform::Catonix::DepthStore::General &&
++        has_stencil) {
++        return {vk::ImageLayout::eGeneral,
++                eDepthStencilAttachmentRead | eDepthStencilAttachmentWrite};
++    }
 +    return {has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
 +                        : vk::ImageLayout::eDepthAttachmentOptimal,
 +            eDepthStencilAttachmentRead | eDepthStencilAttachmentWrite};
@@ -15330,7 +15451,7 @@ index 99db695..5922b98 100644
      state.width = instance.GetMaxFramebufferWidth();
      state.height = instance.GetMaxFramebufferHeight();
      state.num_layers = std::numeric_limits<u16>::max();
-@@ -920,7 +1408,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -920,7 +1415,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
      for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
          auto& [image_id, desc] = cb_descs[cb];
          if (!image_id) {
@@ -15343,7 +15464,7 @@ index 99db695..5922b98 100644
              continue;
          }
          auto* image = &texture_cache.GetImage(image_id);
-@@ -953,8 +1445,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -953,8 +1452,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                             desc.view_info.range);
          }
  
@@ -15355,7 +15476,7 @@ index 99db695..5922b98 100644
          state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
  
          const auto clear_value =
-@@ -984,24 +1477,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -984,24 +1484,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
  
@@ -15386,7 +15507,7 @@ index 99db695..5922b98 100644
          state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
  
          auto& attachment = state.depth_stencil_attachment;
-@@ -1021,14 +1502,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1021,14 +1509,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
  
          image.usage.depth_target = true;
@@ -15422,7 +15543,7 @@ index 99db695..5922b98 100644
      return state;
  }
  
-@@ -1099,7 +1599,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+@@ -1099,7 +1606,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
                  .layerCount = sub_range.extent.layers,
              },
          .dstOffset = {0, 0, 0},
@@ -15431,7 +15552,7 @@ index 99db695..5922b98 100644
      };
      scheduler.CommandBuffer().copyImage(read_image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
                                          write_image.GetImage(),
-@@ -1113,6 +1613,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1113,6 +1620,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
  }
  
  void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -15444,7 +15565,7 @@ index 99db695..5922b98 100644
      buffer_cache.CopyBuffer(dst, src, num_bytes, dst_gds, src_gds);
  }
  
-@@ -1294,6 +1800,26 @@ void Rasterizer::UpdateViewportScissorState() const {
+@@ -1294,6 +1807,26 @@ void Rasterizer::UpdateViewportScissorState() const {
          });
      }
  
@@ -15584,19 +15705,20 @@ index a1dc5fd..4674cf3 100644
  
  } // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-index 290a78a..0b80fd4 100644
+index 290a78a..0dea813 100644
 --- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-@@ -5,6 +5,8 @@
+@@ -5,6 +5,9 @@
  #include "common/debug.h"
  #include "common/thread.h"
  #include "imgui/renderer/texture_manager.h"
 +#include "platform/catonix/careful_drawing.h"
++#include "platform/catonix/drop_form.h"
 +#include "platform/catonix/speed_watch.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_scheduler.h"
  
-@@ -30,12 +32,122 @@ Scheduler::~Scheduler() {
+@@ -30,12 +33,122 @@ Scheduler::~Scheduler() {
  #endif
  }
  
@@ -15720,7 +15842,7 @@ index 290a78a..0b80fd4 100644
      render_state = new_state;
  
      std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
-@@ -51,11 +163,17 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
+@@ -51,11 +164,17 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
      }
  
      const auto& db = render_state.depth_stencil_attachment;
@@ -15739,7 +15861,7 @@ index 290a78a..0b80fd4 100644
          .clearValue =
              vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(
                                                                            db.clear_value[0])}},
-@@ -64,7 +182,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
+@@ -64,7 +183,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
          .imageView = db.image_view,
          .imageLayout = db.image_layout,
          .loadOp = db.stencil_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
@@ -15748,7 +15870,7 @@ index 290a78a..0b80fd4 100644
          .clearValue = vk::ClearValue{.depthStencil =
                                           vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
      };
-@@ -82,15 +200,108 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
+@@ -82,15 +201,116 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
          .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
      };
  
@@ -15765,6 +15887,14 @@ index 290a78a..0b80fd4 100644
 +                           is_whole ? fmt::format(" {:x}", opened_by >> 48) : "");
 +    });
      current_cmdbuf.beginRendering(rendering_info);
++    if (render_state.num_color_attachments >= 5 && db.has_depth && writes_depth &&
++        !db.depth_clear &&
++        Platform::Catonix::DepthStoreSwitch().load(std::memory_order_relaxed) >=
++            Platform::Catonix::DepthStore::Touched) {
++        const vk::ClearAttachment corner{.aspectMask = vk::ImageAspectFlagBits::eDepth};
++        const vk::ClearRect area{.rect = {{0, 0}, {1, 1}}, .baseArrayLayer = 0, .layerCount = 1};
++        current_cmdbuf.clearAttachments(1, &corner, 1, &area);
++    }
 +    // The targets are cleared once, when the scope opens.
 +    render_state = WithoutClears(render_state);
 +}
@@ -15858,7 +15988,7 @@ index 290a78a..0b80fd4 100644
  }
  
  void Scheduler::Flush(SubmitInfo& info) {
-@@ -141,6 +352,10 @@ void Scheduler::AllocateWorkerCommandBuffers() {
+@@ -141,6 +361,10 @@ void Scheduler::AllocateWorkerCommandBuffers() {
  
      // Invalidate dynamic state so it gets applied to the new command buffer.
      dynamic_state.Invalidate();
@@ -15869,7 +15999,7 @@ index 290a78a..0b80fd4 100644
  
  #if TRACY_GPU_ENABLED
      auto* profiler_ctx = instance.GetProfilerContext();
-@@ -168,7 +383,31 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -168,7 +392,31 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
  #endif
  
      EndRendering();
@@ -15901,7 +16031,7 @@ index 290a78a..0b80fd4 100644
  
      const vk::Semaphore timeline = master_semaphore.Handle();
      info.AddSignal(timeline, signal_value);
-@@ -190,8 +429,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -190,8 +438,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
          .waitSemaphoreCount = info.num_wait_semas,
          .pWaitSemaphores = info.wait_semas.data(),
          .pWaitDstStageMask = wait_stage_masks.data(),
@@ -15912,7 +16042,7 @@ index 290a78a..0b80fd4 100644
          .signalSemaphoreCount = info.num_signal_semas,
          .pSignalSemaphores = info.signal_semas.data(),
      };
-@@ -200,6 +439,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -200,6 +448,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
      auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
      ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
  
