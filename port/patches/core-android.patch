@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..971447e 100644
+index e56c54a..a8b3739 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -34,7 +34,7 @@ index e56c54a..971447e 100644
  
  # Set Version
  set(EMULATOR_VERSION_MAJOR "0")
-@@ -990,6 +998,11 @@ endif()
+@@ -990,6 +998,13 @@ endif()
  
  if (ENABLE_FEX_GUEST_CPU)
      list(APPEND CORE
@@ -43,10 +43,12 @@ index e56c54a..971447e 100644
 +        src/core/libraries/fiber/fiber_error.h
 +        src/core/guest_cpu/thread_activity.cpp
 +        src/core/guest_cpu/thread_activity.h
++        src/core/fex/converted_code.cpp
++        src/core/fex/converted_code.h
          src/core/fex/fex_guest_engine.cpp
          src/core/fex/fex_guest_engine.h
          src/core/guest_cpu/fex_guest_cpu.cpp
-@@ -1138,6 +1151,16 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1138,6 +1153,16 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/liverpool_to_vk.h
                 src/video_core/renderer_vulkan/vk_common.cpp
                 src/video_core/renderer_vulkan/vk_common.h
@@ -63,7 +65,7 @@ index e56c54a..971447e 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -1161,6 +1184,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1161,6 +1186,10 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/readconst_snapshot_diag.h
                 src/video_core/renderer_vulkan/vk_resource_pool.cpp
                 src/video_core/renderer_vulkan/vk_resource_pool.h
@@ -74,7 +76,7 @@ index e56c54a..971447e 100644
                 src/video_core/renderer_vulkan/vk_scheduler.cpp
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_shader_hle.cpp
-@@ -1253,7 +1280,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1282,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -100,7 +102,7 @@ index e56c54a..971447e 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1313,13 @@ add_executable(shadps4
+@@ -1269,6 +1315,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -114,7 +116,7 @@ index e56c54a..971447e 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1377,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1379,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -873,19 +875,631 @@ index ccee9e9..77f18f2 100644
      if (frameRate < 10) {
          PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.0f, 0.0f, 1.0f)); // Red
      } else if (frameRate >= 10 && frameRate < 20) {
+diff --git a/src/core/fex/converted_code.cpp b/src/core/fex/converted_code.cpp
+new file mode 100644
+index 0000000..6e71f8b
+--- /dev/null
++++ b/src/core/fex/converted_code.cpp
+@@ -0,0 +1,558 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "converted_code.h"
++
++#include <FEXCore/Core/CoreState.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/auxv.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <ucontext.h>
++#include <unistd.h>
++
++#ifdef __aarch64__
++
++namespace Core::Fex::Converted {
++namespace {
++
++// ---- the file and the code's own idea of a processor ----
++
++struct Header {
++    char magic[8]; // "P4RNAT01"
++    uint32_t version;
++    uint32_t flags;
++    uint64_t fingerprint;
++    uint64_t base; // guest address that the block table counts from
++    uint64_t entry;
++    uint64_t code_at, code_words;
++    uint64_t blocks_at, blocks; // sorted by guest address
++    uint64_t image_begin, image_end;
++};
++struct Block {
++    uint32_t guest; // minus base
++    uint32_t word;  // index into the code
++};
++constexpr uint32_t KnownVersion = 2;
++
++struct JumpEntry {
++    uint64_t guest;
++    uint64_t host;
++};
++constexpr uint32_t JumpEntries = 1U << 14;
++
++enum Reason : uint64_t { UnknownBlock = 0 }; // any other: an instruction that was not converted
++
++struct alignas(16) State {
++    uint64_t gregs[16];
++    uint64_t xmm[16][2];
++    uint64_t rip;
++    uint64_t reason;
++    uint64_t leave;
++    uint64_t nzcv;
++    uint64_t parity;
++    uint64_t fs_base;
++    uint64_t gs_base;
++    uint32_t mxcsr; // exclusive or with the usual value
++    uint32_t fpcr;
++    uint64_t ymm_high[16][2];
++};
++static_assert(offsetof(State, xmm) == 128 && offsetof(State, rip) == 384 &&
++              offsetof(State, leave) == 400 && offsetof(State, nzcv) == 408 &&
++              offsetof(State, parity) == 416 && offsetof(State, mxcsr) == 440 &&
++              offsetof(State, fpcr) == 444 && offsetof(State, ymm_high) == 448);
++constexpr uint32_t UsualMxcsr = 0x1F80;
++
++extern "C" void catonix_enter_converted(State* state, JumpEntry* cache, const uint32_t* host);
++// Keeps what a C function has to keep, loads the guest's registers and jumps. The code comes back
++// through State::leave with the guest address in x17 and the reason in x16.
++asm(R"(
++.text
++.globl catonix_enter_converted
++.hidden catonix_enter_converted
++.type catonix_enter_converted,%function
++catonix_enter_converted:
++    stp x29, x30, [sp, #-176]!
++    stp x19, x20, [sp, #16]
++    stp x21, x22, [sp, #32]
++    stp x23, x24, [sp, #48]
++    stp x25, x26, [sp, #64]
++    stp x27, x28, [sp, #80]
++    stp d8, d9, [sp, #96]
++    stp d10, d11, [sp, #112]
++    stp d12, d13, [sp, #128]
++    stp d14, d15, [sp, #144]
++    str x18, [sp, #160]
++    mov x28, x0
++    mov x27, x1
++    mov x25, x2
++    mrs x16, fpcr
++    str x16, [sp, #168]
++    ldr w16, [x28, #444]
++    msr fpcr, x16
++    ldp x16, x26, [x28, #408]
++    msr nzcv, x16
++    adr x16, 1f
++    str x16, [x28, #400]
++    add x16, x28, #128
++    ldp q0, q1, [x16]
++    ldp q2, q3, [x16, #32]
++    ldp q4, q5, [x16, #64]
++    ldp q6, q7, [x16, #96]
++    ldp q8, q9, [x16, #128]
++    ldp q10, q11, [x16, #160]
++    ldp q12, q13, [x16, #192]
++    ldp q14, q15, [x16, #224]
++    ldp x0, x1, [x28]
++    ldp x2, x3, [x28, #16]
++    ldp x4, x5, [x28, #32]
++    ldp x6, x7, [x28, #48]
++    ldp x8, x9, [x28, #64]
++    ldp x10, x11, [x28, #80]
++    ldp x12, x13, [x28, #96]
++    ldp x14, x15, [x28, #112]
++    br x25
++1:
++    stp x0, x1, [x28]
++    stp x2, x3, [x28, #16]
++    stp x4, x5, [x28, #32]
++    stp x6, x7, [x28, #48]
++    stp x8, x9, [x28, #64]
++    stp x10, x11, [x28, #80]
++    stp x12, x13, [x28, #96]
++    stp x14, x15, [x28, #112]
++    stp x17, x16, [x28, #384]
++    mrs x16, nzcv
++    stp x16, x26, [x28, #408]
++    ldr x16, [sp, #168]
++    msr fpcr, x16
++    add x16, x28, #128
++    stp q0, q1, [x16]
++    stp q2, q3, [x16, #32]
++    stp q4, q5, [x16, #64]
++    stp q6, q7, [x16, #96]
++    stp q8, q9, [x16, #128]
++    stp q10, q11, [x16, #160]
++    stp q12, q13, [x16, #192]
++    stp q14, q15, [x16, #224]
++    ldr x18, [sp, #160]
++    ldp x19, x20, [sp, #16]
++    ldp x21, x22, [sp, #32]
++    ldp x23, x24, [sp, #48]
++    ldp x25, x26, [sp, #64]
++    ldp x27, x28, [sp, #80]
++    ldp d8, d9, [sp, #96]
++    ldp d10, d11, [sp, #112]
++    ldp d12, d13, [sp, #128]
++    ldp d14, d15, [sp, #144]
++    ldp x29, x30, [sp], #176
++    ret
++)");
++
++// ---- what is loaded ----
++
++Header Info{};
++uint32_t* Code{};
++const Block* Blocks{};
++std::vector<uint32_t> FirstBlock; // of each piece of guest memory
++constexpr uint32_t PieceBits = 10;
++uintptr_t PageBytes{};
++std::atomic<bool> IsLoaded{};
++std::atomic<bool> IsRight{}; // it was made from the program that is in memory
++std::atomic<uint64_t> UnalignedPlaces{};
++std::atomic<uint64_t> UnalignedInAtomics{};
++
++// ---- counters ----
++
++struct Counters {
++    std::atomic<uint64_t> entries{};   // from the live translator into converted code
++    std::atomic<uint64_t> lookups{};   // jumps that needed the table
++    std::atomic<uint64_t> elsewhere{}; // left for another module or a system call
++    std::atomic<uint64_t> gaps{};  // left inside the program: a block or an instruction is missing
++    std::atomic<uint64_t> ticks{}; // spent in converted code
++};
++std::mutex CountersMutex;
++std::vector<Counters*> AllCounters; // never freed, so that a line can always be written
++
++void Add(std::atomic<uint64_t>& counter, uint64_t value) {
++    // Only its own thread writes it.
++    counter.store(counter.load(std::memory_order_relaxed) + value, std::memory_order_relaxed);
++}
++
++struct PerThread {
++    State state{};
++    JumpEntry* cache{};
++    Counters* counters{};
++
++    PerThread() {
++        // Zeroes are fine: no guest code lies at address 0.
++        void* at = mmap(nullptr, JumpEntries * sizeof(JumpEntry), PROT_READ | PROT_WRITE,
++                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        cache = at == MAP_FAILED ? nullptr : static_cast<JumpEntry*>(at);
++        counters = new Counters;
++        std::scoped_lock lock{CountersMutex};
++        AllCounters.push_back(counters);
++    }
++    ~PerThread() {
++        if (cache) {
++            munmap(cache, JumpEntries * sizeof(JumpEntry));
++        }
++    }
++};
++
++uint64_t Ticks() {
++    uint64_t now;
++    asm volatile("mrs %0, cntvct_el0" : "=r"(now));
++    return now;
++}
++
++const uint32_t* Find(uint64_t guest) {
++    if (guest < Info.image_begin || guest >= Info.image_end || guest < Info.base) {
++        return nullptr;
++    }
++    const uint64_t offset = guest - Info.base;
++    const uint64_t piece = offset >> PieceBits;
++    if (piece + 1 >= FirstBlock.size()) {
++        return nullptr;
++    }
++    const Block* begin = Blocks + FirstBlock[piece];
++    const Block* end = Blocks + FirstBlock[piece + 1];
++    const Block* it = std::lower_bound(
++        begin, end, offset, [](const Block& block, uint64_t at) { return block.guest < at; });
++    return it != end && it->guest == offset ? Code + it->word : nullptr;
++}
++
++/// A block whose first instruction was not converted only says so and leaves.
++bool LeavesAtOnce(const uint32_t* host) {
++    for (int i = 0; i < 5; ++i) {
++        const uint32_t word = host[i];
++        if ((word & 0xFFE0001F) == 0xD2800010) { // movz x16, #reason
++            return (word >> 5 & 0xFFFF) != UnknownBlock;
++        }
++        if ((word & 0x1F800000) != 0x12800000 || (word & 31) != 17) { // movz, movn or movk to x17
++            return false;
++        }
++    }
++    return false;
++}
++
++/// The rounding mode and "tiny numbers are zero" of an MXCSR in this processor's words. It has one
++/// switch for tiny results and tiny inputs. The live translator only goes by the first.
++uint32_t FpcrOf(uint32_t mxcsr, bool with_inputs) {
++    const uint32_t rounding = mxcsr >> 13 & 3; // nearest, down, up, zero; ours has up before down
++    return ((rounding & 1) << 1 | rounding >> 1) << 22 |
++           ((mxcsr >> 15 & 1) | (with_inputs ? mxcsr >> 6 & 1 : 0)) << 24;
++}
++
++std::string MissingFeatures() {
++    const unsigned long first = getauxval(AT_HWCAP);
++    const unsigned long second = getauxval(AT_HWCAP2);
++    std::string names;
++    const auto need = [&names](bool has, const char* name) {
++        if (!has) {
++            names += names.empty() ? name : std::string(", ") + name;
++        }
++    };
++    need(first >> 8 & 1, "atomics");
++    need(first >> 7 & 1, "crc32");
++    need(first >> 26 & 1, "ilrcpc");
++    need(first >> 27 & 1, "flagm");
++    need(second >> 7 & 1, "flagm2");
++    return names;
++}
++
++} // namespace
++
++static void* Copy(int fd, uint64_t from, uint64_t size) {
++    void* at = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (at == MAP_FAILED) {
++        return at;
++    }
++    char* bytes = static_cast<char*>(at);
++    for (uint64_t done = 0; done < size;) {
++        const ssize_t n = pread(fd, bytes + done, size - done, off_t(from + done));
++        if (n <= 0) {
++            munmap(at, size);
++            return MAP_FAILED;
++        }
++        done += n;
++    }
++    __builtin___clear_cache(bytes, bytes + size);
++    if (mprotect(at, size, PROT_READ | PROT_EXEC) != 0) {
++        munmap(at, size);
++        return MAP_FAILED;
++    }
++    return at;
++}
++
++static std::string Load(const char* path) {
++    if (IsLoaded) {
++        return "converted code is loaded already";
++    }
++    if (const auto missing = MissingFeatures(); !missing.empty()) {
++        return "this processor lacks " + missing;
++    }
++    const int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return "there is no converted code";
++    }
++    const auto fail = [fd](const char* why) {
++        close(fd);
++        return std::string(why);
++    };
++    struct stat stat {};
++    Header header{};
++    if (pread(fd, &header, sizeof(header), 0) != ssize_t(sizeof(header)) || fstat(fd, &stat) != 0 ||
++        std::memcmp(header.magic, "P4RNAT01", 8) != 0) {
++        return fail("the converted code is damaged");
++    }
++    if (header.version != KnownVersion) {
++        return fail("the converted code is from another version");
++    }
++    const uint64_t size = stat.st_size;
++    if (header.code_at % 16384 != 0 || header.code_at > size ||
++        header.code_words > (size - header.code_at) / 4 ||
++        header.blocks_at != header.code_at + header.code_words * 4 || header.blocks_at % 4 != 0 ||
++        header.blocks == 0 || header.blocks != (size - header.blocks_at) / sizeof(Block) ||
++        header.image_begin < header.base || header.image_end <= header.image_begin ||
++        header.image_end - header.base > UINT32_MAX) {
++        return fail("the converted code is damaged");
++    }
++    const uint64_t skip = header.blocks_at % 16384;
++    void* table = mmap(nullptr, header.blocks * sizeof(Block) + skip, PROT_READ, MAP_PRIVATE, fd,
++                       off_t(header.blocks_at - skip));
++    if (table == MAP_FAILED) {
++        return fail("there is no memory for the converted code");
++    }
++    const Block* blocks = reinterpret_cast<const Block*>(static_cast<char*>(table) + skip);
++    std::vector<uint32_t> first((header.image_end - header.base >> PieceBits) + 2);
++    uint64_t next = 0;
++    for (uint64_t i = 0; i < header.blocks; ++i) {
++        if (blocks[i].word >= header.code_words ||
++            blocks[i].guest >= header.image_end - header.base ||
++            (i != 0 && blocks[i].guest <= blocks[i - 1].guest)) {
++            munmap(table, header.blocks * sizeof(Block) + skip);
++            return fail("the converted code is damaged");
++        }
++        for (; next <= blocks[i].guest >> PieceBits; ++next) {
++            first[next] = i;
++        }
++    }
++    for (; next < first.size(); ++next) {
++        first[next] = header.blocks;
++    }
++    void* code = mmap(nullptr, header.code_words * 4, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd,
++                      off_t(header.code_at));
++    if (code == MAP_FAILED) { // some places don't let files run
++        code = Copy(fd, header.code_at, header.code_words * 4);
++    }
++    if (code == MAP_FAILED) {
++        munmap(table, header.blocks * sizeof(Block) + skip);
++        return fail("this device doesn't let converted code run");
++    }
++    close(fd);
++    PageBytes = sysconf(_SC_PAGESIZE);
++    Info = header;
++    Code = static_cast<uint32_t*>(code);
++    Blocks = blocks;
++    FirstBlock = std::move(first);
++    IsLoaded = true;
++    return {};
++}
++
++bool IsOn() {
++    static const bool on = [] {
++        const char* path = std::getenv("CATONIX_CONVERTED_CODE");
++        if (path == nullptr || path[0] == '\0') {
++            return false;
++        }
++        const auto problem = Load(path);
++        std::fprintf(stderr, "CATONIX_CONVERTED %s\n",
++                     problem.empty() ? "file is loaded" : problem.c_str());
++        return problem.empty();
++    }();
++    return on;
++}
++
++bool Confirm(uint64_t image_begin, std::span<const std::span<const uint8_t>> parts) {
++    if (!IsOn() || image_begin != Info.image_begin) {
++        return false;
++    }
++    uint64_t hash = 0xCBF29CE484222325;
++    for (const auto& part : parts) {
++        const uint8_t* at = part.data();
++        size_t left = part.size();
++        for (; left >= 8; at += 8, left -= 8) {
++            uint64_t word;
++            std::memcpy(&word, at, 8);
++            hash = (hash ^ word) * 0x9FB21C651E98DF25;
++            hash ^= hash >> 32;
++        }
++        for (; left; ++at, --left) {
++            hash = (hash ^ *at) * 0x100000001B3;
++        }
++    }
++    IsRight = hash == Info.fingerprint;
++    return IsRight;
++}
++
++bool Has(uint64_t rip) {
++    if (!IsRight) {
++        return false;
++    }
++    const uint32_t* host = Find(rip);
++    return host && !LeavesAtOnce(host);
++}
++
++void Run(FEXCore::Core::CpuStateFrame& frame, uint64_t rip) {
++    static thread_local PerThread thread;
++    auto& guest = frame.State;
++    auto& state = thread.state;
++    auto& counters = *thread.counters;
++    if (!thread.cache) {
++        std::fprintf(stderr, "CATONIX_CONVERTED no memory for a thread's jumps\n");
++        std::abort();
++    }
++
++    std::memcpy(state.gregs, guest.gregs, sizeof(state.gregs));
++    std::memcpy(state.xmm, guest.xmm.sse.data, sizeof(state.xmm));
++    std::memcpy(state.ymm_high, guest.avx_high, sizeof(state.ymm_high));
++    uint32_t nzcv;
++    std::memcpy(&nzcv, &guest.flags[24], sizeof(nzcv));
++    state.nzcv = nzcv & 0xF0000000;
++    state.parity = guest.pf_raw;
++    state.fs_base = guest.fs_cached;
++    state.gs_base = guest.gs_cached;
++    state.mxcsr = guest.mxcsr ^ UsualMxcsr;
++    state.fpcr = FpcrOf(guest.mxcsr, true);
++    state.rip = rip;
++    state.reason = UnknownBlock;
++
++    const uint64_t began = Ticks();
++    uint64_t lookups = 0;
++    while (state.reason == UnknownBlock) {
++        const uint32_t* host = Find(state.rip);
++        if (!host) {
++            break;
++        }
++        ++lookups;
++        auto& slot = thread.cache[state.rip % JumpEntries];
++        slot = {state.rip, reinterpret_cast<uint64_t>(host)};
++        catonix_enter_converted(&state, thread.cache, host);
++    }
++    Add(counters.ticks, Ticks() - began);
++    Add(counters.lookups, lookups);
++    Add(counters.entries, 1);
++    const bool inside = state.rip >= Info.image_begin && state.rip < Info.image_end;
++    Add(inside ? counters.gaps : counters.elsewhere, 1);
++
++    std::memcpy(guest.gregs, state.gregs, sizeof(state.gregs));
++    std::memcpy(guest.xmm.sse.data, state.xmm, sizeof(state.xmm));
++    std::memcpy(guest.avx_high, state.ymm_high, sizeof(state.ymm_high));
++    nzcv = static_cast<uint32_t>(state.nzcv);
++    std::memcpy(&guest.flags[24], &nzcv, sizeof(nzcv));
++    guest.pf_raw = static_cast<uint32_t>(state.parity);
++    guest.rip = state.rip;
++    const uint32_t mxcsr = state.mxcsr ^ UsualMxcsr;
++    if (mxcsr != guest.mxcsr) {
++        guest.mxcsr = mxcsr;
++        uint64_t fpcr;
++        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
++        fpcr = (fpcr & ~(7ULL << 22)) | FpcrOf(mxcsr, false);
++        asm volatile("msr fpcr, %0" : : "r"(fpcr));
++    }
++}
++
++bool FixUnaligned(void* context, const siginfo_t* info) noexcept {
++    if (!IsLoaded || info->si_code != BUS_ADRALN) {
++        return false;
++    }
++    auto& registers = static_cast<ucontext_t*>(context)->uc_mcontext;
++    auto* at = reinterpret_cast<uint32_t*>(registers.pc);
++    if (at < Code || at >= Code + Info.code_words) {
++        return false;
++    }
++    const uint32_t word = *at;
++    if ((word & 0x3F200C00) != 0x19000000) { // not an ordered load or store with an offset
++        ++UnalignedInAtomics;
++        return false;
++    }
++    // The place gets the plain instruction: a private copy of its page takes the place of the
++    // file's. Another thread may run in it meanwhile, so the copy is whole before it moves in.
++    const uintptr_t page_bytes = PageBytes;
++    const uintptr_t page = reinterpret_cast<uintptr_t>(at) & ~(page_bytes - 1);
++    void* copy =
++        mmap(nullptr, page_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (copy == MAP_FAILED) {
++        return false;
++    }
++    static std::atomic_flag busy;
++    while (busy.test_and_set(std::memory_order_acquire)) {
++    }
++    std::memcpy(copy, reinterpret_cast<const void*>(page), page_bytes);
++    auto* place = reinterpret_cast<uint32_t*>(static_cast<char*>(copy) +
++                                              (reinterpret_cast<uintptr_t>(at) - page));
++    if ((*place & 0x3F200C00) == 0x19000000) {
++        *place = (*place & ~0x3F200C00U) | 0x38000000U;
++        ++UnalignedPlaces;
++    }
++    __builtin___clear_cache(static_cast<char*>(copy), static_cast<char*>(copy) + page_bytes);
++    const bool moved = mprotect(copy, page_bytes, PROT_READ | PROT_EXEC) == 0 &&
++                       mremap(copy, page_bytes, page_bytes, MREMAP_MAYMOVE | MREMAP_FIXED,
++                              reinterpret_cast<void*>(page)) != MAP_FAILED;
++    if (moved) {
++        __builtin___clear_cache(reinterpret_cast<char*>(page),
++                                reinterpret_cast<char*>(page + page_bytes));
++    }
++    busy.clear(std::memory_order_release);
++    if (!moved) {
++        munmap(copy, page_bytes);
++    }
++    return moved;
++}
++
++std::string Describe() {
++    if (!IsRight) {
++        return {};
++    }
++    uint64_t entries = 0, lookups = 0, elsewhere = 0, gaps = 0, ticks = 0;
++    size_t threads;
++    {
++        std::scoped_lock lock{CountersMutex};
++        threads = AllCounters.size();
++        for (const auto* c : AllCounters) {
++            entries += c->entries.load(std::memory_order_relaxed);
++            lookups += c->lookups.load(std::memory_order_relaxed);
++            elsewhere += c->elsewhere.load(std::memory_order_relaxed);
++            gaps += c->gaps.load(std::memory_order_relaxed);
++            ticks += c->ticks.load(std::memory_order_relaxed);
++        }
++    }
++    uint64_t frequency;
++    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
++    char line[256];
++    std::snprintf(
++        line, sizeof(line),
++        "ran_ms=%llu threads=%zu entries=%llu lookups=%llu left_for_others=%llu gaps=%llu "
++        "unaligned_places=%llu unaligned_atomics=%llu",
++        static_cast<unsigned long long>(ticks * 1000 / std::max<uint64_t>(frequency, 1)), threads,
++        static_cast<unsigned long long>(entries), static_cast<unsigned long long>(lookups),
++        static_cast<unsigned long long>(elsewhere), static_cast<unsigned long long>(gaps),
++        static_cast<unsigned long long>(UnalignedPlaces.load()),
++        static_cast<unsigned long long>(UnalignedInAtomics.load()));
++    return line;
++}
++
++} // namespace Core::Fex::Converted
++
++#endif
+diff --git a/src/core/fex/converted_code.h b/src/core/fex/converted_code.h
+new file mode 100644
+index 0000000..18be9ff
+--- /dev/null
++++ b/src/core/fex/converted_code.h
+@@ -0,0 +1,41 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <cstdint>
++#include <span>
++#include <string>
++
++#include <signal.h>
++
++namespace FEXCore::Core {
++struct CpuStateFrame;
++}
++
++/// Runs ARM64 code that a separate program made from the game's own program, ahead of time and on
++/// this device. Blocks that it does not have stay with the live translator.
++namespace Core::Fex::Converted {
++
++/// True where the launcher named such a file and it could be mapped. Tries it once.
++bool IsOn();
++
++/// Compares the file's fingerprint with the program in memory: its ELF header, then the stored
++/// bytes of each segment in order, before they are relocated. Nothing converted runs until this is
++/// right.
++bool Confirm(uint64_t image_begin, std::span<const std::span<const uint8_t>> parts);
++
++/// True where a block at this guest address can start in converted code.
++bool Has(uint64_t rip);
++
++/// Runs from a guest address until the next one has no converted code, and leaves that in the
++/// frame.
++void Run(FEXCore::Core::CpuStateFrame& frame, uint64_t rip);
++
++/// Handles an ordered access that crosses 16 bytes, which the processor refuses.
++bool FixUnaligned(void* context, const siginfo_t* info) noexcept;
++
++/// One line for the log, or an empty string while it is not in use.
++std::string Describe();
++
++} // namespace Core::Fex::Converted
 diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
-index 2271f97..4c32fea 100644
+index 2271f97..e9483c8 100644
 --- a/src/core/fex/fex_guest_engine.cpp
 +++ b/src/core/fex/fex_guest_engine.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  // SPDX-License-Identifier: MIT
  
  #include "fex_guest_engine.h"
++#include "converted_code.h"
 +#include "host_mappings.h"
  
  // Ucontext layout only — do not include pthread.h here. pthread → semaphore →
  // assert → log → spdlog, which the FEXCore-only guest harness does not provide.
-@@ -25,6 +26,7 @@
+@@ -25,6 +27,7 @@
  #include <algorithm>
  #include <atomic>
  #include <cerrno>
@@ -893,7 +1507,7 @@ index 2271f97..4c32fea 100644
  #include <cstdlib>
  #include <cstring>
  #include <cstdio>
-@@ -140,68 +142,46 @@ bool Contains(const GuestExecutionRange& range, std::uintptr_t address, std::siz
+@@ -140,68 +143,46 @@ bool Contains(const GuestExecutionRange& range, std::uintptr_t address, std::siz
    return rangeEnd >= range.Begin && addressEnd >= address && addressEnd <= rangeEnd;
  }
  
@@ -997,7 +1611,7 @@ index 2271f97..4c32fea 100644
  }
  
  EngineResult<bool> ValidateRequest(const GuestExecutionRequest& request) {
-@@ -225,24 +205,35 @@ EngineResult<bool> ValidateRequest(const GuestExecutionRequest& request) {
+@@ -225,24 +206,35 @@ EngineResult<bool> ValidateRequest(const GuestExecutionRequest& request) {
                     static_cast<unsigned long>(range.Size));
        return Failure(EngineStage::Mapping, EACCES);
      }
@@ -1048,7 +1662,7 @@ index 2271f97..4c32fea 100644
    if (!executableRip || !writableStack) {
      return Failure(EngineStage::Request, EFAULT);
    }
-@@ -262,6 +253,18 @@ public:
+@@ -262,6 +254,18 @@ public:
        const bool traceEnabled = std::getenv("BACHATA_FEX_TRACE") != nullptr;
        FEXCore::Config::Set(FEXCore::Config::CONFIG_X86DISASSEMBLE,
                             traceEnabled ? "1" : "0");
@@ -1067,7 +1681,7 @@ index 2271f97..4c32fea 100644
        FexBlockTraceCount.store(0, std::memory_order_relaxed);
        LogMan::Msg::InstallHandler(FexMessageHandler);
      }
-@@ -690,6 +693,24 @@ public:
+@@ -690,6 +694,24 @@ public:
      PendingOrbisSignal.Flushing = false;
    }
  
@@ -1092,7 +1706,7 @@ index 2271f97..4c32fea 100644
    uint64_t HandleSyscall(FEXCore::Core::CpuStateFrame* frame, FEXCore::HLE::SyscallArguments*) override {
      // Desktop APC ExceptionHandler runs guest handler on the target thread around
      // normal execution. On FEX, host pthread_kill only wakes + queues Pending;
-@@ -710,6 +731,9 @@ public:
+@@ -710,6 +732,9 @@ public:
      for (size_t index = 0; index < hleFrame.xmm.size(); ++index) {
        hleFrame.xmm[index] = {frame->State.xmm.sse.data[index][0], frame->State.xmm.sse.data[index][1]};
      }
@@ -1102,7 +1716,7 @@ index 2271f97..4c32fea 100644
      auto result = Bridge.Invoke(hleFrame);
      if (const auto* error = std::get_if<EngineFailure>(&result)) {
        invocation->Failure = *error;
-@@ -724,6 +748,7 @@ public:
+@@ -724,6 +749,7 @@ public:
        frame->State.xmm.sse.data[index][0] = hleFrame.xmm[index][0];
        frame->State.xmm.sse.data[index][1] = hleFrame.xmm[index][1];
      }
@@ -1110,7 +1724,31 @@ index 2271f97..4c32fea 100644
      invocation->Result = frame->State.gregs[FEXCore::X86State::REG_RAX];
      invocation->WasInvoked = true;
      // Kill often lands while target is blocked inside host futex/HLE. Flush after
-@@ -1487,8 +1512,11 @@ EngineResult<GuestExecutionState> GuestEngine::CallGuest(
+@@ -1009,6 +1035,7 @@ bool HandleGuestSignal(int signal, siginfo_t* info, void* rawContext) noexcept {
+   }
+ 
+   auto* context = reinterpret_cast<ucontext_t*>(rawContext);
++  if (Converted::FixUnaligned(rawContext, info)) return true;
+   const auto pc = static_cast<std::uintptr_t>(context->uc_mcontext.pc);
+   if (!ActiveFexExecution.Context->IsAddressInCodeBuffer(ActiveFexExecution.Thread, pc)) {
+     return false;
+@@ -1334,6 +1361,15 @@ EngineResult<std::unique_ptr<GuestEngine>> GuestEngine::Create(GuestBridge& brid
+   if (!impl->Context->InitCore()) {
+     return fail(Failure(EngineStage::Context, EIO));
+   }
++#ifdef __aarch64__
++  // Code that was converted ahead of time takes over wherever it has a block. With 256 bit registers of
++  // its own the live translator keeps vectors another way.
++  if (!impl->HostFeatures.SupportsSVE256 && Converted::IsOn()) {
++    impl->Context->SetHostCode(Converted::Has, [](void* rip) {
++      Converted::Run(*ActiveFexExecution.Thread->CurrentFrame, reinterpret_cast<uint64_t>(rip));
++    });
++  }
++#endif
+ 
+   return std::unique_ptr<GuestEngine> {new GuestEngine {std::move(impl)}};
+ }
+@@ -1487,8 +1523,11 @@ EngineResult<GuestExecutionState> GuestEngine::CallGuest(
                                           ImplState->Syscalls.get()};
      ImplState->Context->HandleCallback(thread, rip);
    }
@@ -2667,6 +3305,55 @@ index d0e9847..5b49f8d 100644
  #endif
  
  private:
+diff --git a/src/core/module.cpp b/src/core/module.cpp
+index fb4e596..cbe7f30 100644
+--- a/src/core/module.cpp
++++ b/src/core/module.cpp
+@@ -12,11 +12,14 @@
+ #include "core/aerolib/aerolib.h"
+ #include "core/cpu_patches.h"
+ #include "core/libraries/error_codes.h"
++#include "core/linker.h"
+ #include "core/loader/dwarf.h"
+ #include "core/memory.h"
+-#include "core/linker.h"
+ #include "core/module.h"
+ #include "core/tls.h"
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++#include "core/fex/converted_code.h"
++#endif
+ 
+ namespace Core {
+ 
+@@ -275,6 +278,28 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
+             MemoryPatcher::OnGameLoaded();
+         }
+     }
++
++#ifdef SHADPS4_ENABLE_FEX_GUEST_CPU
++    if (Core::Fex::Converted::IsOn()) {
++        std::vector<std::span<const u8>> parts{
++            {reinterpret_cast<const u8*>(&elf_header), sizeof(elf_header)}};
++        u64 lowest = std::numeric_limits<u64>::max();
++        for (const auto& phdr : elf_pheader) {
++            if ((phdr.p_type != PT_LOAD && phdr.p_type != PT_SCE_RELRO) || phdr.p_memsz == 0) {
++                continue;
++            }
++            lowest = std::min<u64>(lowest, phdr.p_vaddr);
++            if (phdr.p_filesz != 0) {
++                parts.emplace_back(reinterpret_cast<const u8*>(base_virtual_addr + phdr.p_vaddr),
++                                   phdr.p_filesz);
++            }
++        }
++        LOG_INFO(Core_Linker, "CATONIX_CONVERTED {}: {}", name,
++                 Core::Fex::Converted::Confirm(base_virtual_addr + lowest, parts)
++                     ? "runs converted code"
++                     : "stays with the live translator");
++    }
++#endif
+ }
+ 
+ void Module::LoadDynamicInfo() {
 diff --git a/src/core/signals.cpp b/src/core/signals.cpp
 index 7d14259..3f67fff 100644
 --- a/src/core/signals.cpp
@@ -2931,10 +3618,10 @@ index 0000000..9ab2d68
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..59519a0
+index 0000000..426724b
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,399 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -2963,6 +3650,7 @@ index 0000000..59519a0
 +#include "common/io_file.h"
 +#include "common/logging/log.h"
 +#include "common/types.h"
++#include "core/fex/converted_code.h"
 +#include "platform/catonix/catonix_android.h"
 +#include "platform/catonix/memory_watch.h"
 +#include "platform/catonix/speed_watch.h"
@@ -3282,6 +3970,9 @@ index 0000000..59519a0
 +             FreePhoneMemoryMb(), gpu.textures >> 20, gpu.kept_textures >> 20, gpu.buffers >> 20,
 +             TakeSceneSize());
 +    LOG_INFO(Render_Vulkan, "CATONIX_SPEED {}", DescribeSpeed(seconds, frames));
++    if (const auto converted = Core::Fex::Converted::Describe(); !converted.empty()) {
++        LOG_INFO(Render_Vulkan, "CATONIX_CONVERTED {}", converted);
++    }
 +    LOG_INFO(Render_Vulkan, "CATONIX_BREAKS per frame:{}", DescribeBreaks(frames));
 +    static u32 windows = 0;
 +    if (++windows % 6 == 0) {

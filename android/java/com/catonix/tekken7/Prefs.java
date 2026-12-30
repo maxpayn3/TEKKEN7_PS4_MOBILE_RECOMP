@@ -39,6 +39,9 @@ final class Prefs {
     void resolution(int v) { p.edit().putInt("resolution", v).apply(); }
     boolean fastCpu() { return p.getBoolean("fast_cpu", false); }
     void fastCpu(boolean v) { p.edit().putBoolean("fast_cpu", v).apply(); }
+    /** Plays with the code that ConvertActivity made. */
+    boolean convertedCode() { return p.getBoolean("converted_code", false); }
+    void convertedCode(boolean v) { p.edit().putBoolean("converted_code", v).apply(); }
     /** Leaves out the shortcuts that make drawing faster. */
     boolean carefulDrawing() { return p.getBoolean("careful_drawing", false); }
     void carefulDrawing(boolean v) { p.edit().putBoolean("careful_drawing", v).apply(); }

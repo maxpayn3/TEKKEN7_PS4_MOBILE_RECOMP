@@ -105,8 +105,8 @@ public final class ConvertActivity extends Activity {
             NativeConverter.write(this, report + "converting\n");
             say("Converting your game's code…");
             report += convert(done -> runOnUiThread(() -> bar.setProgress(done)));
-            result = "Done. The converted code is saved in this app. The game doesn't use it yet: this version "
-                    + "converts and checks, and the log shows what is still missing.";
+            result = "Done. The converted code is saved in this app. To use it, switch on "
+                    + "\"Play with the converted code\" on the main page.";
         } catch (NativeConverter.Stopped e) {
             result = "Stopped. Nothing was saved.";
             report += "stopped\n";

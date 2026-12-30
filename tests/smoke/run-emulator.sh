@@ -121,8 +121,12 @@ adb shell "cat $D/files/native/report.txt" | tr -d '\r' | tee out/native.txt | h
 if grep -q "^functions .* whole" out/native.txt && grep -q 'text="Close"' out/ui.xml; then echo "CHECK PASS converter"; else echo "CHECK FAIL converter"; FAILED=1; fi
 adb shell input keyevent BACK; sleep 2
 
-echo "== crash report"
-fresh; play; sleep 30
+echo "== crash report, with the converted code"
+fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; dump; tap_like "Play with the converted code"; sleep 1
+play; sleep 30
+adb pull $D/files/run out/run-converted > /dev/null; adb pull $D/files/core/shadPS4/log out/log-converted > /dev/null
+grep -ah "CATONIX_CONVERTED" -r out/run-converted out/log-converted | sort -u | head -5 | cut -c1-300
+if grep -q "stage=FIRST_FRAME" out/run-converted/status.txt && grep -aqE "CATONIX_CONVERTED (this processor lacks|.*runs converted code)" -r out/run-converted out/log-converted; then echo "CHECK PASS converted code"; else echo "CHECK FAIL converted code"; cat out/run-converted/status.txt; FAILED=1; fi
 V=$(adb shell pidof $P:game | tr -d '\r'); adb shell kill -11 "$V"; sleep 6
 adb pull $D/files/run out/run-crash > /dev/null; cat out/run-crash/status.txt
 grep -ah "CATONIX_CRASH" -r out/run-crash | grep -v " x[0-9]" | head -12
