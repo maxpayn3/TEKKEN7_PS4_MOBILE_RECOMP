@@ -8,8 +8,8 @@ package com.catonix.tekken7;
  * there but keeps its own picture size.
  */
 final class GameSettings {
-    static final String[] LEVELS = {"As on the PS4 (slowest)", "Balanced (fewer effects)", "Fast (fewest effects)"};
-    static final int DEFAULT_LEVEL = 2;
+    static final String[] LEVELS = {"Original (as on the PS4)", "Fewer effects (faster)", "Fewest effects (fastest)"};
+    static final int DEFAULT_LEVEL = 0;
 
     private GameSettings() {}
 
@@ -34,9 +34,6 @@ final class GameSettings {
         // The engine applies both sections. The second one outranks what a game sets for a console.
         return "[SystemSettings]\n" + lines + "\n[ConsoleVariables]\n" + lines;
     }
-
-    /** One where the core also leaves out what shiny floors mirror, which the game does not let go of. */
-    static int savedShading(int level) { return level >= 2 ? 1 : 0; }
 
     /** True where the last run read the file and never came to a picture: it may be to blame. */
     static boolean stoppedLastRun(String status) {

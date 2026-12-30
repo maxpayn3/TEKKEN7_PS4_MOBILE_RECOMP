@@ -42,10 +42,9 @@ final class Prefs {
     /** Leaves out the shortcuts that make drawing faster. */
     boolean carefulDrawing() { return p.getBoolean("careful_drawing", false); }
     void carefulDrawing(boolean v) { p.edit().putBoolean("careful_drawing", v).apply(); }
-    /** Which of GameSettings.LEVELS the player wants. */
-    int picture() { return Math.min(p.getInt("picture", GameSettings.DEFAULT_LEVEL), GameSettings.LEVELS.length - 1); }
-    void picture(int v) { p.edit().putInt("picture", v).apply(); }
-    int savedShading() { return p.getInt("saved_shading", 0); }
+    /** Which of GameSettings.LEVELS the player wants. Older versions kept a faster one under "picture". */
+    int picture() { return Math.min(p.getInt("picture_level", GameSettings.DEFAULT_LEVEL), GameSettings.LEVELS.length - 1); }
+    void picture(int v) { p.edit().putInt("picture_level", v).apply(); }
     /** What the last start really used, for the log. */
     String pictureNote() { return p.getString("picture_note", ""); }
 
@@ -59,8 +58,7 @@ final class Prefs {
         File file = new File(settingsDir(context), "engine.ini");
         Files.createDirectories(settingsDir(context).toPath());
         Files.write(file.toPath(), text.getBytes(StandardCharsets.UTF_8));
-        p.edit().putInt("saved_shading", leaveOut ? 0 : GameSettings.savedShading(picture()))
-                .putString("picture_note", GameSettings.LEVELS[picture()]
+        p.edit().putString("picture_note", GameSettings.LEVELS[picture()]
                 + (leaveOut ? ", left out: the run before showed no picture" : "")).commit(); // the game runs in a process of its own
     }
 

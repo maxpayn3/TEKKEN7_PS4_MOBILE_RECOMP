@@ -3807,35 +3807,6 @@ index 0000000..de68d5a
 +GpuMemory LastGpuMemory();
 +
 +} // namespace Platform::Catonix
-diff --git a/src/platform/catonix/saved_shading.h b/src/platform/catonix/saved_shading.h
-new file mode 100644
-index 0000000..0766912
---- /dev/null
-+++ b/src/platform/catonix/saved_shading.h
-@@ -0,0 +1,23 @@
-+// SPDX-FileCopyrightText: Copyright 2026 CATONIX
-+// SPDX-License-Identifier: GPL-2.0-or-later
-+
-+#pragma once
-+
-+#include <cstdlib>
-+#include <cstring>
-+
-+namespace Platform::Catonix {
-+
-+/// The player gives up what shiny floors mirror. The game draws it whatever its settings file says.
-+///
-+/// Shading several pixels at once saves more, but this game lights skin in a chessboard pattern,
-+/// colour in one pixel and shine in the next, so faces lose their colour with it.
-+inline bool IsShadingSaved() {
-+    static const bool is_saved = [] {
-+        const char* const value = std::getenv("CATONIX_SAVED_SHADING");
-+        return value != nullptr && std::strcmp(value, "1") == 0;
-+    }();
-+    return is_saved;
-+}
-+
-+} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/speed_watch.cpp b/src/platform/catonix/speed_watch.cpp
 new file mode 100644
 index 0000000..30683f5
@@ -4427,6 +4398,34 @@ index 0000000..c82fe4c
 +void StartStallReport();
 +
 +} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/uniform_constants.h b/src/platform/catonix/uniform_constants.h
+new file mode 100644
+index 0000000..da78196
+--- /dev/null
++++ b/src/platform/catonix/uniform_constants.h
+@@ -0,0 +1,22 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++namespace Platform::Catonix {
++
++/// Constants up to this size get their own aligned copy for each draw anyway.
++inline constexpr unsigned MaxUniformBytes = 16 * 1024;
++
++/// Set once, before the first shader is translated: the device checks the real size of a uniform
++/// buffer, and the player did not ask for careful drawing.
++inline bool& UniformConstantsSwitch() {
++    static bool are_uniform = false;
++    return are_uniform;
++}
++
++inline bool AreConstantsUniform() {
++    return UniformConstantsSwitch();
++}
++
++} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/work_profile.cpp b/src/platform/catonix/work_profile.cpp
 new file mode 100644
 index 0000000..676df8f
@@ -4846,13 +4845,20 @@ index 30bc68d..929f108 100644
          }
          if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
-index b0ddd58..36c8b01 100644
+index b0ddd58..07cbd5e 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
 +++ b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
-@@ -81,9 +81,33 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
-     return result;
- }
- 
+@@ -75,15 +75,36 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+     if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
+         index = ctx.OpIAdd(ctx.U32[1], index, offset);
+     }
+-    const auto [id, pointer_type] = buffer.Alias(PointerType::U32);
+-    const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, index)};
+-    const Id result{ctx.OpLoad(ctx.U32[1], ptr)};
+-    return result;
++    return ctx.OpLoad(ctx.U32[1], ctx.WordPointer(buffer, PointerType::U32, index));
++}
++
 +/// The layer that a pixel is in.
 +static Id PixelLayer(EmitContext& ctx) {
 +    if (!ctx.runtime_info.fs_info.layer_from_push) {
@@ -4872,8 +4878,8 @@ index b0ddd58..36c8b01 100644
 +    const auto& input = fs_info.inputs[param_index];
 +    return fs_info.layer_param != 0 && input.is_flat &&
 +           input.param_index * 4u + comp + 1u == fs_info.layer_param;
-+}
-+
+ }
+ 
  Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
      if (IR::IsParam(attr)) {
          const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};
@@ -4883,7 +4889,7 @@ index b0ddd58..36c8b01 100644
          const auto& param{ctx.input_params.at(param_index)};
          const Id value = [&] {
              if (param.is_array) {
-@@ -115,9 +139,8 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
+@@ -115,9 +136,8 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
      switch (attr) {
      case IR::Attribute::Position0:
          ASSERT(ctx.l_stage == LogicalStage::Geometry);
@@ -4895,7 +4901,7 @@ index b0ddd58..36c8b01 100644
      case IR::Attribute::FragCoord:
          return ctx.OpLoad(ctx.F32[1],
                            ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)));
-@@ -168,6 +191,9 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
+@@ -168,6 +188,9 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
      case IR::Attribute::SampleIndex:
          return ctx.OpLoad(ctx.U32[1], ctx.sample_index);
      case IR::Attribute::RenderTargetIndex:
@@ -4905,6 +4911,45 @@ index b0ddd58..36c8b01 100644
          return ctx.OpLoad(ctx.U32[1], ctx.output_layer);
      case IR::Attribute::PrimitiveId:
          return ctx.OpLoad(ctx.U32[1], ctx.primitive_id);
+@@ -336,12 +359,11 @@ static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
+         address = ctx.OpIAdd(ctx.U32[1], address, offset);
+     }
+     const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
+-    const auto [id, pointer_type] = spv_buffer.Alias(alias);
+ 
+     boost::container::static_vector<Id, N> ids;
+     for (u32 i = 0; i < N; i++) {
+         const Id index_i = i == 0 ? address : ctx.OpIAdd(ctx.U32[1], address, ctx.ConstU32(i));
+-        const Id ptr_i = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, index_i);
++        const Id ptr_i = ctx.WordPointer(spv_buffer, alias, index_i);
+         const Id result_i = ctx.OpLoad(data_types[1], ptr_i);
+         ids.push_back(result_i);
+     }
+diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
+index 2d088a4..c666986 100644
+--- a/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "platform/catonix/uniform_constants.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
+ #include "shader_recompiler/backend/spirv/fma_split_diag.h"
+ #include "shader_recompiler/backend/spirv/recip_refine_fix.h"
+@@ -9,7 +10,11 @@
+ namespace Shader::Backend::SPIRV {
+ 
+ Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
+-    ctx.Decorate(op, spv::Decoration::NoContraction);
++    // A pixel's colour bears the last bit of a multiply-add. Positions don't: two shaders that
++    // place the same triangle have to agree on its depth.
++    if (ctx.l_stage != LogicalStage::Fragment || !Platform::Catonix::AreConstantsUniform()) {
++        ctx.Decorate(op, spv::Decoration::NoContraction);
++    }
+     return op;
+ }
+ 
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp
 index 48aa9f8..f13ed55 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_quad_rect.cpp
@@ -4972,10 +5017,36 @@ index d574b44..035df78 100644
  }
  
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
-index dcb75bc..2a13ac7 100644
+index dcb75bc..4809a6d 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
 +++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
-@@ -347,7 +347,9 @@ void EmitContext::DefineInputs() {
+@@ -218,12 +218,11 @@ Id EmitContext::GetBufferSize(const u32 sharp_idx) {
+     // Can this be done with memory access? Like we do now with ReadConst
+     const auto& srt_flatbuf = buffers[flatbuf_index];
+     ASSERT(srt_flatbuf.buffer_type == BufferType::Flatbuf);
+-    const auto [id, pointer_type] = srt_flatbuf.Alias(PointerType::U32);
+ 
+     const auto rsrc1{
+-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 1)))};
++        OpLoad(U32[1], WordPointer(srt_flatbuf, PointerType::U32, ConstU32(sharp_idx + 1)))};
+     const auto rsrc2{
+-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 2)))};
++        OpLoad(U32[1], WordPointer(srt_flatbuf, PointerType::U32, ConstU32(sharp_idx + 2)))};
+ 
+     const auto stride{OpBitFieldUExtract(U32[1], rsrc1, ConstU32(16u), ConstU32(14u))};
+     const auto num_records{rsrc2};
+@@ -241,8 +240,8 @@ void EmitContext::DefineBufferProperties() {
+         auto& buffer = buffers[i];
+         const auto& desc = info.buffers[i];
+         const u32 binding = buffer.binding;
+-        if (buffer.buffer_type != BufferType::Guest) {
+-            continue;
++        if (buffer.buffer_type != BufferType::Guest || !desc.IsStorage(desc.GetSharp(info))) {
++            continue; // starts where the shader expects it
+         }
+ 
+         const u32 half = PushData::BufOffsetIndex + (binding >> 4);
+@@ -347,7 +346,9 @@ void EmitContext::DefineInputs() {
              front_facing =
                  DefineVariable(U1[1], spv::BuiltIn::FrontFacing, spv::StorageClass::Input);
          }
@@ -4986,7 +5057,7 @@ index dcb75bc..2a13ac7 100644
              output_layer = DefineVariable(U32[1], spv::BuiltIn::Layer, spv::StorageClass::Input);
              Decorate(output_layer, spv::Decoration::Flat);
          }
-@@ -416,8 +418,13 @@ void EmitContext::DefineInputs() {
+@@ -416,8 +417,13 @@ void EmitContext::DefineInputs() {
              }
              const IR::Attribute param = IR::Attribute::Param0 + i;
              const u32 num_components = info.loads.NumComponents(param);
@@ -5002,7 +5073,7 @@ index dcb75bc..2a13ac7 100644
              const Id attr_id = [&] {
                  const auto bind_location = input.param_index + (has_clip_distance_inputs ? 1 : 0);
                  if (primary == Qualifier::PerVertex &&
-@@ -439,8 +446,9 @@ void EmitContext::DefineInputs() {
+@@ -439,8 +445,9 @@ void EmitContext::DefineInputs() {
                  Decorate(attr_id, auxiliary == Qualifier::Centroid ? spv::Decoration::Centroid
                                                                     : spv::Decoration::Sample);
              }
@@ -5014,7 +5085,7 @@ index dcb75bc..2a13ac7 100644
          }
  
          if (has_clip_distance_inputs) {
-@@ -468,25 +476,19 @@ void EmitContext::DefineInputs() {
+@@ -468,25 +475,19 @@ void EmitContext::DefineInputs() {
          break;
      case LogicalStage::Geometry: {
          primitive_id = DefineVariable(U32[1], spv::BuiltIn::PrimitiveId, spv::StorageClass::Input);
@@ -5050,7 +5121,7 @@ index dcb75bc..2a13ac7 100644
              const Id type{TypeArray(F32[4], ConstU32(num_verts_in))};
              const Id id{DefineInput(type, param_id)};
              Name(id, fmt::format("gs_in_attr{}", param_id));
-@@ -554,20 +556,22 @@ void EmitContext::DefineVertexBlock() {
+@@ -554,20 +555,22 @@ void EmitContext::DefineVertexBlock() {
      const u32 used_cull = info.stores.UsedCount(IR::Attribute::CullDistance);
      const auto arrays = SelectClipCullArrays(
          used_clip, used_cull, profile.max_clip_distances, profile.max_cull_distances,
@@ -5077,7 +5148,7 @@ index dcb75bc..2a13ac7 100644
          return DefineVariable(type, builtin, spv::StorageClass::Output, initializer);
      };
      if (arrays.clip_size != 0) {
-@@ -580,9 +584,13 @@ void EmitContext::DefineVertexBlock() {
+@@ -580,9 +583,13 @@ void EmitContext::DefineVertexBlock() {
          output_point_size =
              DefineVariable(F32[1], spv::BuiltIn::PointSize, spv::StorageClass::Output);
      }
@@ -5092,7 +5163,7 @@ index dcb75bc..2a13ac7 100644
      if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
          output_viewport_index =
              DefineVariable(U32[1], spv::BuiltIn::ViewportIndex, spv::StorageClass::Output);
-@@ -604,6 +612,10 @@ void EmitContext::DefineOutputs() {
+@@ -604,6 +611,10 @@ void EmitContext::DefineOutputs() {
              const bool needs_clip_distance_emulation =
                  stage == Stage::Vertex && profile.needs_clip_distance_emulation &&
                  info.stores.GetAny(IR::Attribute::ClipDistance);
@@ -5103,7 +5174,7 @@ index dcb75bc..2a13ac7 100644
              u32 num_attrs = 0u;
              for (u32 i = 0; i < IR::NumParams; i++) {
                  const IR::Attribute param{IR::Attribute::Param0 + i};
-@@ -611,11 +623,13 @@ void EmitContext::DefineOutputs() {
+@@ -611,11 +622,13 @@ void EmitContext::DefineOutputs() {
                      continue;
                  }
                  const u32 num_components = info.stores.NumComponents(param);
@@ -5121,7 +5192,7 @@ index dcb75bc..2a13ac7 100644
                  ++num_attrs;
              }
  
-@@ -739,7 +753,7 @@ void EmitContext::DefineOutputs() {
+@@ -739,7 +752,7 @@ void EmitContext::DefineOutputs() {
  void EmitContext::DefinePushDataBlock() {
      // Create push constants block for instance steps rates
      const Id struct_type{Name(TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[4],
@@ -5130,7 +5201,7 @@ index dcb75bc..2a13ac7 100644
                                "AuxData")};
      Decorate(struct_type, spv::Decoration::Block);
      MemberName(struct_type, PushData::XOffsetIndex, "xoffset");
-@@ -753,6 +767,7 @@ void EmitContext::DefinePushDataBlock() {
+@@ -753,6 +766,7 @@ void EmitContext::DefinePushDataBlock() {
      MemberName(struct_type, PushData::BufOffsetIndex + 0, "buf_offsets0");
      MemberName(struct_type, PushData::BufOffsetIndex + 1, "buf_offsets1");
      MemberName(struct_type, PushData::BufOffsetIndex + 2, "buf_offsets2");
@@ -5138,7 +5209,7 @@ index dcb75bc..2a13ac7 100644
      MemberDecorate(struct_type, PushData::XOffsetIndex, spv::Decoration::Offset, 0U);
      MemberDecorate(struct_type, PushData::YOffsetIndex, spv::Decoration::Offset, 4U);
      MemberDecorate(struct_type, PushData::XScaleIndex, spv::Decoration::Offset, 8U);
-@@ -764,6 +779,7 @@ void EmitContext::DefinePushDataBlock() {
+@@ -764,17 +778,32 @@ void EmitContext::DefinePushDataBlock() {
      MemberDecorate(struct_type, PushData::BufOffsetIndex + 0, spv::Decoration::Offset, 80U);
      MemberDecorate(struct_type, PushData::BufOffsetIndex + 1, spv::Decoration::Offset, 96U);
      MemberDecorate(struct_type, PushData::BufOffsetIndex + 2, spv::Decoration::Offset, 112U);
@@ -5146,7 +5217,38 @@ index dcb75bc..2a13ac7 100644
      push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);
      Name(push_data_block, "push_data");
      interfaces.push_back(push_data_block);
-@@ -840,9 +856,9 @@ void EmitContext::DefineBuffers() {
+ }
+ 
++Id EmitContext::WordPointer(const BufferDefinition& buffer, PointerType alias, Id index) {
++    const auto& [id, pointer_type] = buffer.Alias(alias);
++    if (!buffer.is_uniform) {
++        return OpAccessChain(pointer_type, id, u32_zero_value, index);
++    }
++    return OpAccessChain(pointer_type, id, u32_zero_value,
++                         OpShiftRightLogical(U32[1], index, ConstU32(2U)),
++                         OpBitwiseAnd(U32[1], index, ConstU32(3U)));
++}
++
+ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_written, u32 elem_shift,
+                                                  BufferType buffer_type, Id data_type) {
+     // Define array type.
++    if (!is_storage) {
++        ASSERT(elem_shift == 2);
++        elem_shift = 4;
++    }
+     const Id max_num_items = ConstU32(u32(profile.max_ubo_size) >> elem_shift);
+     const Id record_array_type{is_storage ? TypeRuntimeArray(data_type)
+-                                          : TypeArray(data_type, max_num_items)};
++                                          : TypeArray(TypeVector(data_type, 4), max_num_items)};
+     // Define block struct type. Don't perform decorations twice on the same Id.
+     const Id struct_type{TypeStruct(record_array_type)};
+     if (std::ranges::find(buf_type_ids, record_array_type.value, &Id::value) ==
+@@ -836,13 +865,14 @@ void EmitContext::DefineBuffers() {
+ 
+         // Define aliases depending on the shader usage.
+         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
++        spv_buffer.is_uniform = !is_storage;
+         if (True(desc.used_types & IR::Type::U64)) {
              spv_buffer.Alias(PointerType::U64) =
                  DefineBuffer(is_storage, desc.is_written, 3, desc.buffer_type, U64);
          }
@@ -5159,7 +5261,7 @@ index dcb75bc..2a13ac7 100644
          if (True(desc.used_types & IR::Type::U32) || force_buffer0_u32_alias) {
              spv_buffer.Alias(PointerType::U32) =
                  DefineBuffer(is_storage, desc.is_written, 2, desc.buffer_type, U32[1]);
-@@ -942,7 +958,12 @@ spv::ImageFormat GetFormat(const AmdGpu::Image& image) {
+@@ -942,7 +972,12 @@ spv::ImageFormat GetFormat(const AmdGpu::Image& image) {
  
  Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
      const auto image = desc.GetSharp(ctx.info);
@@ -5174,7 +5276,7 @@ index dcb75bc..2a13ac7 100644
      const u32 sampled = desc.is_written ? 2 : 1;
      switch (type) {
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
-index b5a416a..1a8ed84 100644
+index b5a416a..d896e81 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 +++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 @@ -84,6 +84,13 @@ public:
@@ -5191,7 +5293,20 @@ index b5a416a..1a8ed84 100644
      [[nodiscard]] Id DefineVariable(Id type, std::optional<spv::BuiltIn> builtin,
                                      spv::StorageClass storage_class,
                                      std::optional<Id> initializer = std::nullopt) {
-@@ -256,6 +263,7 @@ public:
+@@ -183,11 +190,7 @@ public:
+     Id EmitFlatbufferLoad(Id flatbuf_offset) {
+         const auto& flatbuf_buffer{buffers[flatbuf_index]};
+         ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
+-        const auto [flatbuf_buffer_id, flatbuf_pointer_type] =
+-            flatbuf_buffer.aliases[u32(PointerType::U32)];
+-        const auto ptr{
+-            OpAccessChain(flatbuf_pointer_type, flatbuf_buffer_id, u32_zero_value, flatbuf_offset)};
+-        return OpLoad(U32[1], ptr);
++        return OpLoad(U32[1], WordPointer(flatbuf_buffer, PointerType::U32, flatbuf_offset));
+     }
+ 
+     Info& info;
+@@ -256,6 +259,7 @@ public:
      Id instance_id{};
      Id push_data_block{};
      Id base_vertex{};
@@ -5199,6 +5314,25 @@ index b5a416a..1a8ed84 100644
      Id frag_coord{};
      Id front_facing{};
      Id frag_depth{};
+@@ -336,6 +340,8 @@ public:
+         BufferType buffer_type;
+         std::array<Id, u32(PointerSize::NumClass)> offsets;
+         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
++        /// The words lie in vectors of four, the only layout that every driver takes for these.
++        bool is_uniform{};
+ 
+         template <class Self>
+         auto& Alias(this Self& self, PointerType alias) {
+@@ -348,6 +354,9 @@ public:
+         }
+     };
+ 
++    /// Where a word of 32 bits lies in a buffer.
++    Id WordPointer(const BufferDefinition& buffer, PointerType alias, Id index);
++
+     Bindings& binding;
+     boost::container::small_vector<Id, 16> buf_type_ids;
+     boost::container::small_vector<BufferDefinition, 16> buffers;
 diff --git a/src/shader_recompiler/frontend/copy_shader.cpp b/src/shader_recompiler/frontend/copy_shader.cpp
 index ff3045b..20f0c13 100644
 --- a/src/shader_recompiler/frontend/copy_shader.cpp
@@ -5633,10 +5767,50 @@ index a75d36b..539aec9 100644
      }
      default:
 diff --git a/src/shader_recompiler/resource.h b/src/shader_recompiler/resource.h
-index 2ac5463..c0654ad 100644
+index 2ac5463..55ca240 100644
 --- a/src/shader_recompiler/resource.h
 +++ b/src/shader_recompiler/resource.h
-@@ -163,6 +163,7 @@ struct PushData {
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include "common/types.h"
++#include "platform/catonix/uniform_constants.h"
+ #include "shader_recompiler/ir/type.h"
+ #include "video_core/amdgpu/resource.h"
+ 
+@@ -48,10 +49,17 @@ struct BufferResource {
+         // either compile a lot of shader specializations to handle each size or just force it to
+         // the maximum possible size always. However, for some vendors the shader-supplied size is
+         // used for bounds checking uniform buffer accesses, so the latter would effectively turn
+-        // off buffer robustness behavior. Instead, force storage buffers which are bounds checked
+-        // using the actual buffer size. We are assuming the performance hit from this is
+-        // acceptable.
+-        return true; // buffer.GetSize() > profile.max_ubo_size || is_written;
++        // off buffer robustness behavior, unless the device has robustBufferAccess2. Those get
++        // uniform buffers for what the game itself reads as constants: a phone's GPU keeps them
++        // next to the shader, while every read of a storage buffer goes out to memory.
++        if (!Platform::Catonix::AreConstantsUniform() || is_written || is_formatted ||
++            (static_cast<u32>(used_types) &
++             ~(static_cast<u32>(IR::Type::U32) | static_cast<u32>(IR::Type::F32))) != 0) {
++            return true;
++        }
++        return !(buffer_type == BufferType::Flatbuf ||
++                 (buffer_type == BufferType::Guest && used_as_readconst &&
++                  buffer.GetSize() <= Platform::Catonix::MaxUniformBytes));
+     }
+ 
+     constexpr AmdGpu::Buffer GetSharp(const auto& info) const noexcept {
+@@ -96,8 +104,7 @@ struct ImageResource {
+     }
+ 
+     AmdGpu::ImageType GetHostViewType(const AmdGpu::Image& sharp) const noexcept {
+-        return Is1DHostedAs2D(sharp) ? AmdGpu::ImageType::Color2D
+-                                    : sharp.GetViewType(is_array);
++        return Is1DHostedAs2D(sharp) ? AmdGpu::ImageType::Color2D : sharp.GetViewType(is_array);
+     }
+ 
+     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
+@@ -163,6 +170,7 @@ struct PushData {
      static constexpr u32 YScaleIndex = 3;
      static constexpr u32 UdRegsIndex = 4;
      static constexpr u32 BufOffsetIndex = UdRegsIndex + NUM_USER_DATA_REGS / 4;
@@ -5644,7 +5818,7 @@ index 2ac5463..c0654ad 100644
  
      float xoffset;
      float yoffset;
-@@ -170,12 +171,15 @@ struct PushData {
+@@ -170,12 +178,15 @@ struct PushData {
      float yscale;
      std::array<u32, NUM_USER_DATA_REGS> ud_regs;
      std::array<u8, NUM_BUFFERS> buf_offsets;
@@ -6040,7 +6214,7 @@ index ba5dbfa..984acfb 100644
  };
  
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 7e83c4c..3f9fa5c 100644
+index 7e83c4c..87842d5 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -9,6 +9,8 @@
@@ -6075,7 +6249,43 @@ index 7e83c4c..3f9fa5c 100644
      if (bind_path == VertexBufferBindPath::Core) {
          cmdbuf.bindVertexBuffers(0, num_buffers, host_buffers.data(), host_offsets.data());
      } else {
-@@ -402,6 +408,7 @@ std::pair<Buffer*, u32> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, b
+@@ -385,6 +391,35 @@ void BufferCache::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds,
+     });
+ }
+ 
++std::pair<Buffer*, u32> BufferCache::CopyToStream(const Buffer& from, u32 offset, u32 size,
++                                                  u32 alignment) {
++    const u32 to = static_cast<u32>(stream_buffer.Map(size, alignment).second);
++    stream_buffer.Commit();
++    const auto barrier = [&](vk::Buffer buffer, u32 at, vk::AccessFlags2 before,
++                             vk::AccessFlags2 after) {
++        return vk::BufferMemoryBarrier2{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++            .srcAccessMask = before,
++            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
++            .dstAccessMask = after,
++            .buffer = buffer,
++            .offset = at,
++            .size = size,
++        };
++    };
++    scheduler.EndRendering();
++    const auto cmdbuf = scheduler.CommandBuffer();
++    const auto made = barrier(from.Handle(), offset, vk::AccessFlagBits2::eMemoryWrite,
++                              vk::AccessFlagBits2::eTransferRead);
++    cmdbuf.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &made});
++    cmdbuf.copyBuffer(from.Handle(), stream_buffer.Handle(),
++                      vk::BufferCopy{.srcOffset = offset, .dstOffset = to, .size = size});
++    const auto copied = barrier(stream_buffer.Handle(), to, vk::AccessFlagBits2::eTransferWrite,
++                                vk::AccessFlagBits2::eUniformRead);
++    cmdbuf.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &copied});
++    return {&stream_buffer, to};
++}
++
+ std::pair<Buffer*, u32> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, bool is_written,
+                                                   bool is_texel_buffer, BufferId buffer_id) {
+     // Guest VA 0 is a host nullptr. StreamBuffer::Copy memcpy's the address
+@@ -402,6 +437,7 @@ std::pair<Buffer*, u32> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, b
          buffer_id = FindBuffer(device_addr, size);
      }
      Buffer& buffer = slot_buffers[buffer_id];
@@ -6083,7 +6293,7 @@ index 7e83c4c..3f9fa5c 100644
      SynchronizeBuffer(buffer, device_addr, size, is_written, is_texel_buffer);
      if (is_written) {
          gpu_modified_ranges.Add(device_addr, size);
-@@ -460,11 +467,12 @@ std::pair<Buffer*, u32> BufferCache::AcquireImageStagingSlot(u32 size) {
+@@ -460,11 +496,12 @@ std::pair<Buffer*, u32> BufferCache::AcquireImageStagingSlot(u32 size) {
      const u32 target = image_staging_slots.empty()
                             ? kImageStagingInitialSlots
                             : static_cast<u32>(std::min<size_t>(image_staging_slots.size() + 1,
@@ -6100,7 +6310,7 @@ index 7e83c4c..3f9fa5c 100644
          slot.capacity = need;
          image_staging_slots.push_back(std::move(slot));
          LOG_WARNING(Render_Vulkan,
-@@ -479,8 +487,8 @@ std::pair<Buffer*, u32> BufferCache::AcquireImageStagingSlot(u32 size) {
+@@ -479,8 +516,8 @@ std::pair<Buffer*, u32> BufferCache::AcquireImageStagingSlot(u32 size) {
  
      if (image_staging_slots.size() < kImageStagingMaxSlots) {
          ImageStagingSlot slot{};
@@ -6111,7 +6321,7 @@ index 7e83c4c..3f9fa5c 100644
          slot.capacity = need;
          image_staging_slots.push_back(std::move(slot));
          LOG_WARNING(Render_Vulkan,
-@@ -659,16 +667,14 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
+@@ -659,16 +696,14 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
      // skipped SynchronizeBuffer and copied sparse guest memory into host-visible
      // staging → black floors + blocky garbage textures (Bloodborne on Adreno 750).
      // Enable with BACHATA_STAGING_FHD_RING=1 (or debug.bachata.staging_fhd_ring=1).
@@ -6130,7 +6340,7 @@ index 7e83c4c..3f9fa5c 100644
          return {buf, offset};
      }
  
-@@ -677,6 +683,7 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
+@@ -677,6 +712,7 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
      if (buffer_id) {
          if (Buffer& buffer = slot_buffers[buffer_id]; buffer.IsInBounds(gpu_addr, size)) {
              EnsureDetileSourceWritable(buffer, size);
@@ -6138,7 +6348,7 @@ index 7e83c4c..3f9fa5c 100644
              SynchronizeBuffer(buffer, gpu_addr, size, false, false);
              return {&buffer, buffer.Offset(gpu_addr)};
          }
-@@ -686,6 +693,9 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
+@@ -686,6 +722,9 @@ std::pair<Buffer*, u32> BufferCache::ObtainBufferForImage(VAddr gpu_addr, u32 si
          return ObtainBuffer(gpu_addr, size, false, false);
      }
  
@@ -6148,7 +6358,7 @@ index 7e83c4c..3f9fa5c 100644
      // Baseline: CPU copy into shared staging StreamBuffer ring.
      const auto [data, offset] = staging_buffer.Map(size, 16);
      memory->CopySparseMemory(gpu_addr, data, size);
-@@ -811,6 +821,7 @@ void BufferCache::JoinOverlap(BufferId new_buffer_id, BufferId overlap_id,
+@@ -811,6 +850,7 @@ void BufferCache::JoinOverlap(BufferId new_buffer_id, BufferId overlap_id,
          .dstOffset = dst_base_offset,
          .size = overlap.SizeBytes(),
      };
@@ -6156,7 +6366,7 @@ index 7e83c4c..3f9fa5c 100644
      scheduler.EndRendering();
      const auto cmdbuf = scheduler.CommandBuffer();
  
-@@ -852,6 +863,7 @@ void BufferCache::JoinOverlap(BufferId new_buffer_id, BufferId overlap_id,
+@@ -852,6 +892,7 @@ void BufferCache::JoinOverlap(BufferId new_buffer_id, BufferId overlap_id,
  }
  
  BufferId BufferCache::CreateBuffer(VAddr device_addr, u32 wanted_size) {
@@ -6164,7 +6374,7 @@ index 7e83c4c..3f9fa5c 100644
      const VAddr device_addr_end = Common::AlignUp(device_addr + wanted_size, CACHING_PAGESIZE);
      device_addr = Common::AlignDown(device_addr, CACHING_PAGESIZE);
      wanted_size = static_cast<u32>(device_addr_end - device_addr);
-@@ -888,7 +900,9 @@ void BufferCache::ChangeRegister(BufferId buffer_id) {
+@@ -888,7 +929,9 @@ void BufferCache::ChangeRegister(BufferId buffer_id) {
      const VAddr device_addr_end = device_addr_begin + size;
      const u64 page_begin = device_addr_begin / CACHING_PAGESIZE;
      const u64 page_end = Common::DivCeil(device_addr_end, CACHING_PAGESIZE);
@@ -6175,7 +6385,7 @@ index 7e83c4c..3f9fa5c 100644
      for (u64 page = page_begin; page != page_end; ++page) {
          if constexpr (insert) {
              page_table[page].buffer_id = buffer_id;
-@@ -905,14 +919,18 @@ void BufferCache::ChangeRegister(BufferId buffer_id) {
+@@ -905,14 +948,18 @@ void BufferCache::ChangeRegister(BufferId buffer_id) {
              vk::DeviceAddress addr = buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS);
              bda_addrs.push_back(addr);
          }
@@ -6198,7 +6408,7 @@ index 7e83c4c..3f9fa5c 100644
          buffer_ranges.Subtract(buffer.CpuAddr(), buffer.SizeBytes());
      }
  }
-@@ -931,6 +949,17 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size,
+@@ -931,6 +978,17 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size,
          },
          [&] { src_buffer = UploadCopies(buffer, copies, total_size_bytes); });
  
@@ -6216,7 +6426,7 @@ index 7e83c4c..3f9fa5c 100644
      if (src_buffer) {
          scheduler.EndRendering();
          const auto cmdbuf = scheduler.CommandBuffer();
-@@ -1058,6 +1087,45 @@ void BufferCache::SynchronizeBuffersInRange(VAddr device_addr, u64 size) {
+@@ -1058,6 +1116,45 @@ void BufferCache::SynchronizeBuffersInRange(VAddr device_addr, u64 size) {
          u32 size = static_cast<u32>(end - start);
          SynchronizeBuffer(buffer, start, size, false, false);
      });
@@ -6262,7 +6472,7 @@ index 7e83c4c..3f9fa5c 100644
  }
  
  void BufferCache::WriteDataBuffer(Buffer& buffer, VAddr address, const void* value, u32 num_bytes) {
-@@ -1126,19 +1194,30 @@ void BufferCache::RunGarbageCollector() {
+@@ -1126,19 +1223,30 @@ void BufferCache::RunGarbageCollector() {
      if (total_used_memory < trigger_gc_memory) {
          return;
      }
@@ -6303,7 +6513,7 @@ index 7e83c4c..3f9fa5c 100644
  
  void BufferCache::TouchBuffer(const Buffer& buffer) {
 diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
-index fce109a..30fe46d 100644
+index fce109a..2332ab5 100644
 --- a/src/video_core/buffer_cache/buffer_cache.h
 +++ b/src/video_core/buffer_cache/buffer_cache.h
 @@ -4,6 +4,7 @@
@@ -6338,7 +6548,18 @@ index fce109a..30fe46d 100644
      static constexpr s64 TARGET_GC_THRESHOLD = 8_GB;
  
      struct PageData {
-@@ -168,6 +180,15 @@ public:
+@@ -128,6 +140,10 @@ public:
+     void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds);
+ 
+     /// Obtains a buffer for the specified region.
++    /// Copies a part of a buffer on the GPU to a place with the wanted alignment.
++    [[nodiscard]] std::pair<Buffer*, u32> CopyToStream(const Buffer& from, u32 offset, u32 size,
++                                                       u32 alignment);
++
+     [[nodiscard]] std::pair<Buffer*, u32> ObtainBuffer(VAddr gpu_addr, u32 size, bool is_written,
+                                                        bool is_texel_buffer = false,
+                                                        BufferId buffer_id = {});
+@@ -168,6 +184,15 @@ public:
      /// Runs the garbage collector.
      void RunGarbageCollector();
  
@@ -6354,7 +6575,7 @@ index fce109a..30fe46d 100644
  private:
      template <typename Func>
      void ForEachBufferInRange(VAddr device_addr, u64 size, Func&& func) {
-@@ -210,6 +231,12 @@ private:
+@@ -210,6 +235,13 @@ private:
  
      void TouchBuffer(const Buffer& buffer);
  
@@ -6362,12 +6583,13 @@ index fce109a..30fe46d 100644
 +    void MarkUsed(VAddr device_addr, u64 size);
 +
 +    /// False only when nothing recorded since the last submission uses what the copies write.
-+    [[nodiscard]] bool IsAnyUsed(const Buffer& buffer, std::span<const vk::BufferCopy> copies) const;
++    [[nodiscard]] bool IsAnyUsed(const Buffer& buffer,
++                                 std::span<const vk::BufferCopy> copies) const;
 +
      void DeleteBuffer(BufferId buffer_id);
  
      const Vulkan::Instance& instance;
-@@ -217,6 +244,12 @@ private:
+@@ -217,6 +249,12 @@ private:
      AmdGpu::Liverpool* liverpool;
      Core::MemoryManager* memory;
      TextureCache& texture_cache;
@@ -6380,7 +6602,7 @@ index fce109a..30fe46d 100644
      FaultManager fault_manager;
      std::unique_ptr<MemoryTracker> memory_tracker;
      StreamBuffer staging_buffer;
-@@ -260,6 +293,7 @@ private:
+@@ -260,6 +298,7 @@ private:
      u64 total_used_memory = 0;
      u64 trigger_gc_memory = 0;
      u64 critical_gc_memory = 0;
@@ -9382,10 +9604,22 @@ index a097766..ecca419 100644
      const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
      total_memory_budget =
 diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
-index 4afd726..f3bba88 100644
+index 4afd726..8c1162a 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.h
 +++ b/src/video_core/renderer_vulkan/vk_instance.h
-@@ -239,6 +239,10 @@ public:
+@@ -165,6 +165,11 @@ public:
+         return vertex_input_dynamic_state;
+     }
+ 
++    /// Returns true when the robustBufferAccess2 feature of VK_EXT_robustness2 is supported.
++    bool IsRobustBufferAccess2Supported() const {
++        return robustness2 && robustness2_features.robustBufferAccess2;
++    }
++
+     /// Returns true when the nullDescriptor feature of VK_EXT_robustness2 is supported.
+     bool IsNullDescriptorSupported() const {
+         return robustness2 && robustness2_features.nullDescriptor;
+@@ -239,6 +244,10 @@ public:
      }
  
      /// Returns true if the subgroup size can be set to match guest subgroup size
@@ -9396,6 +9630,18 @@ index 4afd726..f3bba88 100644
      bool IsSubgroupSize64Supported() const {
          return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
      }
+@@ -330,6 +339,11 @@ public:
+         return properties.limits.maxUniformBufferRange;
+     }
+ 
++    /// Returns how many uniform buffers one shader stage can have.
++    u32 MaxUniformBuffersPerStage() const {
++        return properties.limits.maxPerStageDescriptorUniformBuffers;
++    }
++
+     /// Returns the minimum required alignment for storage buffers
+     vk::DeviceSize StorageMinAlignment() const {
+         return properties.limits.minStorageBufferOffsetAlignment;
 diff --git a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
 index d2faec8..8aabe8a 100644
 --- a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
@@ -9421,15 +9667,16 @@ index d2faec8..8aabe8a 100644
      }
      Refresh();
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..eafafb4 100644
+index b0ce8a3..94def60 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-@@ -14,10 +14,17 @@
+@@ -14,10 +14,18 @@
  #include "shader_recompiler/info.h"
  #include "shader_recompiler/recompiler.h"
  #include "shader_recompiler/runtime_info.h"
 +#ifdef ENABLE_CATONIX_ANDROID
 +#include "platform/catonix/memory_watch.h"
++#include "platform/catonix/uniform_constants.h"
 +#endif
 +#include "core/memory.h"
 +#include "platform/catonix/careful_drawing.h"
@@ -9442,7 +9689,7 @@ index b0ce8a3..eafafb4 100644
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
  #include "video_core/renderer_vulkan/vk_scheduler.h"
-@@ -25,6 +32,14 @@
+@@ -25,6 +33,14 @@
  
  namespace Vulkan {
  
@@ -9457,7 +9704,16 @@ index b0ce8a3..eafafb4 100644
  using Shader::LogicalStage;
  using Shader::Output;
  using Shader::Stage;
-@@ -90,6 +105,146 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
+@@ -32,7 +48,7 @@ using Shader::Stage;
+ constexpr static auto SpirvVersion1_6 = 0x00010600U;
+ 
+ constexpr static std::array DescriptorHeapSizes = {
+-    vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
++    vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 8192},
+     vk::DescriptorPoolSize{vk::DescriptorType::eStorageBuffer, 8192},
+     vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage, 8192},
+     vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage, 1024},
+@@ -90,6 +106,146 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
      return num_outputs;
  }
  
@@ -9604,7 +9860,7 @@ index b0ce8a3..eafafb4 100644
  const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalStage l_stage) {
      auto& info = runtime_infos[u32(l_stage)];
      const auto& regs = liverpool->regs;
-@@ -125,6 +280,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -125,6 +281,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
      case Stage::Export: {
          BuildCommon(regs.es_program);
          info.es_info.vertex_data_size = regs.vgt_esgs_ring_itemsize;
@@ -9621,7 +9877,7 @@ index b0ce8a3..eafafb4 100644
          if (l_stage == LogicalStage::TessellationEval) {
              info.es_vs_info.tess_type = regs.tess_config.type;
              info.es_vs_info.tess_topology = regs.tess_config.topology;
-@@ -144,6 +309,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -144,6 +310,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
              regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
              regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
          info.vs_info.clip_disable = regs.IsClipDisabled();
@@ -9630,7 +9886,7 @@ index b0ce8a3..eafafb4 100644
          if (l_stage == LogicalStage::TessellationEval) {
              info.es_vs_info.tess_type = regs.tess_config.type;
              info.es_vs_info.tess_topology = regs.tess_config.topology;
-@@ -185,6 +352,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -185,6 +353,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
          const auto params_vc = AmdGpu::GetParams(regs.vs_program);
          gs_info.vs_copy = params_vc.code;
          gs_info.vs_copy_hash = params_vc.hash;
@@ -9638,7 +9894,7 @@ index b0ce8a3..eafafb4 100644
          DumpShader(gs_info.vs_copy, gs_info.vs_copy_hash, Shader::Stage::Vertex, 0, "copy.bin");
          break;
      }
-@@ -222,6 +390,11 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -222,6 +391,11 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
                  .default_value = u8(ps_inputs[i].default_value),
              };
          }
@@ -9650,7 +9906,7 @@ index b0ce8a3..eafafb4 100644
          for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
              info.fs_info.color_buffers[i] = graphics_key.color_buffers[i];
          }
-@@ -251,7 +424,9 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -251,8 +425,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
  PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                               AmdGpu::Liverpool* liverpool_)
      : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
@@ -9659,9 +9915,16 @@ index b0ce8a3..eafafb4 100644
 +      pipeline_store{instance, Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
 +                                   "driver_pipelines.bin"} {
      const auto& vk12_props = instance.GetVk12Properties();
++    Platform::Catonix::UniformConstantsSwitch() =
++        instance.IsRobustBufferAccess2Supported() && !Platform::Catonix::IsDrawingCareful() &&
++        instance.UniformMaxSize() >= 2 * Platform::Catonix::MaxUniformBytes &&
++        instance.MaxUniformBuffersPerStage() >= 16;
++    LOG_INFO(Render_Vulkan, "CATONIX_UNIFORM_CONSTANTS {}",
++             Platform::Catonix::AreConstantsUniform());
      profile = Shader::Profile{
          // When binding a UBO, we calculate its size considering the offset in the larger buffer
-@@ -322,21 +497,175 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+         // cache underlying resource. In some cases, it may produce sizes exceeding the system
+@@ -322,21 +504,175 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                      instance_.GetModelName());
      }
      WarmUp();
@@ -9843,7 +10106,7 @@ index b0ce8a3..eafafb4 100644
          const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
          LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
  
-@@ -350,22 +679,24 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+@@ -350,22 +686,24 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
              }
              if (const auto* fs = infos[u32(Shader::LogicalStage::Fragment)]) {
                  LOG_INFO(Render_Vulkan, "Pipeline {:#x} resources fs buf={} img={} samp={}",
@@ -9872,7 +10135,7 @@ index b0ce8a3..eafafb4 100644
  
          if (EmulatorSettings.IsShaderCollect()) {
              for (auto stage = 0; stage < MaxShaderStages; ++stage) {
-@@ -376,25 +707,145 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+@@ -376,25 +714,145 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
              }
          }
          fetch_shader.reset();
@@ -10022,7 +10285,7 @@ index b0ce8a3..eafafb4 100644
  
          if (EmulatorSettings.IsShaderCollect()) {
              auto& m = modules[0];
-@@ -497,6 +948,99 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -497,6 +955,99 @@ bool PipelineCache::RefreshGraphicsKey() {
      return true;
  }
  
@@ -10122,7 +10385,7 @@ index b0ce8a3..eafafb4 100644
  bool PipelineCache::RefreshGraphicsStages() {
      const auto& regs = liverpool->regs;
      auto& key = graphics_key;
-@@ -532,6 +1076,16 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -532,6 +1083,16 @@ bool PipelineCache::RefreshGraphicsStages() {
  
      infos.fill(nullptr);
      modules.fill(nullptr);
@@ -10139,7 +10402,7 @@ index b0ce8a3..eafafb4 100644
      const auto result = bind_stage(Stage::Fragment, LogicalStage::Fragment);
      if (!result && regs.vs_output_control.clip_distance_enable &&
          profile.needs_clip_distance_emulation) {
-@@ -541,6 +1095,11 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -541,6 +1102,11 @@ bool PipelineCache::RefreshGraphicsStages() {
      }
  
      const auto* fs_info = infos[static_cast<u32>(LogicalStage::Fragment)];
@@ -10151,7 +10414,7 @@ index b0ce8a3..eafafb4 100644
      key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
      key.num_color_attachments = std::bit_width(key.mrt_mask);
  
-@@ -557,6 +1116,9 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -557,6 +1123,9 @@ bool PipelineCache::RefreshGraphicsStages() {
          if (!bind_stage(Stage::Export, LogicalStage::Vertex)) {
              return false;
          }
@@ -10161,7 +10424,7 @@ index b0ce8a3..eafafb4 100644
          if (!bind_stage(Stage::Geometry, LogicalStage::Geometry)) {
              return false;
          }
-@@ -637,18 +1199,28 @@ bool PipelineCache::RefreshComputeKey() {
+@@ -637,18 +1206,28 @@ bool PipelineCache::RefreshComputeKey() {
  vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                                const std::span<const u32>& code, size_t perm_idx,
                                                Shader::Backend::Bindings& binding) {
@@ -10192,7 +10455,7 @@ index b0ce8a3..eafafb4 100644
          using namespace Common::FS;
          const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
          if (!std::filesystem::exists(dump_dir)) {
-@@ -675,6 +1247,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -675,6 +1254,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      } else {
          module = CompileSPV(spv, instance.GetDevice());
      }
@@ -10428,35 +10691,90 @@ index 11fd8bb..52bd2a2 100644
      [[nodiscard]] std::string GetDebugString() const;
  
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index ebfbe61..0689ecb 100644
+index ebfbe61..2411585 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-@@ -14,9 +14,9 @@
+@@ -5,6 +5,7 @@
+ 
+ #include "common/serdes.h"
+ #include "core/emulator_settings.h"
++#include "platform/catonix/uniform_constants.h"
+ #include "shader_recompiler/frontend/fetch_shader.h"
+ #include "shader_recompiler/info.h"
+ #include "video_core/cache_storage.h"
+@@ -14,9 +15,10 @@
  
  namespace Serialization {
  /* You should increment versions below once corresponding serialization scheme is changed. */
 -static constexpr u32 ShaderBinaryVersion = 2u;
 -static constexpr u32 ShaderMetaVersion = 2u;
 -static constexpr u32 PipelineKeyVersion = 2u;
-+static constexpr u32 ShaderBinaryVersion = 7u;
-+static constexpr u32 ShaderMetaVersion = 7u;
-+static constexpr u32 PipelineKeyVersion = 7u;
++/// A saved shader fits only the kind of buffer that it was translated for.
++static u32 Version() {
++    return Platform::Catonix::AreConstantsUniform() ? 9u : 8u;
++}
  } // namespace Serialization
  
  namespace Vulkan {
-@@ -165,8 +165,9 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+@@ -30,7 +32,7 @@ void RegisterPipelineData(const ComputePipelineKey& key,
+     Serialization::Archive ar{};
+     Serialization::Writer pldata{ar};
+ 
+-    pldata.Write(Serialization::PipelineKeyVersion);
++    pldata.Write(Serialization::Version());
+     pldata.Write(u32{1}); // compute
+ 
+     key.Serialize(ar);
+@@ -49,7 +51,7 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
+     Serialization::Archive ar{};
+     Serialization::Writer pldata{ar};
+ 
+-    pldata.Write(Serialization::PipelineKeyVersion);
++    pldata.Write(Serialization::Version());
+     pldata.Write(u32{0}); // graphics
+ 
+     key.Serialize(ar);
+@@ -70,8 +72,8 @@ void RegisterShaderMeta(const Shader::Info& info,
+     Serialization::Archive ar;
+     Serialization::Writer meta{ar};
+ 
+-    meta.Write(Serialization::ShaderMetaVersion);
+-    meta.Write(Serialization::ShaderBinaryVersion);
++    meta.Write(Serialization::Version());
++    meta.Write(Serialization::Version());
+ 
+     meta.Write(perm_hash);
+     meta.Write(perm_idx);
+@@ -100,13 +102,13 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
+ 
+     u32 meta_version{};
+     meta.Read(meta_version);
+-    if (meta_version != Serialization::ShaderMetaVersion) {
++    if (meta_version != Serialization::Version()) {
+         return false;
+     }
+ 
+     u32 binary_version{};
+     meta.Read(binary_version);
+-    if (binary_version != Serialization::ShaderBinaryVersion) {
++    if (binary_version != Serialization::Version()) {
+         return false;
+     }
+ 
+@@ -164,9 +166,9 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
      ASSERT(is_new);
  
-     it.value() =
+-    it.value() =
 -        std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
 -                                          compute_key, *infos[0], modules[0], sdata, true);
-+        std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, pipeline_store.Cache(),
-+                                          compute_key, *infos[0], modules[0], sdata, true,
-+                                          ComputePipeline::Request{});
++    it.value() = std::make_unique<ComputePipeline>(
++        instance, scheduler, desc_heap, profile, pipeline_store.Cache(), compute_key, *infos[0],
++        modules[0], sdata, true, ComputePipeline::Request{});
  
      infos.fill(nullptr);
      modules.fill(nullptr);
-@@ -240,7 +241,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+@@ -240,7 +242,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
      ASSERT(is_new);
  
      it.value() = std::make_unique<GraphicsPipeline>(
@@ -10465,7 +10783,7 @@ index ebfbe61..0689ecb 100644
          runtime_infos, fetch_shader, modules, sdata, true);
  
      infos.fill(nullptr);
-@@ -301,7 +302,7 @@ void PipelineCache::WarmUp() {
+@@ -301,7 +303,7 @@ void PipelineCache::WarmUp() {
          return;
      }
  
@@ -10474,6 +10792,67 @@ index ebfbe61..0689ecb 100644
      // Cached Shader::Info / pipeline keys can embed guest pointers. Reloading
      // them under FEX SIGSEGVs the host (Driveclub CUSA00093: read 0x6fc40c3ee0
      // immediately after swapchain + ImGui init). Compile on demand instead.
+@@ -333,33 +335,33 @@ void PipelineCache::WarmUp() {
+     u32 num_pipelines{};
+     u32 num_total_pipelines{};
+ 
+-    Storage::DataBase::Instance().ForEachBlob(
+-        Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
+-            ++num_total_pipelines;
+-
+-            Serialization::Archive ar{std::move(data)};
+-            Serialization::Reader pldata{ar};
+-
+-            u32 version{};
+-            pldata.Read(version);
+-            if (version != Serialization::PipelineKeyVersion) {
+-                return;
+-            }
+-
+-            u32 is_compute{};
+-            pldata.Read(is_compute);
+-
+-            bool result{};
+-            if (is_compute) {
+-                result = LoadComputePipeline(ar);
+-            } else {
+-                result = LoadGraphicsPipeline(ar);
+-            }
+-
+-            if (result) {
+-                ++num_pipelines;
+-            }
+-        });
++    Storage::DataBase::Instance().ForEachBlob(Storage::BlobType::PipelineKey,
++                                              [&](std::vector<u8>&& data) {
++                                                  ++num_total_pipelines;
++
++                                                  Serialization::Archive ar{std::move(data)};
++                                                  Serialization::Reader pldata{ar};
++
++                                                  u32 version{};
++                                                  pldata.Read(version);
++                                                  if (version != Serialization::Version()) {
++                                                      return;
++                                                  }
++
++                                                  u32 is_compute{};
++                                                  pldata.Read(is_compute);
++
++                                                  bool result{};
++                                                  if (is_compute) {
++                                                      result = LoadComputePipeline(ar);
++                                                  } else {
++                                                      result = LoadGraphicsPipeline(ar);
++                                                  }
++
++                                                  if (result) {
++                                                      ++num_pipelines;
++                                                  }
++                                              });
+ 
+     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
+     if (num_total_pipelines > num_pipelines) {
 diff --git a/src/video_core/renderer_vulkan/vk_platform.cpp b/src/video_core/renderer_vulkan/vk_platform.cpp
 index d10d921..8eb300f 100644
 --- a/src/video_core/renderer_vulkan/vk_platform.cpp
@@ -10652,10 +11031,10 @@ index afcd3d8..5d692e5 100644
      while (wait() != vk::Result::eSuccess) {
          if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..ee57847 100644
+index 99db695..11db282 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -5,8 +5,15 @@
+@@ -5,8 +5,14 @@
  #include "core/emulator_settings.h"
  #include "core/memory.h"
  #include "shader_recompiler/runtime_info.h"
@@ -10665,14 +11044,13 @@ index 99db695..ee57847 100644
 +#endif
  #include "common/alignment.h"
 +#include "platform/catonix/careful_drawing.h"
-+#include "platform/catonix/saved_shading.h"
 +#include "platform/catonix/speed_watch.h"
 +#include "video_core/amdgpu/liverpool.h"
 +#include "video_core/renderer_vulkan/layer_check.h"
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
  #include "video_core/renderer_vulkan/readconst_snapshot_diag.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
-@@ -44,11 +51,15 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
+@@ -44,11 +50,15 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
        buffer_cache{instance, scheduler, liverpool_, texture_cache, page_manager},
        texture_cache{instance, scheduler, liverpool_, buffer_cache, page_manager},
        liverpool{liverpool_}, memory{Core::Memory::Instance()},
@@ -10689,7 +11067,7 @@ index 99db695..ee57847 100644
  }
  
  Rasterizer::~Rasterizer() = default;
-@@ -114,6 +125,9 @@ bool Rasterizer::FilterDraw() {
+@@ -114,6 +124,9 @@ bool Rasterizer::FilterDraw() {
  }
  
  void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
@@ -10699,7 +11077,7 @@ index 99db695..ee57847 100644
      // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
      const auto& key = pipeline->GetGraphicsKey();
      const auto& regs = liverpool->regs;
-@@ -200,6 +214,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -200,6 +213,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!FilterDraw()) {
          return;
      }
@@ -10708,21 +11086,10 @@ index 99db695..ee57847 100644
  
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
-@@ -211,7 +227,44 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -211,7 +226,33 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!BindResources(pipeline)) {
          return;
      }
-+    if (IsMirroredScene(pipeline)) {
-+        // Nothing mirrored: the shader that adds it up falls back to the stage's own reflections.
-+        auto state = BeginRendering(pipeline);
-+        state.color_attachments[0].is_clear = true;
-+        state.color_attachments[0].clear_value = {};
-+        OpenScope(state);
-+        COUNT_WORK(SkippedDraw);
-+        ResetBindings();
-+        RetireIsolatedReadConstSnapshots();
-+        return;
-+    }
 +    const auto action = LookAfter(pipeline);
 +    // The colour table is drawn again for every frame, though it hardly changes.
 +    u64 drawn_from = 0;
@@ -10753,7 +11120,7 @@ index 99db695..ee57847 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -220,7 +273,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -220,7 +261,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -10765,7 +11132,7 @@ index 99db695..ee57847 100644
  
      const auto& vs_info = pipeline->GetStage(Shader::LogicalStage::Vertex);
      const auto& fetch_shader = pipeline->GetFetchShader();
-@@ -229,13 +285,47 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -229,13 +273,47 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
  
@@ -10814,7 +11181,7 @@ index 99db695..ee57847 100644
  
      ResetBindings();
      RetireIsolatedReadConstSnapshots();
-@@ -250,6 +340,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -250,6 +328,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
      if (!FilterDraw()) {
          return;
      }
@@ -10823,7 +11190,7 @@ index 99db695..ee57847 100644
  
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
-@@ -261,6 +353,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -261,6 +341,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
          return;
      }
      const auto state = BeginRendering(pipeline);
@@ -10835,7 +11202,7 @@ index 99db695..ee57847 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -278,7 +375,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -278,7 +363,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -10844,7 +11211,7 @@ index 99db695..ee57847 100644
  
      // We can safely ignore both SGPR UD indices and results of fetch shader parsing, as vertex and
      // instance offsets will be automatically applied by Vulkan from indirect args buffer.
-@@ -316,8 +413,10 @@ void Rasterizer::DispatchDirect() {
+@@ -316,8 +401,10 @@ void Rasterizer::DispatchDirect() {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -10855,7 +11222,7 @@ index 99db695..ee57847 100644
          return;
      }
  
-@@ -335,7 +434,12 @@ void Rasterizer::DispatchDirect() {
+@@ -335,7 +422,12 @@ void Rasterizer::DispatchDirect() {
  
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
@@ -10868,7 +11235,7 @@ index 99db695..ee57847 100644
  
      ResetBindings();
  }
-@@ -346,8 +450,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -346,8 +438,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -10879,7 +11246,7 @@ index 99db695..ee57847 100644
          return;
      }
  
-@@ -363,6 +469,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -363,6 +457,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
      cmdbuf.dispatchIndirect(buffer->Handle(), base);
@@ -10889,7 +11256,7 @@ index 99db695..ee57847 100644
  
      ResetBindings();
  }
-@@ -378,14 +487,233 @@ void Rasterizer::Finish() {
+@@ -378,14 +475,233 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -11125,7 +11492,7 @@ index 99db695..ee57847 100644
  }
  
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -405,6 +733,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -405,6 +721,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      // Bind resource buffers and textures.
      Shader::Backend::Bindings binding{};
      push_data = MakeUserData(liverpool->regs);
@@ -11133,7 +11500,7 @@ index 99db695..ee57847 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -414,11 +743,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -414,11 +731,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
          stage->PushUd(binding, push_data);
          BindBuffers(*stage, binding, push_data);
          BindTextures(*stage, binding);
@@ -11149,7 +11516,22 @@ index 99db695..ee57847 100644
          Common::RecursiveSharedLock lock{mapped_ranges_mutex};
          for (auto& range : mapped_ranges) {
              buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
-@@ -688,18 +1021,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -656,8 +977,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+                 buffer_infos.emplace_back(null_buffer.Handle(), 0, VK_WHOLE_SIZE);
+             }
+         } else {
+-            const auto [vk_buffer, offset] = buffer_cache.ObtainBuffer(
++            auto [vk_buffer, offset] = buffer_cache.ObtainBuffer(
+                 vsharp.base_address, size, desc.is_written, desc.is_formatted, buffer_id);
++            if (!is_storage && offset % alignment != 0) {
++                // The GPU made these constants, so they are not copied for the draw yet.
++                std::tie(vk_buffer, offset) =
++                    buffer_cache.CopyToStream(*vk_buffer, offset, size, alignment);
++            }
+             const u32 offset_aligned = Common::AlignDown(offset, alignment);
+             const u32 adjust = offset - offset_aligned;
+             ASSERT(adjust % 4 == 0);
+@@ -688,18 +1014,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
  
  std::unique_ptr<VideoCore::Buffer> Rasterizer::IsolateReadConstGuestBuffer(VAddr addr, u64 size) {
      const u64 alloc_size = std::max<u64>(size, instance.NonCoherentAtomSize());
@@ -11172,7 +11554,7 @@ index 99db695..ee57847 100644
          const VkResult flush_result =
              vmaFlushAllocation(instance.GetAllocator(), isolated->buffer.allocation, 0, flush_size);
          ASSERT_MSG(flush_result == VK_SUCCESS, "vmaFlushAllocation failed: {}",
-@@ -835,8 +1166,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -835,8 +1159,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              // The image is either bound as storage in a separate descriptor or bound as render
              // target in feedback loop. Depth images are excluded because they can't be bound as
              // storage and feedback loop doesn't make sense for them
@@ -11187,7 +11569,7 @@ index 99db695..ee57847 100644
                  image.Transit(instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                                        image.binding.is_target
                                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-@@ -869,6 +1204,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -869,6 +1197,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
          }
      }
  
@@ -11196,7 +11578,7 @@ index 99db695..ee57847 100644
      u32 image_info_idx = first_image_idx;
      u32 image_binding_idx = 0;
      for (u32 array_size : image_descriptor_array_sizes) {
-@@ -908,11 +1245,147 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -908,11 +1238,98 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
      }
  }
  
@@ -11272,55 +11654,6 @@ index 99db695..ee57847 100644
 +            eDepthStencilAttachmentRead | eDepthStencilAttachmentWrite};
 +}
 +
-+bool Rasterizer::IsMirroredScene(const GraphicsPipeline* pipeline) {
-+    if (!Platform::Catonix::IsShadingSaved() || Platform::Catonix::IsDrawingCareful()) {
-+        return false;
-+    }
-+    const auto& key = pipeline->GetGraphicsKey();
-+    const auto target_id = cb_descs[0].first;
-+    if (key.mrt_mask != 1 || !target_id) {
-+        return false;
-+    }
-+    const auto& target = texture_cache.GetImage(target_id);
-+    const auto mirror = mirror_id;
-+    if (mirror == target_id) {
-+        mirror_id = {}; // the memory goes to another picture
-+    }
-+    if (db_desc.first || key.blend_controls[0].enable || target.binding.needs_rebind ||
-+        target.binding.is_bound || target.info.size.width < 1280 ||
-+        target.info.pixel_format != vk::Format::eR16G16B16A16Sfloat) {
-+        return false;
-+    }
-+    bool reads_depth = false;
-+    bool reads_scene = false;
-+    bool reads_steps = false;
-+    bool reads_motion = false;
-+    bool reads_mirror = false;
-+    for (const auto& [id, desc] : pixel_images) {
-+        if (!id) {
-+            continue;
-+        }
-+        const auto& image = texture_cache.GetImage(id).info;
-+        reads_steps |= image.pixel_format == vk::Format::eR16Sfloat && image.resources.levels > 1;
-+        if (image.size != target.info.size) {
-+            continue;
-+        }
-+        reads_depth |= image.props.is_depth;
-+        reads_scene |= image.pixel_format == vk::Format::eB10G11R11UfloatPack32;
-+        reads_motion |= image.pixel_format == vk::Format::eR16G16Unorm;
-+        reads_mirror |= mirror && id == mirror;
-+    }
-+    if (reads_depth && reads_scene && reads_steps) {
-+        mirror_id = target_id; // searches the scene for what each pixel mirrors
-+        return true;
-+    }
-+    if (reads_depth && reads_motion && reads_mirror) {
-+        mirror_id = {}; // mixes it with the frames before
-+        return true;
-+    }
-+    return false;
-+}
-+
 +void Rasterizer::OpenScope(const RenderState& state) {
 +    scheduler.NoteOpener(pipeline_cache.LastGraphicsHash());
 +    scheduler.BeginRendering(state);
@@ -11345,7 +11678,7 @@ index 99db695..ee57847 100644
      state.width = instance.GetMaxFramebufferWidth();
      state.height = instance.GetMaxFramebufferHeight();
      state.num_layers = std::numeric_limits<u16>::max();
-@@ -920,7 +1393,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -920,7 +1337,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
      for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
          auto& [image_id, desc] = cb_descs[cb];
          if (!image_id) {
@@ -11358,7 +11691,7 @@ index 99db695..ee57847 100644
              continue;
          }
          auto* image = &texture_cache.GetImage(image_id);
-@@ -984,21 +1461,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -984,21 +1405,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
  
@@ -11382,7 +11715,7 @@ index 99db695..ee57847 100644
  
          state.width = std::min<u32>(state.width, image.info.size.width);
          state.height = std::min<u32>(state.height, image.info.size.height);
-@@ -1021,14 +1485,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1021,14 +1429,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
  
          image.usage.depth_target = true;
@@ -11418,7 +11751,7 @@ index 99db695..ee57847 100644
      return state;
  }
  
-@@ -1113,6 +1596,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1113,6 +1540,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
  }
  
  void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -11432,7 +11765,7 @@ index 99db695..ee57847 100644
  }
  
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
-index a1dc5fd..8500ac5 100644
+index a1dc5fd..e399aac 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
 @@ -12,7 +12,11 @@
@@ -11456,7 +11789,7 @@ index a1dc5fd..8500ac5 100644
      void OnSubmit();
  
      PipelineCache& GetPipelineCache() {
-@@ -90,11 +96,23 @@ public:
+@@ -90,6 +96,16 @@ public:
  private:
      void PrepareRenderState(const GraphicsPipeline* pipeline);
      RenderState BeginRendering(const GraphicsPipeline* pipeline);
@@ -11473,14 +11806,7 @@ index a1dc5fd..8500ac5 100644
      void Resolve();
      void DepthStencilCopy(bool is_depth, bool is_stencil);
      void EliminateFastClear();
- 
-     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
-+    /// True for the draws that work out what shiny floors mirror. They are the dearest of a frame.
-+    bool IsMirroredScene(const GraphicsPipeline* pipeline);
-     void UpdateViewportScissorState() const;
-     void UpdateDepthStencilState() const;
-     void UpdatePrimitiveState(bool is_indexed) const;
-@@ -117,6 +135,24 @@ private:
+@@ -117,6 +133,24 @@ private:
          bound_images.clear();
      }
  
@@ -11505,7 +11831,7 @@ index a1dc5fd..8500ac5 100644
      bool IsComputeMetaClear(const Pipeline* pipeline);
      bool IsComputeImageCopy(const Pipeline* pipeline);
      bool IsComputeImageClear(const Pipeline* pipeline);
-@@ -138,6 +174,9 @@ private:
+@@ -138,6 +172,9 @@ private:
      using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
      std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
@@ -11515,7 +11841,7 @@ index a1dc5fd..8500ac5 100644
      boost::container::small_vector<vk::DescriptorImageInfo,
                                     Shader::NUM_IMAGES + Shader::NUM_SAMPLERS>
          image_infos;
-@@ -155,8 +194,18 @@ private:
+@@ -155,8 +192,16 @@ private:
      u32 isolated_readconst_hits{};
      using ImageBindingInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      boost::container::small_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
@@ -11524,8 +11850,6 @@ index a1dc5fd..8500ac5 100644
 +    /// The scope that the current draw's pipeline was built for, if it only leaves some of its
 +    /// targets alone.
 +    RenderState joined_scope{};
-+    /// The picture of what floors mirror, once it was left empty.
-+    VideoCore::ImageId mirror_id{};
      bool fault_process_pending{};
      bool attachment_feedback_loop{};
 +    FrameRecord frame_record;

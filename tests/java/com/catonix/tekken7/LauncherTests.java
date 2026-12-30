@@ -100,8 +100,7 @@ public final class LauncherTests {
             check("settings " + level + " have only plain lines", true,
                     text.lines().allMatch(l -> l.matches("|\\[[A-Za-z]+\\]|r(\\.[A-Za-z]+)+=\\d+")));
         }
-        check("floor mirrors left out per level", "0 0 1", java.util.stream.IntStream.range(0, GameSettings.LEVELS.length)
-                .mapToObj(l -> String.valueOf(GameSettings.savedShading(l))).collect(java.util.stream.Collectors.joining(" ")));
+        check("the original picture is the default", "", GameSettings.text(GameSettings.DEFAULT_LEVEL));
         check("settings are left out after a run without a picture", true,
                 GameSettings.stoppedLastRun("stage=STARTING\nstage=RUNNING\nstage=SETTINGS_READ\n"));
         check("settings stay after a run with a picture", false,
