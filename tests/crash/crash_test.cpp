@@ -94,6 +94,13 @@ static std::string RunChild(void (*handler)(int, siginfo_t*, void*), void* (*bod
     return text;
 }
 
+// The converted code is not part of this test, so it has no last steps to tell.
+namespace Core::Fex::Converted {
+void SaySteps(void (*say)(const char* line)) {
+    say("CATONIX_STEP none\n");
+}
+} // namespace Core::Fex::Converted
+
 int main() {
     int status = 0;
     const std::string repeated = RunChild(OnHandled, RunGameCode, status);
