@@ -881,10 +881,10 @@ index ccee9e9..77f18f2 100644
      } else if (frameRate >= 10 && frameRate < 20) {
 diff --git a/src/core/fex/converted_code.cpp b/src/core/fex/converted_code.cpp
 new file mode 100644
-index 0000000..6e71f8b
+index 0000000..eadbe35
 --- /dev/null
 +++ b/src/core/fex/converted_code.cpp
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,915 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -893,18 +893,25 @@ index 0000000..6e71f8b
 +#include <FEXCore/Core/CoreState.h>
 +
 +#include <algorithm>
++#include <array>
 +#include <atomic>
++#include <cerrno>
 +#include <cstddef>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <functional>
++#include <memory>
 +#include <mutex>
 +#include <vector>
 +
 +#include <fcntl.h>
++#include <spawn.h>
 +#include <sys/auxv.h>
 +#include <sys/mman.h>
++#include <sys/socket.h>
 +#include <sys/stat.h>
++#include <sys/wait.h>
 +#include <ucontext.h>
 +#include <unistd.h>
 +
@@ -1048,14 +1055,61 @@ index 0000000..6e71f8b
 +
 +// ---- what is loaded ----
 +
-+Header Info{};
-+uint32_t* Code{};
-+const Block* Blocks{};
-+std::vector<uint32_t> FirstBlock; // of each piece of guest memory
++/// Places where the code of a program had to be left, for the next conversion.
++struct Notes {
++    static constexpr uint32_t Size = 1U << 16;
++    struct Place {
++        std::atomic<uint32_t> offset{}; // plus one, so that zero means free
++        std::atomic<uint32_t> times{};
++    };
++    std::array<Place, Size> places{};
++    std::atomic<uint32_t> used{};
++
++    /// Counts a visit. Returns false when there is no room.
++    bool Add(uint32_t offset) {
++        uint32_t at = offset * 0x9E3779B1U >> 16;
++        for (uint32_t tries = 0; tries < 64; ++tries, at = (at + 1) % Size) {
++            auto& place = places[at];
++            uint32_t now = place.offset.load(std::memory_order_relaxed);
++            if (now == 0) {
++                if (place.offset.compare_exchange_strong(now, offset + 1)) {
++                    used.fetch_add(1, std::memory_order_relaxed);
++                    now = offset + 1;
++                }
++            }
++            if (now == offset + 1) {
++                place.times.fetch_add(1, std::memory_order_relaxed);
++                return true;
++            }
++        }
++        return false;
++    }
++};
++
++/// The converted code of one program.
++struct Image {
++    std::string name;
++    std::string notes_path;
++    Header info{};
++    uint32_t* code{};
++    const Block* blocks{};
++    std::vector<uint32_t> first_block; // of each piece of guest memory
++    std::vector<uint32_t> known;       // starts that earlier runs noted, sorted
++    Notes missing;                     // where a block starts that was not found
++    Notes stops;                       // where an instruction was not converted
++    uint32_t saved_missing{};
++    uint32_t saved_stops{};
++    uint64_t origin{}; // the notes count from here
++    std::atomic<uint64_t> gaps{};
++    std::atomic<uint64_t> stopped{};
++};
++
 +constexpr uint32_t PieceBits = 10;
++constexpr uint32_t MaxImages = 32;
++std::array<std::atomic<Image*>, MaxImages> Images{}; // never freed
++std::atomic<uint32_t> NumImages{};
++std::mutex PrepareMutex;
 +uintptr_t PageBytes{};
-+std::atomic<bool> IsLoaded{};
-+std::atomic<bool> IsRight{}; // it was made from the program that is in memory
 +std::atomic<uint64_t> UnalignedPlaces{};
 +std::atomic<uint64_t> UnalignedInAtomics{};
 +
@@ -1064,9 +1118,9 @@ index 0000000..6e71f8b
 +struct Counters {
 +    std::atomic<uint64_t> entries{};   // from the live translator into converted code
 +    std::atomic<uint64_t> lookups{};   // jumps that needed the table
-+    std::atomic<uint64_t> elsewhere{}; // left for another module or a system call
-+    std::atomic<uint64_t> gaps{};  // left inside the program: a block or an instruction is missing
-+    std::atomic<uint64_t> ticks{}; // spent in converted code
++    std::atomic<uint64_t> elsewhere{}; // left for a program without converted code
++    std::atomic<uint64_t> calls{};     // system calls done without the live translator
++    std::atomic<uint64_t> ticks{};     // spent in converted code
 +};
 +std::mutex CountersMutex;
 +std::vector<Counters*> AllCounters; // never freed, so that a line can always be written
@@ -1080,6 +1134,12 @@ index 0000000..6e71f8b
 +    State state{};
 +    JumpEntry* cache{};
 +    Counters* counters{};
++    /// Entry points of our own functions that were met, by their page.
++    struct Gate {
++        uint64_t address;
++        uint64_t operation;
++    };
++    std::array<Gate, 512> gates{};
 +
 +    PerThread() {
 +        // Zeroes are fine: no guest code lies at address 0.
@@ -1103,20 +1163,49 @@ index 0000000..6e71f8b
 +    return now;
 +}
 +
-+const uint32_t* Find(uint64_t guest) {
-+    if (guest < Info.image_begin || guest >= Info.image_end || guest < Info.base) {
-+        return nullptr;
++Image* ImageOf(uint64_t guest) {
++    const uint32_t count = NumImages.load(std::memory_order_acquire);
++    for (uint32_t i = 0; i < count; ++i) {
++        Image* image = Images[i].load(std::memory_order_relaxed);
++        if (guest >= image->info.image_begin && guest < image->info.image_end) {
++            return image;
++        }
 +    }
-+    const uint64_t offset = guest - Info.base;
++    return nullptr;
++}
++
++const uint32_t* Find(const Image& image, uint64_t guest) {
++    const uint64_t offset = guest - image.info.base;
 +    const uint64_t piece = offset >> PieceBits;
-+    if (piece + 1 >= FirstBlock.size()) {
++    if (guest < image.info.base || piece + 1 >= image.first_block.size()) {
 +        return nullptr;
 +    }
-+    const Block* begin = Blocks + FirstBlock[piece];
-+    const Block* end = Blocks + FirstBlock[piece + 1];
++    const Block* begin = image.blocks + image.first_block[piece];
++    const Block* end = image.blocks + image.first_block[piece + 1];
 +    const Block* it = std::lower_bound(
 +        begin, end, offset, [](const Block& block, uint64_t at) { return block.guest < at; });
-+    return it != end && it->guest == offset ? Code + it->word : nullptr;
++    return it != end && it->guest == offset ? image.code + it->word : nullptr;
++}
++
++/// The number of the function of ours that this address enters, or 0. Such an entry has a page of
++/// its own: mov r10, rcx; mov rax, number; syscall; ret.
++uint64_t GateAt(PerThread& thread, uint64_t guest) {
++    if (guest == 0 || guest % 4096 != 0) {
++        return 0;
++    }
++    auto& gate = thread.gates[guest / 4096 % thread.gates.size()];
++    if (gate.address == guest) {
++        return gate.operation;
++    }
++    const auto* code = reinterpret_cast<const uint8_t*>(guest);
++    static constexpr uint8_t begin[]{0x49, 0x89, 0xCA, 0x48, 0xB8};
++    static constexpr uint8_t end[]{0x0F, 0x05, 0xC3};
++    if (std::memcmp(code, begin, sizeof(begin)) != 0 || std::memcmp(code + 13, end, 3) != 0) {
++        return 0;
++    }
++    gate.address = guest;
++    std::memcpy(&gate.operation, code + sizeof(begin), sizeof(gate.operation));
++    return gate.operation;
 +}
 +
 +/// A block whose first instruction was not converted only says so and leaves.
@@ -1182,16 +1271,12 @@ index 0000000..6e71f8b
 +    return at;
 +}
 +
-+static std::string Load(const char* path) {
-+    if (IsLoaded) {
-+        return "converted code is loaded already";
-+    }
-+    if (const auto missing = MissingFeatures(); !missing.empty()) {
-+        return "this processor lacks " + missing;
-+    }
-+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
++/// Maps a converted file into an image. Returns what is wrong with it, or nothing.
++static std::string Load(const std::string& path, uint64_t fingerprint, const Program& program,
++                        Image& image) {
++    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
 +    if (fd < 0) {
-+        return "there is no converted code";
++        return "there is none";
 +    }
 +    const auto fail = [fd](const char* why) {
 +        close(fd);
@@ -1201,10 +1286,13 @@ index 0000000..6e71f8b
 +    Header header{};
 +    if (pread(fd, &header, sizeof(header), 0) != ssize_t(sizeof(header)) || fstat(fd, &stat) != 0 ||
 +        std::memcmp(header.magic, "P4RNAT01", 8) != 0) {
-+        return fail("the converted code is damaged");
++        return fail("it is damaged");
 +    }
 +    if (header.version != KnownVersion) {
-+        return fail("the converted code is from another version");
++        return fail("it is from another version");
++    }
++    if (header.fingerprint != fingerprint || header.image_begin != program.image_begin) {
++        return fail("it was made from something else");
 +    }
 +    const uint64_t size = stat.st_size;
 +    if (header.code_at % 16384 != 0 || header.code_at > size ||
@@ -1213,13 +1301,14 @@ index 0000000..6e71f8b
 +        header.blocks == 0 || header.blocks != (size - header.blocks_at) / sizeof(Block) ||
 +        header.image_begin < header.base || header.image_end <= header.image_begin ||
 +        header.image_end - header.base > UINT32_MAX) {
-+        return fail("the converted code is damaged");
++        return fail("it is damaged");
 +    }
 +    const uint64_t skip = header.blocks_at % 16384;
-+    void* table = mmap(nullptr, header.blocks * sizeof(Block) + skip, PROT_READ, MAP_PRIVATE, fd,
-+                       off_t(header.blocks_at - skip));
++    const size_t table_bytes = header.blocks * sizeof(Block) + skip;
++    void* table =
++        mmap(nullptr, table_bytes, PROT_READ, MAP_PRIVATE, fd, off_t(header.blocks_at - skip));
 +    if (table == MAP_FAILED) {
-+        return fail("there is no memory for the converted code");
++        return fail("there is no memory for it");
 +    }
 +    const Block* blocks = reinterpret_cast<const Block*>(static_cast<char*>(table) + skip);
 +    std::vector<uint32_t> first((header.image_end - header.base >> PieceBits) + 2);
@@ -1228,8 +1317,8 @@ index 0000000..6e71f8b
 +        if (blocks[i].word >= header.code_words ||
 +            blocks[i].guest >= header.image_end - header.base ||
 +            (i != 0 && blocks[i].guest <= blocks[i - 1].guest)) {
-+            munmap(table, header.blocks * sizeof(Block) + skip);
-+            return fail("the converted code is damaged");
++            munmap(table, table_bytes);
++            return fail("it is damaged");
 +        }
 +        for (; next <= blocks[i].guest >> PieceBits; ++next) {
 +            first[next] = i;
@@ -1244,39 +1333,147 @@ index 0000000..6e71f8b
 +        code = Copy(fd, header.code_at, header.code_words * 4);
 +    }
 +    if (code == MAP_FAILED) {
-+        munmap(table, header.blocks * sizeof(Block) + skip);
-+        return fail("this device doesn't let converted code run");
++        munmap(table, table_bytes);
++        return fail("this device doesn't let it run");
 +    }
 +    close(fd);
-+    PageBytes = sysconf(_SC_PAGESIZE);
-+    Info = header;
-+    Code = static_cast<uint32_t*>(code);
-+    Blocks = blocks;
-+    FirstBlock = std::move(first);
-+    IsLoaded = true;
++    image.info = header;
++    image.code = static_cast<uint32_t*>(code);
++    image.blocks = blocks;
++    image.first_block = std::move(first);
 +    return {};
++}
++
++static void Unload(Image& image) {
++    munmap(image.code, image.info.code_words * 4);
++    const uint64_t skip = image.info.blocks_at % 16384;
++    munmap(const_cast<char*>(reinterpret_cast<const char*>(image.blocks)) - skip,
++           image.info.blocks * sizeof(Block) + skip);
++    image.code = nullptr;
++    image.blocks = nullptr;
++}
++
++static std::string FromEnvironment(const char* name) {
++    const char* value = std::getenv(name);
++    return value ? value : "";
 +}
 +
 +bool IsOn() {
 +    static const bool on = [] {
-+        const char* path = std::getenv("CATONIX_CONVERTED_CODE");
-+        if (path == nullptr || path[0] == '\0') {
++        if (FromEnvironment("CATONIX_CONVERTED_DIR").empty()) {
 +            return false;
 +        }
-+        const auto problem = Load(path);
-+        std::fprintf(stderr, "CATONIX_CONVERTED %s\n",
-+                     problem.empty() ? "file is loaded" : problem.c_str());
-+        return problem.empty();
++        const auto missing = MissingFeatures();
++        if (!missing.empty()) {
++            std::fprintf(stderr, "CATONIX_CONVERTED this processor lacks %s\n", missing.c_str());
++        }
++        PageBytes = sysconf(_SC_PAGESIZE);
++        return missing.empty();
 +    }();
 +    return on;
 +}
 +
-+bool Confirm(uint64_t image_begin, std::span<const std::span<const uint8_t>> parts) {
-+    if (!IsOn() || image_begin != Info.image_begin) {
-+        return false;
++/// Starts the converter, a program of its own: the game's program goes in, a file comes out.
++/// Returns its last words, and says in `works` whether there is a file.
++static std::string Convert(const Program& program, const std::string& out, const std::string& notes,
++                           bool& works) {
++    works = false;
++    std::string converter = FromEnvironment("CATONIX_CONVERTER");
++    if (converter.empty()) {
++        converter = FromEnvironment("CATONIX_NATIVE_LIB_DIR") + "/libps4convert.so";
 +    }
++    int ends[2];
++    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) != 0) {
++        return "no connection to the converter";
++    }
++    char base[24];
++    std::snprintf(base, sizeof(base), "%llx", static_cast<unsigned long long>(program.base));
++    const std::string stops = notes + ".stops";
++    std::array<const char*, 8> arguments{converter.c_str(), "convert", "-",
++                                         out.c_str(),       base,      notes.c_str(),
++                                         stops.c_str(),     nullptr};
++    posix_spawn_file_actions_t actions;
++    posix_spawn_file_actions_init(&actions);
++    posix_spawn_file_actions_adddup2(&actions, ends[1], 0);
++    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
++    pid_t child{};
++    const int error = posix_spawn(&child, converter.c_str(), &actions, nullptr,
++                                  const_cast<char* const*>(arguments.data()), environ);
++    posix_spawn_file_actions_destroy(&actions);
++    close(ends[1]);
++    if (error != 0) {
++        close(ends[0]);
++        return std::string("the converter doesn't start: ") + std::strerror(error);
++    }
++    std::vector<char> block(1 << 20);
++    for (uint64_t at = 0;;) {
++        const size_t got = program.read(at, block.data(), block.size());
++        if (got == 0) {
++            break;
++        }
++        at += got;
++        ssize_t sent = 0;
++        for (size_t done = 0; done < got && sent >= 0; done += std::max<ssize_t>(sent, 0)) {
++            sent = send(ends[0], block.data() + done, got - done, MSG_NOSIGNAL);
++        }
++        if (sent < 0) {
++            break; // what it says about that counts
++        }
++    }
++    shutdown(ends[0], SHUT_WR);
++    std::string text;
++    for (;;) {
++        const ssize_t got = read(ends[0], block.data(), block.size());
++        if (got > 0) {
++            text.append(block.data(), got);
++        } else if (got == 0 || errno != EINTR) {
++            break;
++        }
++    }
++    close(ends[0]);
++    int status = -1;
++    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
++    }
++    works = WIFEXITED(status) && WEXITSTATUS(status) == 0;
++    std::string words;
++    for (size_t at = 0; at < text.size();) {
++        const size_t end = std::min(text.find('\n', at), text.size());
++        const auto line = text.substr(at, end - at);
++        at = end + 1;
++        if (line.rfind("progress ", 0) == 0) {
++            continue;
++        }
++        if (line.rfind("error ", 0) == 0) {
++            words = line.substr(6);
++            continue;
++        }
++        std::fprintf(stderr, "CATONIX_CONVERTED %s: %s\n", program.name.c_str(), line.c_str());
++    }
++    return words;
++}
++
++/// The starts that earlier runs noted.
++static std::vector<uint32_t> ReadNotes(const std::string& path) {
++    std::vector<uint32_t> known;
++    if (std::FILE* file = std::fopen(path.c_str(), "re")) {
++        char line[64];
++        while (std::fgets(line, sizeof(line), file)) {
++            char* end{};
++            const auto offset = std::strtoull(line, &end, 16);
++            if (end != line && offset <= UINT32_MAX) {
++                known.push_back(uint32_t(offset));
++            }
++        }
++        std::fclose(file);
++    }
++    std::ranges::sort(known);
++    known.erase(std::ranges::unique(known).begin(), known.end());
++    return known;
++}
++
++static uint64_t FingerprintOf(const Program& program) {
 +    uint64_t hash = 0xCBF29CE484222325;
-+    for (const auto& part : parts) {
++    for (const auto& part : program.parts) {
 +        const uint8_t* at = part.data();
 +        size_t left = part.size();
 +        for (; left >= 8; at += 8, left -= 8) {
@@ -1289,28 +1486,125 @@ index 0000000..6e71f8b
 +            hash = (hash ^ *at) * 0x100000001B3;
 +        }
 +    }
-+    IsRight = hash == Info.fingerprint;
-+    return IsRight;
++    return hash;
++}
++
++std::string Prepare(const Program& program) {
++    if (!IsOn()) {
++        return "off";
++    }
++    std::scoped_lock lock{PrepareMutex};
++    const uint32_t count = NumImages.load(std::memory_order_relaxed);
++    if (count == MaxImages) {
++        return "stays with the live translator: too many programs";
++    }
++    const uint64_t fingerprint = FingerprintOf(program);
++    char id[48];
++    std::snprintf(id, sizeof(id), "/%016llx-%llx", static_cast<unsigned long long>(fingerprint),
++                  static_cast<unsigned long long>(program.base));
++    const std::string folder = FromEnvironment("CATONIX_CONVERTED_DIR");
++    const std::string path = folder + id + ".native";
++    auto image = std::make_unique<Image>();
++    image->name = program.name;
++    image->origin = program.base;
++    image->notes_path = folder + id + ".notes";
++    // What the player had converted in the launcher.
++    if (const auto by_hand = folder + "/eboot.native";
++        Load(by_hand, fingerprint, program, *image).empty()) {
++        rename(by_hand.c_str(), path.c_str());
++        Unload(*image);
++    }
++    image->known = ReadNotes(image->notes_path);
++    struct stat made {
++    }, noted{};
++    const bool is_made = stat(path.c_str(), &made) == 0;
++    const bool is_old = is_made && stat(image->notes_path.c_str(), &noted) == 0 &&
++                        (noted.st_mtim.tv_sec > made.st_mtim.tv_sec ||
++                         (noted.st_mtim.tv_sec == made.st_mtim.tv_sec &&
++                          noted.st_mtim.tv_nsec > made.st_mtim.tv_nsec));
++    auto problem =
++        is_old ? "it lacks what the last run met" : Load(path, fingerprint, program, *image);
++    std::string how;
++    if (!problem.empty()) {
++        std::fprintf(stderr, "CATONIX_CONVERTED %s: converting, because %s\n", program.name.c_str(),
++                     problem.c_str());
++        const uint64_t began = Ticks();
++        bool works{};
++        const auto words = Convert(program, path, image->notes_path, works);
++        uint64_t frequency;
++        asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
++        how = ", converted in " +
++              std::to_string((Ticks() - began) * 1000 / std::max<uint64_t>(frequency, 1)) + " ms";
++        if (!words.empty()) {
++            std::fprintf(stderr, "CATONIX_CONVERTED %s: %s\n", program.name.c_str(), words.c_str());
++        }
++        problem = Load(path, fingerprint, program, *image);
++        if (!problem.empty()) {
++            return "stays with the live translator: " + (words.empty() ? problem : words);
++        }
++    }
++    how = "runs converted code, " + std::to_string(image->info.blocks) + " blocks, " +
++          std::to_string(image->known.size()) + " of them noted by earlier runs" + how;
++    Images[count].store(image.release(), std::memory_order_relaxed);
++    NumImages.store(count + 1, std::memory_order_release);
++    return how;
++}
++
++/// Puts lines in a file that is either whole or not there.
++template <typename Lines>
++static bool Save(const std::string& path, Lines&& lines) {
++    const std::string part = path + ".part";
++    std::FILE* file = std::fopen(part.c_str(), "we");
++    if (!file) {
++        return false;
++    }
++    lines(file);
++    const bool is_whole = std::ferror(file) == 0;
++    if (std::fclose(file) == 0 && is_whole && rename(part.c_str(), path.c_str()) == 0) {
++        return true;
++    }
++    unlink(part.c_str());
++    return false;
++}
++
++void SaveNotes() {
++    std::scoped_lock lock{PrepareMutex};
++    const uint32_t count = NumImages.load(std::memory_order_relaxed);
++    for (uint32_t i = 0; i < count; ++i) {
++        auto& image = *Images[i].load(std::memory_order_relaxed);
++        const uint32_t missing = image.missing.used.load();
++        if (missing != image.saved_missing && Save(image.notes_path, [&](std::FILE* file) {
++                for (const uint32_t offset : image.known) {
++                    std::fprintf(file, "%x\n", offset);
++                }
++                for (const auto& place : image.missing.places) {
++                    if (const uint32_t offset = place.offset.load(std::memory_order_relaxed)) {
++                        std::fprintf(file, "%x\n", offset - 1);
++                    }
++                }
++            })) {
++            image.saved_missing = missing;
++        }
++        const uint32_t stops = image.stops.used.load();
++        if (stops != image.saved_stops && Save(image.notes_path + ".stops", [&](std::FILE* file) {
++                for (const auto& place : image.stops.places) {
++                    if (const uint32_t offset = place.offset.load(std::memory_order_relaxed)) {
++                        std::fprintf(file, "%x %u\n", offset - 1, std::max(place.times.load(), 1U));
++                    }
++                }
++            })) {
++            image.saved_stops = stops;
++        }
++    }
 +}
 +
 +bool Has(uint64_t rip) {
-+    if (!IsRight) {
-+        return false;
-+    }
-+    const uint32_t* host = Find(rip);
++    const Image* image = ImageOf(rip);
++    const uint32_t* host = image ? Find(*image, rip) : nullptr;
 +    return host && !LeavesAtOnce(host);
 +}
 +
-+void Run(FEXCore::Core::CpuStateFrame& frame, uint64_t rip) {
-+    static thread_local PerThread thread;
-+    auto& guest = frame.State;
-+    auto& state = thread.state;
-+    auto& counters = *thread.counters;
-+    if (!thread.cache) {
-+        std::fprintf(stderr, "CATONIX_CONVERTED no memory for a thread's jumps\n");
-+        std::abort();
-+    }
-+
++static void FromFrame(State& state, const FEXCore::Core::CPUState& guest) {
 +    std::memcpy(state.gregs, guest.gregs, sizeof(state.gregs));
 +    std::memcpy(state.xmm, guest.xmm.sse.data, sizeof(state.xmm));
 +    std::memcpy(state.ymm_high, guest.avx_high, sizeof(state.ymm_high));
@@ -1322,31 +1616,13 @@ index 0000000..6e71f8b
 +    state.gs_base = guest.gs_cached;
 +    state.mxcsr = guest.mxcsr ^ UsualMxcsr;
 +    state.fpcr = FpcrOf(guest.mxcsr, true);
-+    state.rip = rip;
-+    state.reason = UnknownBlock;
++}
 +
-+    const uint64_t began = Ticks();
-+    uint64_t lookups = 0;
-+    while (state.reason == UnknownBlock) {
-+        const uint32_t* host = Find(state.rip);
-+        if (!host) {
-+            break;
-+        }
-+        ++lookups;
-+        auto& slot = thread.cache[state.rip % JumpEntries];
-+        slot = {state.rip, reinterpret_cast<uint64_t>(host)};
-+        catonix_enter_converted(&state, thread.cache, host);
-+    }
-+    Add(counters.ticks, Ticks() - began);
-+    Add(counters.lookups, lookups);
-+    Add(counters.entries, 1);
-+    const bool inside = state.rip >= Info.image_begin && state.rip < Info.image_end;
-+    Add(inside ? counters.gaps : counters.elsewhere, 1);
-+
++static void ToFrame(FEXCore::Core::CPUState& guest, const State& state) {
 +    std::memcpy(guest.gregs, state.gregs, sizeof(state.gregs));
 +    std::memcpy(guest.xmm.sse.data, state.xmm, sizeof(state.xmm));
 +    std::memcpy(guest.avx_high, state.ymm_high, sizeof(state.ymm_high));
-+    nzcv = static_cast<uint32_t>(state.nzcv);
++    const uint32_t nzcv = static_cast<uint32_t>(state.nzcv);
 +    std::memcpy(&guest.flags[24], &nzcv, sizeof(nzcv));
 +    guest.pf_raw = static_cast<uint32_t>(state.parity);
 +    guest.rip = state.rip;
@@ -1360,13 +1636,86 @@ index 0000000..6e71f8b
 +    }
 +}
 +
++void Run(FEXCore::Core::CpuStateFrame& frame, uint64_t rip, SystemCall call) {
++    static thread_local PerThread thread;
++    using namespace FEXCore::X86State;
++    auto& guest = frame.State;
++    // A system call may call the game back, which runs converted code on this thread again. So all
++    // that has to outlive one lies in the frame, never in the thread's state.
++    auto& state = thread.state;
++    auto& counters = *thread.counters;
++    if (!thread.cache) {
++        std::fprintf(stderr, "CATONIX_CONVERTED no memory for a thread's jumps\n");
++        std::abort();
++    }
++    Add(counters.entries, 1);
++    guest.rip = rip;
++    for (;;) {
++        bool is_stop = false; // at an instruction that was not converted
++        Image* image = ImageOf(guest.rip);
++        const uint32_t* host = image ? Find(*image, guest.rip) : nullptr;
++        if (host && !LeavesAtOnce(host)) {
++            FromFrame(state, guest);
++            state.rip = guest.rip;
++            state.reason = UnknownBlock;
++            const uint64_t began = Ticks();
++            uint64_t lookups = 0;
++            do {
++                ++lookups;
++                thread.cache[state.rip % JumpEntries] = {state.rip,
++                                                         reinterpret_cast<uint64_t>(host)};
++                catonix_enter_converted(&state, thread.cache, host);
++                is_stop = state.reason != UnknownBlock;
++                if (is_stop) {
++                    break;
++                }
++                image = ImageOf(state.rip);
++                host = image ? Find(*image, state.rip) : nullptr;
++            } while (host && !LeavesAtOnce(host));
++            Add(counters.ticks, Ticks() - began);
++            Add(counters.lookups, lookups);
++            ToFrame(guest, state);
++            image = ImageOf(guest.rip);
++        }
++        if (image) {
++            // The live translator does what is missing here, and comes back at the next block.
++            const uint32_t offset = static_cast<uint32_t>(guest.rip - image->origin);
++            if (host || is_stop) {
++                image->stopped.fetch_add(1, std::memory_order_relaxed);
++                image->stops.Add(offset);
++            } else {
++                image->gaps.fetch_add(1, std::memory_order_relaxed);
++                image->missing.Add(offset);
++            }
++            return;
++        }
++        const uint64_t operation = GateAt(thread, guest.rip);
++        if (operation == 0) {
++            Add(counters.elsewhere, 1);
++            return;
++        }
++        Add(counters.calls, 1);
++        guest.gregs[REG_R10] = guest.gregs[REG_RCX];
++        guest.gregs[REG_RAX] = operation;
++        guest.rip += 15;
++        call(frame);
++        std::memcpy(&guest.rip, reinterpret_cast<const void*>(guest.gregs[REG_RSP]), 8);
++        guest.gregs[REG_RSP] += 8;
++    }
++}
++
 +bool FixUnaligned(void* context, const siginfo_t* info) noexcept {
-+    if (!IsLoaded || info->si_code != BUS_ADRALN) {
++    const uint32_t count = NumImages.load(std::memory_order_acquire);
++    if (count == 0 || info->si_code != BUS_ADRALN) {
 +        return false;
 +    }
 +    auto& registers = static_cast<ucontext_t*>(context)->uc_mcontext;
 +    auto* at = reinterpret_cast<uint32_t*>(registers.pc);
-+    if (at < Code || at >= Code + Info.code_words) {
++    const auto holds = [at](const std::atomic<Image*>& slot) {
++        const Image* image = slot.load(std::memory_order_relaxed);
++        return at >= image->code && at < image->code + image->info.code_words;
++    };
++    if (std::none_of(Images.begin(), Images.begin() + count, holds)) {
 +        return false;
 +    }
 +    const uint32_t word = *at;
@@ -1409,10 +1758,11 @@ index 0000000..6e71f8b
 +}
 +
 +std::string Describe() {
-+    if (!IsRight) {
++    const uint32_t count = NumImages.load(std::memory_order_acquire);
++    if (count == 0) {
 +        return {};
 +    }
-+    uint64_t entries = 0, lookups = 0, elsewhere = 0, gaps = 0, ticks = 0;
++    uint64_t entries = 0, lookups = 0, elsewhere = 0, calls = 0, ticks = 0;
 +    size_t threads;
 +    {
 +        std::scoped_lock lock{CountersMutex};
@@ -1421,22 +1771,29 @@ index 0000000..6e71f8b
 +            entries += c->entries.load(std::memory_order_relaxed);
 +            lookups += c->lookups.load(std::memory_order_relaxed);
 +            elsewhere += c->elsewhere.load(std::memory_order_relaxed);
-+            gaps += c->gaps.load(std::memory_order_relaxed);
++            calls += c->calls.load(std::memory_order_relaxed);
 +            ticks += c->ticks.load(std::memory_order_relaxed);
 +        }
 +    }
 +    uint64_t frequency;
 +    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-+    char line[256];
-+    std::snprintf(
-+        line, sizeof(line),
-+        "ran_ms=%llu threads=%zu entries=%llu lookups=%llu left_for_others=%llu gaps=%llu "
-+        "unaligned_places=%llu unaligned_atomics=%llu",
-+        static_cast<unsigned long long>(ticks * 1000 / std::max<uint64_t>(frequency, 1)), threads,
-+        static_cast<unsigned long long>(entries), static_cast<unsigned long long>(lookups),
-+        static_cast<unsigned long long>(elsewhere), static_cast<unsigned long long>(gaps),
-+        static_cast<unsigned long long>(UnalignedPlaces.load()),
-+        static_cast<unsigned long long>(UnalignedInAtomics.load()));
++    const auto number = [](uint64_t value) { return std::to_string(value); };
++    std::string line = "ran_ms=" + number(ticks * 1000 / std::max<uint64_t>(frequency, 1)) +
++                       " threads=" + number(threads) + " entries=" + number(entries) +
++                       " lookups=" + number(lookups) + " system_calls=" + number(calls) +
++                       " left_for_others=" + number(elsewhere) +
++                       " unaligned_places=" + number(UnalignedPlaces.load()) +
++                       " unaligned_atomics=" + number(UnalignedInAtomics.load()) + " |";
++    for (uint32_t i = 0; i < count; ++i) {
++        const auto& image = *Images[i].load(std::memory_order_relaxed);
++        const uint64_t gaps = image.gaps.load(std::memory_order_relaxed);
++        const uint64_t stopped = image.stopped.load(std::memory_order_relaxed);
++        if (gaps != 0 || stopped != 0) {
++            line += " " + image.name + " missing=" + number(gaps) + "/" +
++                    number(image.missing.used.load()) + " stops=" + number(stopped) + "/" +
++                    number(image.stops.used.load());
++        }
++    }
 +    return line;
 +}
 +
@@ -1445,16 +1802,18 @@ index 0000000..6e71f8b
 +#endif
 diff --git a/src/core/fex/converted_code.h b/src/core/fex/converted_code.h
 new file mode 100644
-index 0000000..18be9ff
+index 0000000..12d1010
 --- /dev/null
 +++ b/src/core/fex/converted_code.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,60 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
 +
++#include <cstddef>
 +#include <cstdint>
++#include <functional>
 +#include <span>
 +#include <string>
 +
@@ -1464,24 +1823,41 @@ index 0000000..18be9ff
 +struct CpuStateFrame;
 +}
 +
-+/// Runs ARM64 code that a separate program made from the game's own program, ahead of time and on
-+/// this device. Blocks that it does not have stay with the live translator.
++/// Runs ARM64 code that a separate program made from the game's own programs, ahead of time and on
++/// this device. Blocks that it does not have stay with the live translator. Where they start is
++/// noted in a file next to the code, so that the next start converts them as well.
 +namespace Core::Fex::Converted {
 +
-+/// True where the launcher named such a file and it could be mapped. Tries it once.
++/// True where the launcher named a folder for such code and this processor can run it.
 +bool IsOn();
 +
-+/// Compares the file's fingerprint with the program in memory: its ELF header, then the stored
-+/// bytes of each segment in order, before they are relocated. Nothing converted runs until this is
-+/// right.
-+bool Confirm(uint64_t image_begin, std::span<const std::span<const uint8_t>> parts);
++/// A program that was just put into memory and not yet relocated.
++struct Program {
++    std::string name;
++    uint64_t base;        ///< what its addresses count from
++    uint64_t image_begin; ///< its first byte
++    /// Its ELF header, then the stored bytes of each segment in order.
++    std::span<const std::span<const uint8_t>> parts;
++    /// Reads the file that it came from. Returns the number of bytes, or 0 at the end.
++    std::function<size_t(uint64_t offset, void* to, size_t size)> read;
++};
++
++/// Finds the code that was made from this very program for this place in memory, and has it made
++/// where there is none yet or where the last run left notes. Returns a line for the log.
++std::string Prepare(const Program& program);
++
++/// Writes down where code was missing since the last time.
++void SaveNotes();
 +
 +/// True where a block at this guest address can start in converted code.
 +bool Has(uint64_t rip);
 +
++/// Does the system call that the frame holds, as the live translator would.
++using SystemCall = void (*)(FEXCore::Core::CpuStateFrame& frame);
++
 +/// Runs from a guest address until the next one has no converted code, and leaves that in the
-+/// frame.
-+void Run(FEXCore::Core::CpuStateFrame& frame, uint64_t rip);
++/// frame. Calls into the system are done on the way.
++void Run(FEXCore::Core::CpuStateFrame& frame, uint64_t rip, SystemCall call);
 +
 +/// Handles an ordered access that crosses 16 bytes, which the processor refuses.
 +bool FixUnaligned(void* context, const siginfo_t* info) noexcept;
@@ -1491,7 +1867,7 @@ index 0000000..18be9ff
 +
 +} // namespace Core::Fex::Converted
 diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
-index 2271f97..d13cea4 100644
+index 2271f97..32168ad 100644
 --- a/src/core/fex/fex_guest_engine.cpp
 +++ b/src/core/fex/fex_guest_engine.cpp
 @@ -1,6 +1,8 @@
@@ -1736,7 +2112,7 @@ index 2271f97..d13cea4 100644
    const auto pc = static_cast<std::uintptr_t>(context->uc_mcontext.pc);
    if (!ActiveFexExecution.Context->IsAddressInCodeBuffer(ActiveFexExecution.Thread, pc)) {
      return false;
-@@ -1334,6 +1361,20 @@ EngineResult<std::unique_ptr<GuestEngine>> GuestEngine::Create(GuestBridge& brid
+@@ -1334,6 +1361,24 @@ EngineResult<std::unique_ptr<GuestEngine>> GuestEngine::Create(GuestBridge& brid
    if (!impl->Context->InitCore()) {
      return fail(Failure(EngineStage::Context, EIO));
    }
@@ -1746,7 +2122,11 @@ index 2271f97..d13cea4 100644
 +  if (!impl->HostFeatures.SupportsSVE256 && Converted::IsOn()) {
 +    impl->Context->SetHostCode(Converted::Has, [](void* rip) {
 +      auto* thread = ActiveFexExecution.Thread;
-+      Converted::Run(*thread->CurrentFrame, reinterpret_cast<uint64_t>(rip));
++      Converted::Run(*thread->CurrentFrame, reinterpret_cast<uint64_t>(rip),
++                     [](FEXCore::Core::CpuStateFrame& frame) {
++                       frame.State.gregs[FEXCore::X86State::REG_RAX] =
++                         ActiveFexExecution.Syscalls->HandleSyscall(&frame, nullptr);
++                     });
 +      // Converted code neither fills nor empties the live translator's stack of return addresses. Left
 +      // alone, that would run off its end after some hundred thousand calls between the two.
 +      thread->CurrentFrame->State.callret_sp = reinterpret_cast<uint64_t>(thread->CallRetStackBase) +
@@ -1757,7 +2137,7 @@ index 2271f97..d13cea4 100644
  
    return std::unique_ptr<GuestEngine> {new GuestEngine {std::move(impl)}};
  }
-@@ -1487,8 +1528,11 @@ EngineResult<GuestExecutionState> GuestEngine::CallGuest(
+@@ -1487,8 +1532,11 @@ EngineResult<GuestExecutionState> GuestEngine::CallGuest(
                                           ImplState->Syscalls.get()};
      ImplState->Context->HandleCallback(thread, rip);
    }
@@ -3315,7 +3695,7 @@ index d0e9847..5b49f8d 100644
  
  private:
 diff --git a/src/core/module.cpp b/src/core/module.cpp
-index fb4e596..cbe7f30 100644
+index fb4e596..869eee4 100644
 --- a/src/core/module.cpp
 +++ b/src/core/module.cpp
 @@ -12,11 +12,14 @@
@@ -3334,7 +3714,7 @@ index fb4e596..cbe7f30 100644
  
  namespace Core {
  
-@@ -275,6 +278,28 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
+@@ -275,6 +278,36 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
              MemoryPatcher::OnGameLoaded();
          }
      }
@@ -3354,10 +3734,18 @@ index fb4e596..cbe7f30 100644
 +                                   phdr.p_filesz);
 +            }
 +        }
++        const Common::FS::IOFile source{file, Common::FS::FileAccessMode::Read};
++        const auto read = [&source](u64 offset, void* to, size_t size) -> size_t {
++            return source.Seek(offset) ? source.ReadRaw<u8>(to, size) : 0;
++        };
 +        LOG_INFO(Core_Linker, "CATONIX_CONVERTED {}: {}", name,
-+                 Core::Fex::Converted::Confirm(base_virtual_addr + lowest, parts)
-+                     ? "runs converted code"
-+                     : "stays with the live translator");
++                 Core::Fex::Converted::Prepare({
++                     .name = name,
++                     .base = base_virtual_addr,
++                     .image_begin = base_virtual_addr + lowest,
++                     .parts = parts,
++                     .read = read,
++                 }));
 +    }
 +#endif
  }
@@ -3627,10 +4015,10 @@ index 0000000..9ab2d68
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..426724b
+index 0000000..5b648b0
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,400 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3981,6 +4369,7 @@ index 0000000..426724b
 +    LOG_INFO(Render_Vulkan, "CATONIX_SPEED {}", DescribeSpeed(seconds, frames));
 +    if (const auto converted = Core::Fex::Converted::Describe(); !converted.empty()) {
 +        LOG_INFO(Render_Vulkan, "CATONIX_CONVERTED {}", converted);
++        Core::Fex::Converted::SaveNotes();
 +    }
 +    LOG_INFO(Render_Vulkan, "CATONIX_BREAKS per frame:{}", DescribeBreaks(frames));
 +    static u32 windows = 0;

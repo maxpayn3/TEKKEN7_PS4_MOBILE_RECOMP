@@ -116,7 +116,7 @@ if [ -n "${SHORT:-}" ]; then echo "SHORT CHECK: the drives and the crash report 
 source tests/smoke/drives.sh
 
 echo "== converter"
-fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; tap_like "Convert PS4 code"; sleep 15; dump; shot 15-converter
+fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; tap_like "Convert PS4 code.*"; sleep 15; dump; shot 15-converter
 adb shell "cat $D/files/native/report.txt" | tr -d '\r' | tee out/native.txt | head -20
 if grep -q "^functions .* whole" out/native.txt && grep -q 'text="Close"' out/ui.xml; then echo "CHECK PASS converter"; else echo "CHECK FAIL converter"; FAILED=1; fi
 adb shell input keyevent BACK; sleep 2

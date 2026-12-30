@@ -127,7 +127,8 @@ public final class ConvertActivity extends Activity {
 
     /** Removes what a stopped run left half done. */
     private static void clear(File folder) {
-        File[] files = folder.listFiles((d, name) -> !name.equals("eboot.native") && !name.equals("report.txt"));
+        File[] files = folder.listFiles((d, name) -> !name.endsWith(".native") && !name.endsWith(".notes")
+                && !name.endsWith(".stops") && !name.equals("report.txt"));
         if (files != null) for (File f : files) DriverStore.delete(f);
     }
 

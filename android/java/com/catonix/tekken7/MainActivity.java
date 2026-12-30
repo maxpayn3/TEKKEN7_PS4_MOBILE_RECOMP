@@ -127,10 +127,10 @@ public final class MainActivity extends Activity {
         page.addView(play);
 
         LinearLayout nativeCode = card(page, "Native code (first test)");
-        nativeCode.addView(text("Converts your game's PS4 code into code for this phone's processor, once, and keeps it "
-                + "in this app. Then switch it on below. What isn't converted still goes through the live "
-                + "translator.", 13, SOFT));
-        nativeCode.addView(button("Convert PS4 code", false, v -> convert()));
+        nativeCode.addView(text("Your game's PS4 code is turned into code for this phone's processor and kept in this app. "
+                + "Just switch it on and press PLAY. The first start stays black for up to a minute while it "
+                + "converts. Each start then adds what the last one still missed.", 13, SOFT));
+        nativeCode.addView(button("Convert PS4 code now and check this processor", false, v -> convert()));
         nativeCode.addView(toggle("Play with the converted code (new, may crash)", prefs.convertedCode(),
                 prefs::convertedCode));
 

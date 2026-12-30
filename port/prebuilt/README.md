@@ -5,8 +5,9 @@ It has the name of a library because Android only unpacks such files and only st
 that folder.
 
 It is a separate work that is packed next to the launcher and the core, which are under the GPL. The
-launcher starts it as a process of its own, with a file to read and a file to write, and reads the
-lines that it prints (`android/java/com/catonix/tekken7/NativeConverter.java`). It is not linked with
+launcher or the core starts it as a process of its own, with a program to read and a file to write, and
+reads the lines that it prints (`android/java/com/catonix/tekken7/NativeConverter.java` and
+`src/core/fex/converted_code.cpp` in the patch for the core). It is not linked with
 any part of shadPS4 and has none of its code. Its source is not in this repository, and it is not
 under this repository's licence. All rights are with CATONIX.
 
