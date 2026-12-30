@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..ecbe285 100644
+index e56c54a..899bdfe 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -49,11 +49,13 @@ index e56c54a..ecbe285 100644
          src/core/fex/fex_guest_engine.cpp
          src/core/fex/fex_guest_engine.h
          src/core/guest_cpu/fex_guest_cpu.cpp
-@@ -1138,6 +1154,16 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1138,6 +1154,18 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/liverpool_to_vk.h
                 src/video_core/renderer_vulkan/vk_common.cpp
                 src/video_core/renderer_vulkan/vk_common.h
 +               src/video_core/renderer_vulkan/frame_record.cpp
++               src/video_core/renderer_vulkan/haze_watch.cpp
++               src/video_core/renderer_vulkan/haze_watch.h
 +               src/video_core/renderer_vulkan/pass_clock.cpp
 +               src/video_core/renderer_vulkan/pass_clock.h
 +               src/video_core/renderer_vulkan/pass_check.cpp
@@ -66,7 +68,7 @@ index e56c54a..ecbe285 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -1161,6 +1187,14 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1161,6 +1189,14 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/readconst_snapshot_diag.h
                 src/video_core/renderer_vulkan/vk_resource_pool.cpp
                 src/video_core/renderer_vulkan/vk_resource_pool.h
@@ -81,7 +83,7 @@ index e56c54a..ecbe285 100644
                 src/video_core/renderer_vulkan/vk_scheduler.cpp
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_shader_hle.cpp
-@@ -1253,7 +1287,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1289,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -107,7 +109,7 @@ index e56c54a..ecbe285 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1320,13 @@ add_executable(shadps4
+@@ -1269,6 +1322,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -121,7 +123,7 @@ index e56c54a..ecbe285 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1384,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1386,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -882,10 +884,10 @@ index ccee9e9..77f18f2 100644
      } else if (frameRate >= 10 && frameRate < 20) {
 diff --git a/src/core/fex/by_hand.cpp b/src/core/fex/by_hand.cpp
 new file mode 100644
-index 0000000..ae5a5ae
+index 0000000..2a5249d
 --- /dev/null
 +++ b/src/core/fex/by_hand.cpp
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,861 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -903,11 +905,17 @@ index 0000000..ae5a5ae
 +
 +namespace {
 +
++enum class Kind { Maths, TimeStamp, PushFlags, PopFlags, String, Search };
++
 +struct Code {
++    Kind what{};
 +    const uint8_t* at{};
 +    uint32_t segment{}; // 1 fs, 2 gs
 +    uint32_t rex{};
-+    uint32_t op{}; // D8 to DF, 0x9B, or 0x31 for the time stamp
++    uint32_t repeat{}; // 0xF2 or 0xF3
++    uint32_t bytes{};  // of one part of a string
++    bool vex{};
++    uint32_t op{}; // D8 to DF or 0x9B; for a string A4 to AF; for a search 60 to 63
 +    uint32_t modrm{};
 +    bool in_memory{};
 +    uint32_t kind{}; // the middle field of modrm
@@ -957,38 +965,72 @@ index 0000000..ae5a5ae
 +    }
 +}
 +
++void ReadModrm(Code& code, const uint8_t* at) {
++    code.modrm = *at++;
++    code.at = at;
++    code.in_memory = code.modrm < 0xC0;
++    code.kind = code.modrm >> 3 & 7;
++    code.reg = code.modrm & 7;
++}
++
 +/// Reads the first bytes. The address of an operand is left for later.
 +bool Read(const uint8_t* at, Code& code) {
++    bool is_small = false;
 +    for (int i = 0;; ++i, ++at) {
 +        if (*at == 0x64 || *at == 0x65) {
 +            code.segment = *at - 0x63U;
-+        } else if (*at != 0xF2 && *at != 0xF3 && *at != 0x2E && *at != 0x3E) {
++        } else if (*at == 0x66) {
++            is_small = true;
++        } else if (*at == 0xF2 || *at == 0xF3) {
++            code.repeat = *at;
++        } else if (*at != 0x2E && *at != 0x3E) {
 +            break;
 +        }
 +        if (i == 8) {
 +            return false;
 +        }
 +    }
++    // The search in strings: C4, three bits that are kept inverted and the table, then the rest.
++    if (at[0] == 0xC4 && (at[1] & 31) == 3 && (at[2] & 0x7F) == 0x79 && (at[3] & 0xFC) == 0x60) {
++        code.what = Kind::Search;
++        code.vex = true;
++        code.rex = (~at[1] >> 5 & 7) | (at[2] >> 7) << 3;
++        code.op = at[3];
++        ReadModrm(code, at + 4);
++        return true;
++    }
 +    if ((*at & 0xF0) == 0x40) {
 +        code.rex = *at++;
 +    }
 +    if (at[0] == 0x0F && at[1] == 0x31) {
-+        code.op = 0x31;
++        code.what = Kind::TimeStamp;
 +        code.at = at + 2;
++        return true;
++    }
++    if (is_small && at[0] == 0x0F && at[1] == 0x3A && (at[2] & 0xFC) == 0x60) {
++        code.what = Kind::Search;
++        code.op = at[2];
++        ReadModrm(code, at + 3);
 +        return true;
 +    }
 +    code.op = *at++;
 +    code.at = at;
++    if ((code.op == 0x9C || code.op == 0x9D) && !is_small) {
++        code.what = code.op == 0x9C ? Kind::PushFlags : Kind::PopFlags;
++        return true;
++    }
++    if (code.op >= 0xA4 && code.op <= 0xAF && code.op != 0xA8 && code.op != 0xA9) {
++        code.what = Kind::String;
++        code.bytes = !(code.op & 1) ? 1 : code.rex & 8 ? 8 : is_small ? 2 : 4;
++        return true;
++    }
 +    if (code.op == 0x9B) {
 +        return true;
 +    }
 +    if (code.op < 0xD8 || code.op > 0xDF) {
 +        return false;
 +    }
-+    code.modrm = *code.at++;
-+    code.in_memory = code.modrm < 0xC0;
-+    code.kind = code.modrm >> 3 & 7;
-+    code.reg = code.modrm & 7;
++    ReadModrm(code, at);
 +    return IsKnown(code);
 +}
 +
@@ -1449,6 +1491,169 @@ index 0000000..ae5a5ae
 +    }
 +}
 +
++/// The flags of a comparison as this processor has them, and those of x86 as a number.
++constexpr uint64_t Flags(bool carry, bool zero, bool sign, bool overflow) {
++    return uint64_t{sign} << 31 | uint64_t{zero} << 30 | uint64_t{!carry} << 29 |
++           uint64_t{overflow} << 28;
++}
++
++constexpr uint32_t KnownFlags = 1 << 0 | 1 << 2 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 11;
++constexpr uint32_t AlwaysSet = 1 << 1 | 1 << 9;
++
++uint64_t FlagsAsNumber(const Guest& guest) {
++    uint64_t value = AlwaysSet;
++    for (uint32_t bit = 0; bit < 22; ++bit) {
++        if (!((KnownFlags | AlwaysSet) >> bit & 1) && bit != 4) {
++            value |= static_cast<uint64_t>(guest.other_flags[bit] & 1) << bit;
++        }
++    }
++    const uint64_t parity = !__builtin_parity(static_cast<uint32_t>(guest.parity & 0xFF));
++    return value | (~guest.nzcv >> 29 & 1) | parity << 2 | (guest.nzcv >> 30 & 1) << 6 |
++           (guest.nzcv >> 31 & 1) << 7 | *guest.backward << 10 | (guest.nzcv >> 28 & 1) << 11;
++}
++
++void SetFlags(Guest& guest, uint64_t value) {
++    guest.nzcv = Flags(value & 1, value >> 6 & 1, value >> 7 & 1, value >> 11 & 1);
++    guest.parity = ~value >> 2 & 1;
++    *guest.backward = value >> 10 & 1;
++    // The half carry, and the bit by which a program finds out that it may ask for features.
++    guest.other_flags[4] = 0;
++    guest.other_flags[21] = value >> 21 & 1;
++}
++
++template <typename T>
++void StringOf(Guest& guest, const Code& code) {
++    uint64_t &count = guest.gregs[1], &from = guest.gregs[6], &to = guest.gregs[7];
++    const uint64_t segment = code.segment == 1   ? guest.fs_base
++                             : code.segment == 2 ? guest.gs_base
++                                                 : 0;
++    const uint32_t op = code.op & 0xFE;
++    const uint64_t step = 0 - uint64_t{sizeof(T)};
++    const auto compare = [&guest](T a, T b) {
++        const T difference = static_cast<T>(a - b);
++        constexpr int Top = sizeof(T) * 8 - 1;
++        guest.nzcv =
++            Flags(a < b, a == b, difference >> Top & 1, ((a ^ b) & (a ^ difference)) >> Top & 1);
++        guest.parity = difference & 0xFF;
++        return a == b;
++    };
++    while (!code.repeat || count != 0) {
++        bool is_equal = false;
++        switch (op) {
++        case 0xA4:
++            To<T>(to, From<T>(from + segment));
++            break;
++        case 0xA6:
++            is_equal = compare(From<T>(from + segment), From<T>(to));
++            break;
++        case 0xAA:
++            To<T>(to, static_cast<T>(guest.gregs[0]));
++            break;
++        case 0xAC:
++            if constexpr (sizeof(T) == 4) {
++                guest.gregs[0] = From<T>(from + segment);
++            } else {
++                const T value = From<T>(from + segment);
++                std::memcpy(&guest.gregs[0], &value, sizeof(T));
++            }
++            break;
++        default:
++            is_equal = compare(static_cast<T>(guest.gregs[0]), From<T>(to));
++            break;
++        }
++        from += op == 0xA4 || op == 0xA6 || op == 0xAC ? step : 0;
++        to += op != 0xAC ? step : 0;
++        if (!code.repeat) {
++            break;
++        }
++        --count;
++        if ((op == 0xA6 || op == 0xAE) && is_equal != (code.repeat == 0xF3)) {
++            break;
++        }
++    }
++}
++
++/// How many parts of a string are in use: up to its first zero, or as many as a register says.
++int LengthOf(const int32_t* parts, int most, bool by_register, uint64_t value, bool is_wide) {
++    if (!by_register) {
++        int n = 0;
++        while (n < most && parts[n] != 0) {
++            ++n;
++        }
++        return n;
++    }
++    const int64_t number = is_wide ? static_cast<int64_t>(value) : static_cast<int32_t>(value);
++    const uint64_t size = number < 0 ? 0 - static_cast<uint64_t>(number) : number;
++    return size > static_cast<uint64_t>(most) ? most : static_cast<int>(size);
++}
++
++void Search(Guest& guest, const Code& code, const uint8_t* second, uint32_t how) {
++    const auto* first =
++        reinterpret_cast<const uint8_t*>(guest.xmm[code.kind | (code.rex & 4) << 1]);
++    const int num = how & 1 ? 8 : 16;
++    const auto read = [&](const uint8_t* from, int32_t* parts) {
++        for (int i = 0; i < num; ++i) {
++            if (num == 16) {
++                parts[i] = how & 2 ? static_cast<int8_t>(from[i]) : from[i];
++            } else {
++                uint16_t value;
++                std::memcpy(&value, from + i * 2, 2);
++                parts[i] = how & 2 ? static_cast<int16_t>(value) : value;
++            }
++        }
++    };
++    int32_t a[16], b[16];
++    read(first, a);
++    read(second, b);
++    const bool by_register = code.op < 0x62, is_wide = code.rex & 8;
++    const int len_a = LengthOf(a, num, by_register, guest.gregs[0], is_wide);
++    const int len_b = LengthOf(b, num, by_register, guest.gregs[2], is_wide);
++    uint32_t found = 0;
++    for (int i = 0; i < num; ++i) {
++        bool hit = false;
++        switch (how >> 2 & 3) {
++        case 0: // any of these
++            for (int k = 0; k < len_a && i < len_b; ++k) {
++                hit |= a[k] == b[i];
++            }
++            break;
++        case 1: // in one of these ranges
++            for (int k = 0; k + 1 < len_a && i < len_b; k += 2) {
++                hit |= a[k] <= b[i] && b[i] <= a[k + 1];
++            }
++            break;
++        case 2: // the same at the same place
++            hit = i < len_a && i < len_b ? a[i] == b[i] : i >= len_a && i >= len_b;
++            break;
++        default: // the whole of it from here on
++            hit = true;
++            for (int k = 0; k < len_a && i + k < num; ++k) {
++                hit &= i + k < len_b && a[k] == b[i + k];
++            }
++            break;
++        }
++        found |= static_cast<uint32_t>(hit) << i;
++    }
++    if (how >> 4 & 1) {
++        found ^= how >> 5 & 1 ? (1U << len_b) - 1 : (1U << num) - 1;
++    }
++    if (code.op & 1) {
++        guest.gregs[1] = !found ? num : how & 64 ? 31 - __builtin_clz(found) : __builtin_ctz(found);
++    } else {
++        uint8_t mask[16]{};
++        for (int i = 0; i < 16; ++i) {
++            mask[i] = how & 64 ? (found >> (num == 16 ? i : i / 2) & 1 ? 0xFF : 0)
++                               : (i < 2 ? static_cast<uint8_t>(found >> i * 8) : 0);
++        }
++        std::memcpy(guest.xmm[0], mask, sizeof(mask));
++        if (code.vex) {
++            guest.ymm_high[0][0] = guest.ymm_high[0][1] = 0;
++        }
++    }
++    guest.nzcv = Flags(found != 0, len_b < num, len_a < num, found & 1);
++    guest.parity = 1;
++}
++
 +/// The live translator's count, which the rest of the emulator knows the speed of.
 +uint64_t TimeStamp() {
 +    static const uint32_t shift = [] {
@@ -1477,11 +1682,58 @@ index 0000000..ae5a5ae
 +    if (!Read(reinterpret_cast<const uint8_t*>(guest.rip), code)) {
 +        return false;
 +    }
-+    if (code.op == 0x31) {
++    switch (code.what) {
++    case Kind::TimeStamp: {
 +        const uint64_t now = TimeStamp();
 +        guest.gregs[0] = now & 0xFFFFFFFF;
 +        guest.gregs[2] = now >> 32;
-+    } else if (code.op != 0x9B) {
++        break;
++    }
++    case Kind::PushFlags:
++        To<uint64_t>(guest.gregs[4] - 8, FlagsAsNumber(guest));
++        guest.gregs[4] -= 8;
++        break;
++    case Kind::PopFlags:
++        SetFlags(guest, From<uint64_t>(guest.gregs[4]));
++        guest.gregs[4] += 8;
++        break;
++    case Kind::String:
++        if (!*guest.backward) {
++            return false; // converted code does those itself, and faster
++        }
++        switch (code.bytes) {
++        case 1:
++            StringOf<uint8_t>(guest, code);
++            break;
++        case 2:
++            StringOf<uint16_t>(guest, code);
++            break;
++        case 4:
++            StringOf<uint32_t>(guest, code);
++            break;
++        default:
++            StringOf<uint64_t>(guest, code);
++            break;
++        }
++        break;
++    case Kind::Search: {
++        uint8_t second[16];
++        if (code.in_memory) {
++            // An address by the place in the code counts from behind the last byte.
++            const bool by_place = code.reg == 5 && code.modrm < 0x40;
++            const uint64_t address = AddressOf(code, guest) + (by_place ? 1 : 0);
++            std::memcpy(second, reinterpret_cast<const void*>(address), sizeof(second));
++        } else {
++            std::memcpy(second, guest.xmm[code.reg | (code.rex & 1) << 3], sizeof(second));
++        }
++        const uint32_t how = *code.at++;
++        Search(guest, code, second, how);
++        break;
++    }
++    case Kind::Maths: {
++        if (code.op == 0x9B) {
++            break;
++        }
 +        Unit unit{guest};
 +        if (code.in_memory) {
 +            const uint64_t address = AddressOf(code, guest);
@@ -1489,6 +1741,8 @@ index 0000000..ae5a5ae
 +        } else {
 +            InRegisters(unit, code);
 +        }
++        break;
++    }
 +    }
 +    guest.rip = reinterpret_cast<uint64_t>(code.at);
 +    return true;
@@ -1497,10 +1751,10 @@ index 0000000..ae5a5ae
 +} // namespace Core::Fex::ByHand
 diff --git a/src/core/fex/by_hand.h b/src/core/fex/by_hand.h
 new file mode 100644
-index 0000000..36a35d1
+index 0000000..106d02a
 --- /dev/null
 +++ b/src/core/fex/by_hand.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,39 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1509,8 +1763,9 @@ index 0000000..36a35d1
 +#include <cstdint>
 +
 +/// Instructions that converted code leaves out: the old 80 bit floating point ones, for which this
-+/// processor has nothing alike, and the time stamp counter. They are done here one at a time, so
-+/// that the live translator isn't needed for them.
++/// processor has nothing alike, the time stamp counter, the flags as a number, strings from their
++/// end to their start, and the search in strings. They are done here one at a time, so that the
++/// live translator isn't needed for them.
 +namespace Core::Fex::ByHand {
 +
 +/// The part of the guest's state that they use.
@@ -1526,6 +1781,10 @@ index 0000000..36a35d1
 +    uint8_t* invalid;         ///< its "invalid operation"
 +    uint16_t* control;
 +    uint8_t* in_use; ///< a bit for each register
++    uint64_t (*xmm)[2];
++    uint64_t (*ymm_high)[2];
++    uint64_t* backward;   ///< 1 while strings go from their end to their start
++    uint8_t* other_flags; ///< by bit number, for the flags that no program looks at
 +};
 +
 +/// True where Step would do the instruction at this address.
@@ -1537,10 +1796,10 @@ index 0000000..36a35d1
 +} // namespace Core::Fex::ByHand
 diff --git a/src/core/fex/converted_code.cpp b/src/core/fex/converted_code.cpp
 new file mode 100644
-index 0000000..d93829d
+index 0000000..55a2ed5
 --- /dev/null
 +++ b/src/core/fex/converted_code.cpp
-@@ -0,0 +1,1125 @@
+@@ -0,0 +1,1133 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1594,7 +1853,7 @@ index 0000000..d93829d
 +    uint32_t guest; // minus base
 +    uint32_t word;  // index into the code
 +};
-+constexpr uint32_t KnownVersion = 4;
++constexpr uint32_t KnownVersion = 5;
 +
 +struct JumpEntry {
 +    uint64_t guest;
@@ -1617,11 +1876,13 @@ index 0000000..d93829d
 +    uint32_t mxcsr; // exclusive or with the usual value
 +    uint32_t fpcr;
 +    uint64_t ymm_high[16][2];
++    uint64_t backward; // 1 while strings go from their end to their start
 +};
 +static_assert(offsetof(State, xmm) == 128 && offsetof(State, rip) == 384 &&
 +              offsetof(State, leave) == 400 && offsetof(State, nzcv) == 408 &&
 +              offsetof(State, parity) == 416 && offsetof(State, mxcsr) == 440 &&
-+              offsetof(State, fpcr) == 444 && offsetof(State, ymm_high) == 448);
++              offsetof(State, fpcr) == 444 && offsetof(State, ymm_high) == 448 &&
++              offsetof(State, backward) == 704);
 +constexpr uint32_t UsualMxcsr = 0x1F80;
 +
 +extern "C" void catonix_enter_converted(State* state, JumpEntry* cache, const uint32_t* host);
@@ -1913,7 +2174,11 @@ index 0000000..d93829d
 +                                 &guest.flags[X87FLAG_C2_LOC], &guest.flags[X87FLAG_C3_LOC]},
 +                       .invalid = &guest.flags[X87FLAG_IE_LOC],
 +                       .control = &guest.FCW,
-+                       .in_use = &guest.AbridgedFTW};
++                       .in_use = &guest.AbridgedFTW,
++                       .xmm = state.xmm,
++                       .ymm_high = state.ymm_high,
++                       .backward = &state.backward,
++                       .other_flags = guest.flags};
 +    uint64_t steps = 0;
 +    // The program could have a branch into the middle of the row, which is a block of its own then.
 +    // It makes no difference: these instructions are the same there.
@@ -2320,6 +2585,7 @@ index 0000000..d93829d
 +    std::memcpy(&nzcv, &guest.flags[24], sizeof(nzcv));
 +    state.nzcv = nzcv & 0xF0000000;
 +    state.parity = guest.pf_raw;
++    state.backward = guest.flags[FEXCore::X86State::RFLAG_DF_RAW_LOC] >> 7;
 +    state.fs_base = guest.fs_cached;
 +    state.gs_base = guest.gs_cached;
 +    state.mxcsr = guest.mxcsr ^ UsualMxcsr;
@@ -2333,6 +2599,7 @@ index 0000000..d93829d
 +    const uint32_t nzcv = static_cast<uint32_t>(state.nzcv);
 +    std::memcpy(&guest.flags[24], &nzcv, sizeof(nzcv));
 +    guest.pf_raw = static_cast<uint32_t>(state.parity);
++    guest.flags[FEXCore::X86State::RFLAG_DF_RAW_LOC] = state.backward ? 0xFF : 1;
 +    guest.rip = state.rip;
 +    const uint32_t mxcsr = state.mxcsr ^ UsualMxcsr;
 +    if (mxcsr != guest.mxcsr) {
@@ -4953,15 +5220,16 @@ index 13733ed..7c75977 100644
  
 diff --git a/src/platform/catonix/careful_drawing.h b/src/platform/catonix/careful_drawing.h
 new file mode 100644
-index 0000000..9ab2d68
+index 0000000..40c6553
 --- /dev/null
 +++ b/src/platform/catonix/careful_drawing.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,29 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
 +
++#include <atomic>
 +#include <cstdlib>
 +#include <cstring>
 +
@@ -4975,6 +5243,13 @@ index 0000000..9ab2d68
 +        return value != nullptr && std::strcmp(value, "1") == 0;
 +    }();
 +    return is_careful;
++}
++
++/// Whether an upload may go before everything that is already recorded. Goes off by itself when the
++/// effects come out in wrong colours, see HazeWatch.
++inline std::atomic<bool>& EarlyCopiesSwitch() {
++    static std::atomic<bool> are_early = !IsDrawingCareful();
++    return are_early;
 +}
 +
 +} // namespace Platform::Catonix
@@ -7235,7 +7510,7 @@ index b0ddd58..b1e8d02 100644
          ids.push_back(result_i);
      }
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
-index 2d088a4..c666986 100644
+index 2d088a4..64060ad 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
 +++ b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
 @@ -1,6 +1,7 @@
@@ -7246,7 +7521,7 @@ index 2d088a4..c666986 100644
  #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
  #include "shader_recompiler/backend/spirv/fma_split_diag.h"
  #include "shader_recompiler/backend/spirv/recip_refine_fix.h"
-@@ -9,7 +10,11 @@
+@@ -9,10 +10,34 @@
  namespace Shader::Backend::SPIRV {
  
  Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
@@ -7259,6 +7534,92 @@ index 2d088a4..c666986 100644
      return op;
  }
  
++/// Of a number and none, the PS4 takes the number, and a number that is limited to a range can't be
++/// none afterwards. Shaders count on that. The usual instructions leave it open, and a driver that
++/// was told not to care about such values then lets them through.
++static Id Lesser(EmitContext& ctx, Id a, Id b) {
++    return ctx.l_stage == LogicalStage::Fragment ? ctx.OpNMin(ctx.F32[1], a, b)
++                                                 : ctx.OpFMin(ctx.F32[1], a, b);
++}
++
++static Id Greater(EmitContext& ctx, Id a, Id b) {
++    return ctx.l_stage == LogicalStage::Fragment ? ctx.OpNMax(ctx.F32[1], a, b)
++                                                 : ctx.OpFMax(ctx.F32[1], a, b);
++}
++
++static Id Limited(EmitContext& ctx, Id value, Id low, Id high) {
++    if (ctx.l_stage != LogicalStage::Fragment) {
++        return ctx.OpFClamp(ctx.F32[1], value, low, high);
++    }
++    return ctx.OpNMin(ctx.F32[1], ctx.OpNMax(ctx.F32[1], value, low), high);
++}
++
+ Id EmitFPAbs32(EmitContext& ctx, Id value) {
+     return ctx.OpFAbs(ctx.F32[1], value);
+ }
+@@ -52,7 +77,7 @@ Id EmitFPFma64(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
+ }
+ 
+ Id EmitFPMax32(EmitContext& ctx, Id a, Id b) {
+-    return ctx.OpFMax(ctx.F32[1], a, b);
++    return Greater(ctx, a, b);
+ }
+ 
+ Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
+@@ -60,7 +85,7 @@ Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
+ }
+ 
+ Id EmitFPMin32(EmitContext& ctx, Id a, Id b) {
+-    return ctx.OpFMin(ctx.F32[1], a, b);
++    return Lesser(ctx, a, b);
+ }
+ 
+ Id EmitFPMin64(EmitContext& ctx, Id a, Id b) {
+@@ -71,22 +96,22 @@ Id EmitFPMinTri32(EmitContext& ctx, Id a, Id b, Id c) {
+     if (ctx.profile.supports_trinary_minmax) {
+         return ctx.OpFMin3AMD(ctx.F32[1], a, b, c);
+     }
+-    return ctx.OpFMin(ctx.F32[1], a, ctx.OpFMin(ctx.F32[1], b, c));
++    return Lesser(ctx, a, Lesser(ctx, b, c));
+ }
+ 
+ Id EmitFPMaxTri32(EmitContext& ctx, Id a, Id b, Id c) {
+     if (ctx.profile.supports_trinary_minmax) {
+         return ctx.OpFMax3AMD(ctx.F32[1], a, b, c);
+     }
+-    return ctx.OpFMax(ctx.F32[1], a, ctx.OpFMax(ctx.F32[1], b, c));
++    return Greater(ctx, a, Greater(ctx, b, c));
+ }
+ 
+ Id EmitFPMedTri32(EmitContext& ctx, Id a, Id b, Id c) {
+     if (ctx.profile.supports_trinary_minmax) {
+         return ctx.OpFMid3AMD(ctx.F32[1], a, b, c);
+     }
+-    const Id mmx{ctx.OpFMin(ctx.F32[1], ctx.OpFMax(ctx.F32[1], a, b), c)};
+-    return ctx.OpFMax(ctx.F32[1], ctx.OpFMin(ctx.F32[1], a, b), mmx);
++    const Id mmx{Lesser(ctx, Greater(ctx, a, b), c)};
++    return Greater(ctx, Lesser(ctx, a, b), mmx);
+ }
+ 
+ Id EmitFPMul32(EmitContext& ctx, IR::Inst* inst, Id a, Id b) {
+@@ -174,7 +199,7 @@ Id EmitFPSqrt(EmitContext& ctx, Id value) {
+ Id EmitFPSaturate32(EmitContext& ctx, Id value) {
+     const Id zero{ctx.ConstF32(f32{0.0})};
+     const Id one{ctx.ConstF32(f32{1.0})};
+-    return ctx.OpFClamp(ctx.F32[1], value, zero, one);
++    return Limited(ctx, value, zero, one);
+ }
+ 
+ Id EmitFPSaturate64(EmitContext& ctx, Id value) {
+@@ -184,7 +209,7 @@ Id EmitFPSaturate64(EmitContext& ctx, Id value) {
+ }
+ 
+ Id EmitFPClamp32(EmitContext& ctx, Id value, Id min_value, Id max_value) {
+-    return ctx.OpFClamp(ctx.F32[1], value, min_value, max_value);
++    return Limited(ctx, value, min_value, max_value);
+ }
+ 
+ Id EmitFPClamp64(EmitContext& ctx, Id value, Id min_value, Id max_value) {
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
 index 87d03ee..644be66 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
@@ -7953,6 +8314,84 @@ index fe87a29..63fd8f4 100644
          break;
      case LogicalStage::TessellationControl: {
          ir.SetVectorReg(IR::VectorReg::V0, ir.GetAttributeU32(IR::Attribute::PrimitiveId));
+diff --git a/src/shader_recompiler/frontend/translate/translate.h b/src/shader_recompiler/frontend/translate/translate.h
+index 1eea047..e88622c 100644
+--- a/src/shader_recompiler/frontend/translate/translate.h
++++ b/src/shader_recompiler/frontend/translate/translate.h
+@@ -220,6 +220,9 @@ public:
+     void V_LOG_F32(const GcnInst& inst);
+     void V_RCP_F32(const GcnInst& inst);
+     void V_RCP_LEGACY_F32(const GcnInst& inst);
++    void V_RCP_CLAMP_F32(const GcnInst& inst);
++    void V_RSQ_OF_ZERO_F32(const GcnInst& inst, float of_zero);
++    void V_LOG_CLAMP_F32(const GcnInst& inst);
+     void V_RCP_F64(const GcnInst& inst);
+     void V_RSQ_F32(const GcnInst& inst);
+     void V_SQRT_F32(const GcnInst& inst);
+diff --git a/src/shader_recompiler/frontend/translate/vector_alu.cpp b/src/shader_recompiler/frontend/translate/vector_alu.cpp
+index 436bd65..cb345d7 100644
+--- a/src/shader_recompiler/frontend/translate/vector_alu.cpp
++++ b/src/shader_recompiler/frontend/translate/vector_alu.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <limits>
++
+ #include "shader_recompiler/frontend/opcodes.h"
+ #include "shader_recompiler/frontend/translate/translate.h"
+ #include "shader_recompiler/profile.h"
+@@ -177,11 +179,17 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
+     case Opcode::V_RCP_IFLAG_F32:
+         return V_RCP_F32(inst);
+     case Opcode::V_RCP_CLAMP_F32:
+-        return V_RCP_F32(inst);
++        return V_RCP_CLAMP_F32(inst);
+     case Opcode::V_RSQ_CLAMP_F32:
+-        return V_RSQ_F32(inst);
++        return V_RSQ_OF_ZERO_F32(inst, std::numeric_limits<float>::max());
+     case Opcode::V_RSQ_LEGACY_F32:
+-        return V_RSQ_F32(inst);
++        return V_RSQ_OF_ZERO_F32(inst, 0.0f);
++    case Opcode::V_LOG_CLAMP_F32:
++        return V_LOG_CLAMP_F32(inst);
++    case Opcode::V_LOG_LEGACY_F32: // only less exact
++        return V_LOG_F32(inst);
++    case Opcode::V_EXP_LEGACY_F32:
++        return V_EXP_F32(inst);
+     case Opcode::V_RSQ_F32:
+         return V_RSQ_F32(inst);
+     case Opcode::V_SQRT_F32:
+@@ -1042,6 +1050,29 @@ void Translator::V_RCP_LEGACY_F32(const GcnInst& inst) {
+     SetDst(inst.dst[0], val);
+ }
+ 
++// Where the plain instructions give infinity for zero, these give the largest number, or zero. A
++// shader that makes a direction of length zero into one of length one relies on it: zero times
++// infinity is no number. The check comes first, so that no driver has to handle an infinity.
++void Translator::V_RCP_CLAMP_F32(const GcnInst& inst) {
++    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
++    const IR::F32 most{ir.Imm32(std::numeric_limits<float>::max())};
++    const IR::U1 is_zero{ir.FPEqual(src0, ir.Imm32(0.0f))};
++    SetDst(inst.dst[0], IR::F32{ir.Select(is_zero, most, ir.FPRecip(src0))});
++}
++
++void Translator::V_RSQ_OF_ZERO_F32(const GcnInst& inst, float of_zero) {
++    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
++    const IR::U1 is_zero{ir.FPEqual(src0, ir.Imm32(0.0f))};
++    SetDst(inst.dst[0], IR::F32{ir.Select(is_zero, ir.Imm32(of_zero), ir.FPRecipSqrt(src0))});
++}
++
++void Translator::V_LOG_CLAMP_F32(const GcnInst& inst) {
++    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
++    const IR::U1 is_zero{ir.FPEqual(src0, ir.Imm32(0.0f))};
++    const IR::F32 least{ir.Imm32(std::numeric_limits<float>::lowest())};
++    SetDst(inst.dst[0], IR::F32{ir.Select(is_zero, least, ir.FPLog2(src0))});
++}
++
+ void Translator::V_RCP_F64(const GcnInst& inst) {
+     const IR::F64 src0{GetSrc64<IR::F64>(inst.src[0])};
+     SetDst64(inst.dst[0], ir.FPRecip(src0));
 diff --git a/src/shader_recompiler/frontend/translate/vector_interpolation.cpp b/src/shader_recompiler/frontend/translate/vector_interpolation.cpp
 index d5d0585..cd7b902 100644
 --- a/src/shader_recompiler/frontend/translate/vector_interpolation.cpp
@@ -8767,7 +9206,7 @@ index ba5dbfa..984acfb 100644
  };
  
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 7e83c4c..48c019a 100644
+index 7e83c4c..6992069 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -9,6 +9,8 @@
@@ -8967,7 +9406,7 @@ index 7e83c4c..48c019a 100644
  
 +    // The game often changes memory between two draws of one rendering scope. When no recorded
 +    // command has read that memory yet, the copy can go before all of them.
-+    if (src_buffer && scheduler.IsRendering() && !Platform::Catonix::IsDrawingCareful() &&
++    if (src_buffer && scheduler.IsRendering() && Platform::Catonix::EarlyCopiesSwitch() &&
 +        !IsAnyUsed(buffer, copies)) {
 +        scheduler.EarlyCommandBuffer().copyBuffer(src_buffer, buffer.buffer, copies);
 +        COUNT_WORK(EarlyCopy);
@@ -10819,6 +11258,427 @@ index 0000000..22de88d
 +    u32 depth_draws{};
 +    u32 recorded{};
 +    std::chrono::steady_clock::time_point next_record{};
++};
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/haze_watch.cpp b/src/video_core/renderer_vulkan/haze_watch.cpp
+new file mode 100644
+index 0000000..51796b7
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/haze_watch.cpp
+@@ -0,0 +1,328 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++
++#include "common/logging/log.h"
++#include "core/memory.h"
++#include "platform/catonix/careful_drawing.h"
++#include "video_core/amdgpu/liverpool.h"
++#include "video_core/renderer_vulkan/haze_watch.h"
++#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++
++namespace Vulkan {
++
++namespace {
++
++constexpr u32 GridWidth = 32, GridHeight = 18, GridPoints = GridWidth * GridHeight;
++constexpr u32 GridBytes = GridPoints * 4;
++/// Two grids to a check. Far more than are on their way through the GPU at once.
++constexpr u32 NumChecks = 32;
++constexpr u32 PassesBetweenChecks = 5;
++constexpr u32 MaxDraws = 320;
++constexpr u32 MaxLooks = 4;
++constexpr u32 WrongPlaces = GridPoints / 50;
++constexpr u32 MaxHashed = 64 * 1024;
++
++/// Colours are packed: 11 bits of red and green and 10 of blue, none of which can be negative.
++std::array<u32, 3> Channels(u32 packed) {
++    return {packed & 0x7FF, packed >> 11 & 0x7FF, packed >> 22 << 1};
++}
++
++/// Smoke darkens and fire adds, but neither takes one of the three colours away for good while it
++/// leaves another. Nor does a scene hold numbers that are none, or without an end.
++bool IsWrong(u32 before, u32 after) {
++    if (before == after) {
++        return false;
++    }
++    const auto was = Channels(before), is = Channels(after);
++    u32 lost = 0, left = 0;
++    for (u32 i = 0; i < 3; ++i) {
++        if (is[i] >= 0x7C0 && was[i] < 0x7C0) {
++            return true;
++        }
++        lost += is[i] == 0 && was[i] > 0x100;
++        left += is[i] > 0x100;
++    }
++    return lost != 0 && left != 0;
++}
++
++u32 CountWrong(const u32* before, const u32* after) {
++    u32 count = 0;
++    for (u32 i = 0; i < GridPoints; ++i) {
++        count += IsWrong(before[i], after[i]);
++    }
++    return count;
++}
++
++u64 NowMs() {
++    using namespace std::chrono;
++    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
++}
++
++bool IsHaze(const AmdGpu::Regs& regs) {
++    const auto& color = regs.color_buffers[0];
++    return color && regs.color_target_mask.GetMask(0) && !regs.color_target_mask.GetMask(1) &&
++           color.GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
++           regs.blend_control[0].enable && regs.depth_control.depth_enable &&
++           !regs.depth_control.depth_write_enable && regs.depth_buffer.DepthValid();
++}
++
++struct GuestData {
++    VAddr address;
++    u32 size;
++    u32 stride;
++    u64 hash;
++    u32 odd_floats;
++};
++
++u64 HashOf(VAddr address, u32 size, u32* odd_floats = nullptr) {
++    u64 hash = 0xCBF29CE484222325;
++    const auto* words = reinterpret_cast<const u32*>(address);
++    for (u32 i = 0; i < size / 4; ++i) {
++        const u32 word = words[i];
++        hash = (hash ^ word) * 0x100000001B3;
++        if (odd_floats) {
++            const float value = std::bit_cast<float>(word);
++            *odd_floats += std::isnan(value) || std::abs(value) > 1e9f;
++        }
++    }
++    return hash;
++}
++
++} // namespace
++
++struct HazeWatch::Draw {
++    u64 hash;
++    u32 indices, instances, blend;
++    std::string inputs;
++    std::vector<GuestData> vertices;
++};
++
++struct HazeWatch::Look {
++    explicit Look(const Instance& instance, Scheduler& scheduler)
++        : grids{instance,
++                scheduler,
++                VideoCore::MemoryUsage::Download,
++                0,
++                vk::BufferUsageFlagBits::eTransferDst,
++                u64{MaxDraws + 1} * GridBytes} {}
++    VideoCore::Buffer grids;
++    std::vector<Draw> draws;
++};
++
++HazeWatch::HazeWatch(const Instance& instance_, Scheduler& scheduler_,
++                     VideoCore::TextureCache& texture_cache_)
++    : instance{instance_}, scheduler{scheduler_}, texture_cache{texture_cache_},
++      checks{std::make_unique<VideoCore::Buffer>(
++          instance, scheduler, VideoCore::MemoryUsage::Download, 0,
++          vk::BufferUsageFlagBits::eTransferDst, u64{NumChecks} * 2 * GridBytes)} {}
++
++HazeWatch::~HazeWatch() = default;
++
++void HazeWatch::Copy(VideoCore::Buffer& to, u32 slot) {
++    auto& image = texture_cache.GetImage(target);
++    const u32 w = image.HostSize().width, h = image.HostSize().height;
++    std::array<vk::BufferImageCopy, GridPoints> copies;
++    for (u32 i = 0; i < GridPoints; ++i) {
++        copies[i] = {
++            .bufferOffset = u64{slot} * GridBytes + i * 4,
++            .imageSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
++            .imageOffset = {s32((i % GridWidth * 2 + 1) * w / (GridWidth * 2)),
++                            s32((i / GridWidth * 2 + 1) * h / (GridHeight * 2)), 0},
++            .imageExtent = {1, 1, 1},
++        };
++    }
++    scheduler.EndRendering();
++    image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {});
++    const auto cmdbuf = scheduler.CommandBuffer();
++    cmdbuf.copyImageToBuffer(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, to.Handle(),
++                             copies);
++    const vk::MemoryBarrier2 to_host{
++        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
++        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
++        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
++        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
++    };
++    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
++}
++
++void HazeWatch::BeforeDraw(const AmdGpu::Liverpool& liverpool) {
++    const auto& regs = liverpool.regs;
++    const auto& color = regs.color_buffers[0];
++    const bool is_haze = IsHaze(regs);
++    if (!is_haze || color.Address() != pass_address) {
++        Close();
++        pass_address = 0;
++    }
++    if (!is_haze) {
++        return;
++    }
++    if (is_open) {
++        if (look && look->draws.size() < MaxDraws) {
++            Copy(look->grids, static_cast<u32>(look->draws.size()));
++        }
++        return;
++    }
++    if (pass_address != 0) {
++        return; // decided at its first draw
++    }
++    pass_address = color.Address();
++    const bool looks = look_at == pass_address && num_looks < MaxLooks;
++    if (num_passes++ % PassesBetweenChecks != 0 && !looks) {
++        return;
++    }
++    VideoCore::TextureCache::ImageDesc desc(color, liverpool.last_cb_extent[0]);
++    const auto id = texture_cache.FindImage(desc);
++    const auto& image = texture_cache.GetImage(id);
++    if (image.info.pixel_format != vk::Format::eB10G11R11UfloatPack32 ||
++        image.info.size.width < 1280 || image.info.size.width >= 1920 ||
++        image.backing->num_samples != 1) {
++        return;
++    }
++    target = id;
++    is_open = true;
++    if (looks) {
++        ++num_looks;
++        look_at = 0;
++        look = std::make_shared<Look>(instance, scheduler);
++        Copy(look->grids, 0);
++    } else {
++        Copy(*checks, next_check * 2);
++    }
++}
++
++void HazeWatch::Note(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline, u64 hash,
++                     std::string inputs) {
++    if (look->draws.size() >= MaxDraws) {
++        return;
++    }
++    auto& draw = look->draws.emplace_back(Draw{
++        .hash = hash,
++        .indices = regs.num_indices,
++        .instances = regs.num_instances.NumInstances(),
++        .blend = std::bit_cast<u32>(regs.blend_control[0]),
++        .inputs = std::move(inputs),
++    });
++    VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
++    VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
++    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
++    VertexInputs<AmdGpu::Buffer> buffers;
++    pipeline.GetVertexInputs(attributes, bindings, divisors, buffers, regs.vgt_instance_step_rate_0,
++                             regs.vgt_instance_step_rate_1);
++    for (const auto& buffer : buffers) {
++        const VAddr address = buffer.base_address;
++        const u32 size = std::min<u32>(buffer.GetSize(), MaxHashed) & ~3U;
++        if (size == 0 || !Core::Memory::Instance()->IsValidMapping(address, size)) {
++            continue;
++        }
++        auto& data = draw.vertices.emplace_back(GuestData{address, size, buffer.GetStride()});
++        data.hash = HashOf(address, size, &data.odd_floats);
++    }
++}
++
++void HazeWatch::Close() {
++    if (!is_open) {
++        return;
++    }
++    is_open = false;
++    if (look) {
++        Copy(look->grids, static_cast<u32>(look->draws.size()));
++        scheduler.DeferOperation([look = std::move(look), count = num_looks] {
++            const auto* grids = reinterpret_cast<const u32*>(look->grids.mapped_data.data());
++            u32 told = 0, wrong_before = 0;
++            for (u32 i = 0; i < look->draws.size() && told < 8; ++i) {
++                const u32* const start = grids;
++                const u32* const now = grids + u64{i + 1} * GridPoints;
++                const u32 wrong = CountWrong(start, now);
++                if (wrong > wrong_before + 2) {
++                    ++told;
++                    const auto& draw = look->draws[i];
++                    std::string vertices;
++                    for (const auto& data : draw.vertices) {
++                        const bool is_there =
++                            Core::Memory::Instance()->IsValidMapping(data.address, data.size);
++                        vertices += fmt::format(
++                            " {}Bx{}{}{}", data.stride, data.stride ? data.size / data.stride : 0,
++                            data.odd_floats ? fmt::format(" odd={}", data.odd_floats) : "",
++                            is_there && HashOf(data.address, data.size) == data.hash
++                                ? ""
++                                : " changed since");
++                    }
++                    u32 place = 0;
++                    while (place < GridPoints && !IsWrong(start[place], now[place])) {
++                        ++place;
++                    }
++                    place = std::min(place, GridPoints - 1);
++                    LOG_WARNING(
++                        Render_Vulkan,
++                        "CATONIX_HAZE look {} draw {} of {}: {} places wrong, {} before; pipe={:x} "
++                        "indices={} instances={} blend={:x} colour {:x} to {:x} vertices{}; {}",
++                        count, i, look->draws.size(), wrong, wrong_before, draw.hash, draw.indices,
++                        draw.instances, draw.blend, (now - GridPoints)[place], now[place], vertices,
++                        draw.inputs);
++                }
++                wrong_before = wrong;
++            }
++            LOG_WARNING(Render_Vulkan, "CATONIX_HAZE look {}: {} draws, {} places wrong at the end",
++                        count, look->draws.size(), wrong_before);
++        });
++        look.reset();
++        return;
++    }
++    Copy(*checks, next_check * 2 + 1);
++    scheduler.DeferOperation([this, at = next_check, address = pass_address] {
++        const auto* grids =
++            reinterpret_cast<const u32*>(checks->mapped_data.data()) + u64{at} * 2 * GridPoints;
++        Judge(CountWrong(grids, grids + GridPoints), address);
++    });
++    next_check = (next_check + 1) % NumChecks;
++}
++
++void HazeWatch::Judge(u32 wrong_places, VAddr address) {
++    ++num_checks;
++    if (wrong_places < WrongPlaces) {
++        return;
++    }
++    ++num_wrong;
++    look_at = address;
++    const u64 now = NowMs();
++    const bool is_new = now - last_wrong_ms > 1500;
++    last_wrong_ms = now;
++    if (!is_new) {
++        return;
++    }
++    auto& are_early = Platform::Catonix::EarlyCopiesSwitch();
++    ++flashes_this_way;
++    if (flashes_this_way <= 20) {
++        LOG_WARNING(Render_Vulkan,
++                    "CATONIX_HAZE wrong colours at {} of {} places, flash {} with early copies {}, "
++                    "{} of {} checks wrong",
++                    wrong_places, GridPoints, flashes_this_way, are_early ? "on" : "off", num_wrong,
++                    num_checks);
++    }
++    if (are_early && flashes_this_way >= 2) {
++        are_early = false;
++        flashes_this_way = 0;
++        LOG_WARNING(Render_Vulkan, "CATONIX_HAZE early copies are off from here on");
++    }
++}
++
++void HazeWatch::EndSubmit() {
++    Close();
++    pass_address = 0;
++    if (num_checks >= next_told) {
++        next_told = num_checks + 500;
++        LOG_INFO(Render_Vulkan, "CATONIX_HAZE {} checks, {} wrong, early copies {}", num_checks,
++                 num_wrong, Platform::Catonix::EarlyCopiesSwitch() ? "on" : "off");
++    }
++}
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/haze_watch.h b/src/video_core/renderer_vulkan/haze_watch.h
+new file mode 100644
+index 0000000..ac011ce
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/haze_watch.h
+@@ -0,0 +1,81 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "video_core/texture_cache/texture_cache.h"
++
++namespace AmdGpu {
++union Regs;
++struct Liverpool;
++} // namespace AmdGpu
++
++namespace Vulkan {
++
++class GraphicsPipeline;
++class Instance;
++class Scheduler;
++
++/// Keeps an eye on the see-through effects (smoke, sparks, haze), which are drawn over the finished
++/// scene. A few hundred single pixels of the scene are looked at before and after them. Colours
++/// that no effect makes, such as pure green, say that a draw went wrong. The next frame is then
++/// looked at after every single draw, so that the log names the one, and what the app does to save
++/// time around such draws is turned off, one thing after the other. No picture is kept.
++class HazeWatch {
++public:
++    explicit HazeWatch(const Instance& instance, Scheduler& scheduler,
++                       VideoCore::TextureCache& texture_cache);
++    ~HazeWatch();
++
++    /// Call before a draw touches any image.
++    void BeforeDraw(const AmdGpu::Liverpool& liverpool);
++    /// Call before a dispatch.
++    void BeforeDispatch() {
++        Close();
++        pass_address = 0;
++    }
++    /// Call when the pipeline of the draw is known. Describe tells its pixel shader's inputs.
++    template <typename Describe>
++    void NoteDraw(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline, u64 hash,
++                  Describe&& describe) {
++        if (is_open && look) {
++            Note(regs, pipeline, hash, describe());
++        }
++    }
++    void EndSubmit();
++
++private:
++    struct Draw;
++    struct Look;
++
++    void Close();
++    void Copy(VideoCore::Buffer& to, u32 slot);
++    void Note(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline, u64 hash,
++              std::string inputs);
++    void Judge(u32 wrong_places, VAddr address);
++
++    const Instance& instance;
++    Scheduler& scheduler;
++    VideoCore::TextureCache& texture_cache;
++    std::unique_ptr<VideoCore::Buffer> checks;
++    std::shared_ptr<Look> look;
++    VideoCore::ImageId target{};
++    VAddr pass_address{}; ///< of the target of the effects that are being drawn
++    VAddr look_at{};      ///< where the next pass is to be looked at closely
++    bool is_open{};
++    u32 next_check{};
++    u32 num_passes{};
++    u32 num_checks{};
++    u32 num_wrong{};
++    u32 num_looks{};
++    u32 next_told{100};
++    u32 flashes_this_way{};
++    u64 last_wrong_ms{};
 +};
 +
 +} // namespace Vulkan
@@ -12973,7 +13833,7 @@ index 1cac720..a7b1165 100644
  
  private:
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-index 3721e5d..62b9660 100644
+index 3721e5d..9082e83 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 @@ -2,6 +2,7 @@
@@ -12994,7 +13854,7 @@ index 3721e5d..62b9660 100644
      : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
        fetch_shader{std::move(fetch_shader_)} {
      const vk::Device device = instance.GetDevice();
-@@ -349,12 +351,19 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -349,12 +351,21 @@ GraphicsPipeline::GraphicsPipeline(
          .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
      };
  
@@ -13003,10 +13863,12 @@ index 3721e5d..62b9660 100644
 -    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 +    // All of it is dynamic state, so none of these values may count. A driver that looks at them
 +    // all the same must not conclude that nothing writes the depth, see DepthStore in drop_form.h.
-+    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {
-+        .depthTestEnable = true,
-+        .depthWriteEnable = true,
-+        .depthCompareOp = vk::CompareOp::eGreaterOrEqual,
++    // Only the pass over the surfaces needs that, the one with many targets.
++    const bool is_told = key.num_color_attachments >= 5;
++    const vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {
++        .depthTestEnable = is_told,
++        .depthWriteEnable = is_told,
++        .depthCompareOp = is_told ? vk::CompareOp::eGreaterOrEqual : vk::CompareOp::eNever,
 +        .maxDepthBounds = 1.0f,
 +    };
  
@@ -13017,7 +13879,7 @@ index 3721e5d..62b9660 100644
          .stageCount = static_cast<u32>(shader_stages.size()),
          .pStages = shader_stages.data(),
          .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
-@@ -363,18 +372,48 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -363,18 +374,48 @@ GraphicsPipeline::GraphicsPipeline(
          .pViewportState = &viewport_info,
          .pRasterizationState = &raster_chain.get(),
          .pMultisampleState = &sdata.multisampling,
@@ -14709,7 +15571,7 @@ index afcd3d8..eecbe9a 100644
      while (wait() != vk::Result::eSuccess) {
          if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..62b6a3e 100644
+index 99db695..e9991a0 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -4,9 +4,18 @@
@@ -14732,13 +15594,14 @@ index 99db695..62b6a3e 100644
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
  #include "video_core/renderer_vulkan/readconst_snapshot_diag.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
-@@ -44,11 +53,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
+@@ -44,11 +53,18 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
        buffer_cache{instance, scheduler, liverpool_, texture_cache, page_manager},
        texture_cache{instance, scheduler, liverpool_, buffer_cache, page_manager},
        liverpool{liverpool_}, memory{Core::Memory::Instance()},
 -      pipeline_cache{instance, scheduler, liverpool} {
 +      pipeline_cache{instance, scheduler, liverpool},
 +      frame_record{instance, scheduler, texture_cache},
++      haze_watch{instance, scheduler, texture_cache},
 +      pass_check{instance, scheduler, texture_cache, pipeline_cache},
 +      depth_probe{instance, scheduler}, small_readback{instance, scheduler, texture_cache} {
      if (!EmulatorSettings.IsNullGPU()) {
@@ -14751,7 +15614,7 @@ index 99db695..62b6a3e 100644
  }
  
  Rasterizer::~Rasterizer() = default;
-@@ -114,6 +129,9 @@ bool Rasterizer::FilterDraw() {
+@@ -114,6 +130,9 @@ bool Rasterizer::FilterDraw() {
  }
  
  void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
@@ -14761,16 +15624,17 @@ index 99db695..62b6a3e 100644
      // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
      const auto& key = pipeline->GetGraphicsKey();
      const auto& regs = liverpool->regs;
-@@ -200,6 +218,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -200,6 +219,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!FilterDraw()) {
          return;
      }
 +    COUNT_WORK(Draw);
 +    frame_record.BeforeDraw(liverpool->regs);
++    haze_watch.BeforeDraw(*liverpool);
  
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
-@@ -211,7 +231,33 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -211,7 +233,35 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!BindResources(pipeline)) {
          return;
      }
@@ -14794,6 +15658,8 @@ index 99db695..62b6a3e 100644
 +        std::span{cb_descs}.first(std::bit_width(pipeline->GetGraphicsKey().mrt_mask)), db_desc,
 +        pipeline_cache.LastDrawTakesLayerFromInstance() || pipeline_cache.LastDrawFillsLayers(),
 +        pipeline_cache.LastGraphicsHash());
++    haze_watch.NoteDraw(regs, *pipeline, pipeline_cache.LastGraphicsHash(),
++                        [this] { return pipeline_cache.DescribeFragmentInputs(); });
 +
 +    if (action == PassCheck::Action::Replace) {
 +        pass_check.StandIn();
@@ -14804,7 +15670,7 @@ index 99db695..62b6a3e 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -220,7 +266,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -220,7 +270,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -14819,7 +15685,7 @@ index 99db695..62b6a3e 100644
  
      const auto& vs_info = pipeline->GetStage(Shader::LogicalStage::Vertex);
      const auto& fetch_shader = pipeline->GetFetchShader();
-@@ -229,13 +281,56 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -229,13 +285,56 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
  
@@ -14881,16 +15747,17 @@ index 99db695..62b6a3e 100644
  
      ResetBindings();
      RetireIsolatedReadConstSnapshots();
-@@ -250,6 +345,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -250,6 +349,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
      if (!FilterDraw()) {
          return;
      }
 +    COUNT_WORK(Draw);
 +    frame_record.BeforeDraw(liverpool->regs);
++    haze_watch.BeforeDraw(*liverpool);
  
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
-@@ -261,6 +358,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -261,6 +363,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
          return;
      }
      const auto state = BeginRendering(pipeline);
@@ -14899,10 +15766,12 @@ index 99db695..62b6a3e 100644
 +        std::span{cb_descs}.first(std::bit_width(pipeline->GetGraphicsKey().mrt_mask)), db_desc,
 +        pipeline_cache.LastDrawTakesLayerFromInstance() || pipeline_cache.LastDrawFillsLayers(),
 +        pipeline_cache.LastGraphicsHash());
++    haze_watch.NoteDraw(liverpool->regs, *pipeline, pipeline_cache.LastGraphicsHash(),
++                        [this] { return pipeline_cache.DescribeFragmentInputs(); });
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -278,7 +380,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -278,7 +387,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -14911,18 +15780,19 @@ index 99db695..62b6a3e 100644
  
      // We can safely ignore both SGPR UD indices and results of fetch shader parsing, as vertex and
      // instance offsets will be automatically applied by Vulkan from indirect args buffer.
-@@ -316,8 +418,10 @@ void Rasterizer::DispatchDirect() {
+@@ -316,8 +425,11 @@ void Rasterizer::DispatchDirect() {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
 +    frame_record.BeforeDispatch();
++    haze_watch.BeforeDispatch();
      const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
      if (!pipeline) {
 +        frame_record.AfterDispatch(pipeline_cache.LastComputeInfo()->pgm_hash, StandInForRefused());
          return;
      }
  
-@@ -335,7 +439,12 @@ void Rasterizer::DispatchDirect() {
+@@ -335,7 +447,12 @@ void Rasterizer::DispatchDirect() {
  
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
@@ -14935,18 +15805,19 @@ index 99db695..62b6a3e 100644
  
      ResetBindings();
  }
-@@ -346,8 +455,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -346,8 +463,11 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
 +    frame_record.BeforeDispatch();
++    haze_watch.BeforeDispatch();
      const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
      if (!pipeline) {
 +        frame_record.AfterDispatch(pipeline_cache.LastComputeInfo()->pgm_hash, StandInForRefused());
          return;
      }
  
-@@ -363,6 +474,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -363,6 +483,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
      cmdbuf.dispatchIndirect(buffer->Handle(), base);
@@ -14956,7 +15827,7 @@ index 99db695..62b6a3e 100644
  
      ResetBindings();
  }
-@@ -378,14 +492,233 @@ void Rasterizer::Finish() {
+@@ -378,14 +501,234 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -15169,6 +16040,7 @@ index 99db695..62b6a3e 100644
  void Rasterizer::OnSubmit() {
 +    small_readback.HandBack();
 +    frame_record.EndFrame();
++    haze_watch.EndSubmit();
      if (fault_process_pending) {
          fault_process_pending = false;
          buffer_cache.ProcessFaultBuffer();
@@ -15192,7 +16064,7 @@ index 99db695..62b6a3e 100644
  }
  
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -405,6 +738,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -405,6 +748,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      // Bind resource buffers and textures.
      Shader::Backend::Bindings binding{};
      push_data = MakeUserData(liverpool->regs);
@@ -15200,7 +16072,7 @@ index 99db695..62b6a3e 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -414,11 +748,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -414,11 +758,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
          stage->PushUd(binding, push_data);
          BindBuffers(*stage, binding, push_data);
          BindTextures(*stage, binding);
@@ -15216,7 +16088,7 @@ index 99db695..62b6a3e 100644
          Common::RecursiveSharedLock lock{mapped_ranges_mutex};
          for (auto& range : mapped_ranges) {
              buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
-@@ -656,8 +994,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -656,8 +1004,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                  buffer_infos.emplace_back(null_buffer.Handle(), 0, VK_WHOLE_SIZE);
              }
          } else {
@@ -15231,7 +16103,7 @@ index 99db695..62b6a3e 100644
              const u32 offset_aligned = Common::AlignDown(offset, alignment);
              const u32 adjust = offset - offset_aligned;
              ASSERT(adjust % 4 == 0);
-@@ -688,18 +1031,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -688,18 +1041,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
  
  std::unique_ptr<VideoCore::Buffer> Rasterizer::IsolateReadConstGuestBuffer(VAddr addr, u64 size) {
      const u64 alloc_size = std::max<u64>(size, instance.NonCoherentAtomSize());
@@ -15254,7 +16126,7 @@ index 99db695..62b6a3e 100644
          const VkResult flush_result =
              vmaFlushAllocation(instance.GetAllocator(), isolated->buffer.allocation, 0, flush_size);
          ASSERT_MSG(flush_result == VK_SUCCESS, "vmaFlushAllocation failed: {}",
-@@ -752,6 +1093,53 @@ void Rasterizer::RetireIsolatedReadConstSnapshots() {
+@@ -752,6 +1103,53 @@ void Rasterizer::RetireIsolatedReadConstSnapshots() {
      isolated_readconst_buffers.clear();
  }
  
@@ -15308,7 +16180,7 @@ index 99db695..62b6a3e 100644
  void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
      image_bindings.clear();
      const u32 first_image_idx = image_infos.size();
-@@ -835,8 +1223,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -835,8 +1233,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              // The image is either bound as storage in a separate descriptor or bound as render
              // target in feedback loop. Depth images are excluded because they can't be bound as
              // storage and feedback loop doesn't make sense for them
@@ -15323,7 +16195,7 @@ index 99db695..62b6a3e 100644
                  image.Transit(instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                                        image.binding.is_target
                                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-@@ -864,11 +1256,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -864,11 +1266,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              image.usage.storage |= is_storage;
              image.usage.texture |= !is_storage;
  
@@ -15344,7 +16216,7 @@ index 99db695..62b6a3e 100644
      u32 image_info_idx = first_image_idx;
      u32 image_binding_idx = 0;
      for (u32 array_size : image_descriptor_array_sizes) {
-@@ -908,11 +1309,105 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -908,11 +1319,105 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
      }
  }
  
@@ -15451,7 +16323,7 @@ index 99db695..62b6a3e 100644
      state.width = instance.GetMaxFramebufferWidth();
      state.height = instance.GetMaxFramebufferHeight();
      state.num_layers = std::numeric_limits<u16>::max();
-@@ -920,7 +1415,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -920,7 +1425,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
      for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
          auto& [image_id, desc] = cb_descs[cb];
          if (!image_id) {
@@ -15464,7 +16336,7 @@ index 99db695..62b6a3e 100644
              continue;
          }
          auto* image = &texture_cache.GetImage(image_id);
-@@ -953,8 +1452,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -953,8 +1462,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                             desc.view_info.range);
          }
  
@@ -15476,7 +16348,7 @@ index 99db695..62b6a3e 100644
          state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
  
          const auto clear_value =
-@@ -984,24 +1484,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -984,24 +1494,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
  
@@ -15507,7 +16379,7 @@ index 99db695..62b6a3e 100644
          state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
  
          auto& attachment = state.depth_stencil_attachment;
-@@ -1021,14 +1509,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1021,14 +1519,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
  
          image.usage.depth_target = true;
@@ -15543,7 +16415,7 @@ index 99db695..62b6a3e 100644
      return state;
  }
  
-@@ -1099,7 +1606,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+@@ -1099,7 +1616,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
                  .layerCount = sub_range.extent.layers,
              },
          .dstOffset = {0, 0, 0},
@@ -15552,7 +16424,7 @@ index 99db695..62b6a3e 100644
      };
      scheduler.CommandBuffer().copyImage(read_image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
                                          write_image.GetImage(),
-@@ -1113,6 +1620,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1113,6 +1630,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
  }
  
  void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -15565,7 +16437,7 @@ index 99db695..62b6a3e 100644
      buffer_cache.CopyBuffer(dst, src, num_bytes, dst_gds, src_gds);
  }
  
-@@ -1294,6 +1807,26 @@ void Rasterizer::UpdateViewportScissorState() const {
+@@ -1294,6 +1817,26 @@ void Rasterizer::UpdateViewportScissorState() const {
          });
      }
  
@@ -15593,14 +16465,15 @@ index 99db695..62b6a3e 100644
          // Vulkan requires providing at least one viewport.
          constexpr vk::Viewport empty_viewport = {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
-index a1dc5fd..4674cf3 100644
+index a1dc5fd..51ffe5d 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
-@@ -12,7 +12,13 @@
+@@ -12,7 +12,14 @@
  #include "common/shared_first_mutex.h"
  #include "video_core/buffer_cache/buffer_cache.h"
  #include "video_core/page_manager.h"
 +#include "video_core/renderer_vulkan/frame_record.h"
++#include "video_core/renderer_vulkan/haze_watch.h"
 +#include "video_core/renderer_vulkan/depth_probe.h"
 +#include "video_core/renderer_vulkan/pass_check.h"
 +#include "video_core/renderer_vulkan/small_readback.h"
@@ -15610,7 +16483,7 @@ index a1dc5fd..4674cf3 100644
  #include "video_core/texture_cache/texture_cache.h"
  
  namespace AmdGpu {
-@@ -72,6 +78,8 @@ public:
+@@ -72,6 +79,8 @@ public:
      void CpSync();
      u64 Flush();
      void Finish();
@@ -15619,7 +16492,7 @@ index a1dc5fd..4674cf3 100644
      void OnSubmit();
  
      PipelineCache& GetPipelineCache() {
-@@ -90,6 +98,16 @@ public:
+@@ -90,6 +99,16 @@ public:
  private:
      void PrepareRenderState(const GraphicsPipeline* pipeline);
      RenderState BeginRendering(const GraphicsPipeline* pipeline);
@@ -15636,7 +16509,7 @@ index a1dc5fd..4674cf3 100644
      void Resolve();
      void DepthStencilCopy(bool is_depth, bool is_stencil);
      void EliminateFastClear();
-@@ -117,6 +135,24 @@ private:
+@@ -117,6 +136,24 @@ private:
          bound_images.clear();
      }
  
@@ -15661,7 +16534,7 @@ index a1dc5fd..4674cf3 100644
      bool IsComputeMetaClear(const Pipeline* pipeline);
      bool IsComputeImageCopy(const Pipeline* pipeline);
      bool IsComputeImageClear(const Pipeline* pipeline);
-@@ -138,6 +174,9 @@ private:
+@@ -138,6 +175,9 @@ private:
      using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
      std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
@@ -15671,7 +16544,7 @@ index a1dc5fd..4674cf3 100644
      boost::container::small_vector<vk::DescriptorImageInfo,
                                     Shader::NUM_IMAGES + Shader::NUM_SAMPLERS>
          image_infos;
-@@ -155,8 +194,32 @@ private:
+@@ -155,8 +195,33 @@ private:
      u32 isolated_readconst_hits{};
      using ImageBindingInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      boost::container::small_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
@@ -15698,6 +16571,7 @@ index a1dc5fd..4674cf3 100644
 +        vk::ImageView output{};
 +    } sharpened;
 +    FrameRecord frame_record;
++    HazeWatch haze_watch;
 +    PassCheck pass_check;
 +    DepthProbe depth_probe;
 +    SmallReadback small_readback;
