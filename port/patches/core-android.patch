@@ -9604,10 +9604,10 @@ index a75d36b..539aec9 100644
      default:
 diff --git a/src/shader_recompiler/ir/passes/scene_every_second_pixel_pass.cpp b/src/shader_recompiler/ir/passes/scene_every_second_pixel_pass.cpp
 new file mode 100644
-index 0000000..3567bcc
+index 0000000..952b9cd
 --- /dev/null
 +++ b/src/shader_recompiler/ir/passes/scene_every_second_pixel_pass.cpp
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,247 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -9738,12 +9738,18 @@ index 0000000..3567bcc
 +
 +/// The same sum with every number of a pixel in it counted in the pixels that are drawn. Nothing
 +/// when there is none.
-+std::optional<IR::U32> CountDrawnPixels(IR::IREmitter& ir, const IR::Value& value, u32 depth = 0) {
++/// With draws_scene false the shader makes a picture of another size out of the scene: its own
++/// pixels are right as they are, only a place on the scene isn't.
++std::optional<IR::U32> CountDrawnPixels(IR::IREmitter& ir, const IR::Value& value, bool draws_scene,
++                                        u32 depth = 0) {
 +    const IR::Inst* const inst = InstOf(value);
 +    if (!inst || depth > 8) {
 +        return std::nullopt;
 +    }
 +    if (const auto place = FindPlace(value); place.is_whole && place.Axis()) {
++        if (!draws_scene) {
++            return std::nullopt;
++        }
 +        // The number of a thread: its pixel is the one that its middle is in, see ToHostTexel.
 +        const IR::F32 middle{
 +            ir.FPAdd(IR::F32{ir.ConvertUToF(32, 32, IR::U32{value})}, ir.Imm32(0.5f))};
@@ -9756,8 +9762,8 @@ index 0000000..3567bcc
 +    case IR::Opcode::ISub32:
 +    case IR::Opcode::BitwiseXor32: {
 +        const IR::U32 left{inst->Arg(0)}, right{inst->Arg(1)};
-+        const auto new_left = CountDrawnPixels(ir, left, depth + 1);
-+        const auto new_right = CountDrawnPixels(ir, right, depth + 1);
++        const auto new_left = CountDrawnPixels(ir, left, draws_scene, depth + 1);
++        const auto new_right = CountDrawnPixels(ir, right, draws_scene, depth + 1);
 +        if (!new_left && !new_right) {
 +            return std::nullopt;
 +        }
@@ -9774,6 +9780,11 @@ index 0000000..3567bcc
 +                                                       part->GetOpcode() == IR::Opcode::FPTrunc32);
 +             part = InstOf(full)) {
 +            full = part->Arg(0);
++        }
++        if (const auto* own = InstOf(full); !draws_scene && own &&
++                                            own->GetOpcode() == IR::Opcode::GetAttribute &&
++                                            own->Arg(0).Attribute() == IR::Attribute::FragCoord) {
++            return std::nullopt;
 +        }
 +        const auto axis = FindPlace(full).Axis();
 +        if (!axis) {
@@ -9814,10 +9825,13 @@ index 0000000..3567bcc
 +        (info.stage != Stage::Fragment && info.stage != Stage::Compute)) {
 +        return 0;
 +    }
-+    const bool draws_scene = info.stage == Stage::Fragment && runtime_info.fs_info.draws_scene;
-+    if (!draws_scene && std::ranges::none_of(info.images, [&](const auto& image) {
-+            return IsScenePicture(image.GetSharp(info));
-+        })) {
++    const auto is_scene = [&](const auto& image) { return IsScenePicture(image.GetSharp(info)); };
++    const bool draws_scene = info.stage == Stage::Fragment
++                                 ? runtime_info.fs_info.draws_scene
++                                 : std::ranges::any_of(info.images, [&](const auto& image) {
++                                       return image.is_written && is_scene(image);
++                                   });
++    if (!draws_scene && std::ranges::none_of(info.images, is_scene)) {
 +        return 0;
 +    }
 +    std::vector<std::pair<IR::Block*, IR::Inst*>> found;
@@ -9832,7 +9846,7 @@ index 0000000..3567bcc
 +    for (const auto& [block, inst] : found) {
 +        const u32 arg = *TakesLowestBit(*inst);
 +        IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(*inst)};
-+        if (const auto drawn = CountDrawnPixels(ir, inst->Arg(arg))) {
++        if (const auto drawn = CountDrawnPixels(ir, inst->Arg(arg), draws_scene)) {
 +            inst->SetArg(arg, *drawn);
 +            ++changed;
 +        }
