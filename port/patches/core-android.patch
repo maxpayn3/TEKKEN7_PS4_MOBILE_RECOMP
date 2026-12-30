@@ -881,10 +881,10 @@ index ccee9e9..77f18f2 100644
      } else if (frameRate >= 10 && frameRate < 20) {
 diff --git a/src/core/fex/converted_code.cpp b/src/core/fex/converted_code.cpp
 new file mode 100644
-index 0000000..eadbe35
+index 0000000..9c00962
 --- /dev/null
 +++ b/src/core/fex/converted_code.cpp
-@@ -0,0 +1,915 @@
+@@ -0,0 +1,1014 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -937,7 +937,7 @@ index 0000000..eadbe35
 +    uint32_t guest; // minus base
 +    uint32_t word;  // index into the code
 +};
-+constexpr uint32_t KnownVersion = 2;
++constexpr uint32_t KnownVersion = 3;
 +
 +struct JumpEntry {
 +    uint64_t guest;
@@ -1130,6 +1130,12 @@ index 0000000..eadbe35
 +    counter.store(counter.load(std::memory_order_relaxed) + value, std::memory_order_relaxed);
 +}
 +
++/// Why a stay ended, where no system function was called.
++enum Way : uint64_t { Gap = ~0ULL, Stop = ~1ULL, Away = ~2ULL };
++
++struct PerThread;
++thread_local PerThread* Here{};
++
 +struct PerThread {
 +    State state{};
 +    JumpEntry* cache{};
@@ -1140,6 +1146,14 @@ index 0000000..eadbe35
 +        uint64_t operation;
 +    };
 +    std::array<Gate, 512> gates{};
++    /// The last stays in converted code and how they ended, for a crash report.
++    struct Step {
++        uint64_t from;
++        uint64_t to;
++        uint64_t why; // one of Way, or the number of a system function
++    };
++    std::array<Step, 32> steps{};
++    uint32_t num_steps{};
 +
 +    PerThread() {
 +        // Zeroes are fine: no guest code lies at address 0.
@@ -1147,10 +1161,12 @@ index 0000000..eadbe35
 +                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 +        cache = at == MAP_FAILED ? nullptr : static_cast<JumpEntry*>(at);
 +        counters = new Counters;
++        Here = this;
 +        std::scoped_lock lock{CountersMutex};
 +        AllCounters.push_back(counters);
 +    }
 +    ~PerThread() {
++        Here = nullptr;
 +        if (cache) {
 +            munmap(cache, JumpEntries * sizeof(JumpEntry));
 +        }
@@ -1650,7 +1666,11 @@ index 0000000..eadbe35
 +    }
 +    Add(counters.entries, 1);
 +    guest.rip = rip;
++    const auto note = [&](uint64_t from, uint64_t why) {
++        thread.steps[thread.num_steps++ % thread.steps.size()] = {from, guest.rip, why};
++    };
 +    for (;;) {
++        const uint64_t from = guest.rip;
 +        bool is_stop = false; // at an instruction that was not converted
 +        Image* image = ImageOf(guest.rip);
 +        const uint32_t* host = image ? Find(*image, guest.rip) : nullptr;
@@ -1683,18 +1703,22 @@ index 0000000..eadbe35
 +            if (host || is_stop) {
 +                image->stopped.fetch_add(1, std::memory_order_relaxed);
 +                image->stops.Add(offset);
++                note(from, Stop);
 +            } else {
 +                image->gaps.fetch_add(1, std::memory_order_relaxed);
 +                image->missing.Add(offset);
++                note(from, Gap);
 +            }
 +            return;
 +        }
 +        const uint64_t operation = GateAt(thread, guest.rip);
 +        if (operation == 0) {
 +            Add(counters.elsewhere, 1);
++            note(from, Away);
 +            return;
 +        }
 +        Add(counters.calls, 1);
++        note(from, operation);
 +        guest.gregs[REG_R10] = guest.gregs[REG_RCX];
 +        guest.gregs[REG_RAX] = operation;
 +        guest.rip += 15;
@@ -1702,6 +1726,48 @@ index 0000000..eadbe35
 +        std::memcpy(&guest.rip, reinterpret_cast<const void*>(guest.gregs[REG_RSP]), 8);
 +        guest.gregs[REG_RSP] += 8;
 +    }
++}
++
++/// Does an atomic step across a border that the processor refuses to do one across. They take turns
++/// among themselves. Against others it is as whole as two halves can be, like in the live
++/// translator.
++static bool DoAtomic(uint32_t word, mcontext_t& registers) {
++    const bool is_swap = (word & 0x3FE0FC00) == 0x08E0FC00;
++    const uint32_t kind = word >> 12 & 15;
++    if (!is_swap && ((word & 0x3FE00C00) != 0x38E00000 || (kind > 3 && kind != 8))) {
++        return false;
++    }
++    const uint32_t bytes = 1U << (word >> 30);
++    const auto at = reinterpret_cast<void*>(registers.regs[word >> 5 & 31]);
++    const uint32_t first = word >> 16 & 31, second = word & 31;
++    const uint64_t mask = ~0ULL >> (64 - bytes * 8);
++    const auto value = [&](uint32_t r) { return r == 31 ? 0 : registers.regs[r] & mask; };
++    static std::atomic_flag busy;
++    while (busy.test_and_set(std::memory_order_acquire)) {
++    }
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    uint64_t before = 0;
++    std::memcpy(&before, at, bytes);
++    uint64_t after = value(first);
++    if (is_swap) {
++        after = before == value(first) ? value(second) : before;
++    } else if (kind == 0) {
++        after += before;
++    } else if (kind == 1) {
++        after = before & ~after;
++    } else if (kind == 2) {
++        after ^= before;
++    } else if (kind == 3) {
++        after |= before;
++    }
++    std::memcpy(at, &after, bytes);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    busy.clear(std::memory_order_release);
++    if (const uint32_t to = is_swap ? first : second; to != 31) {
++        registers.regs[to] = before;
++    }
++    registers.pc += 4;
++    return true;
 +}
 +
 +bool FixUnaligned(void* context, const siginfo_t* info) noexcept {
@@ -1721,7 +1787,7 @@ index 0000000..eadbe35
 +    const uint32_t word = *at;
 +    if ((word & 0x3F200C00) != 0x19000000) { // not an ordered load or store with an offset
 +        ++UnalignedInAtomics;
-+        return false;
++        return DoAtomic(word, registers);
 +    }
 +    // The place gets the plain instruction: a private copy of its page takes the place of the
 +    // file's. Another thread may run in it meanwhile, so the copy is whole before it moves in.
@@ -1755,6 +1821,39 @@ index 0000000..eadbe35
 +        munmap(copy, page_bytes);
 +    }
 +    return moved;
++}
++
++void SaySteps(void (*say)(const char*)) {
++    const PerThread* thread = Here;
++    if (!thread) {
++        return;
++    }
++    const auto place = [](uint64_t guest, char* out, size_t size) {
++        if (const Image* image = ImageOf(guest)) {
++            std::snprintf(out, size, "%s+%#llx", image->name.c_str(),
++                          static_cast<unsigned long long>(guest - image->origin));
++        } else {
++            std::snprintf(out, size, "%#llx", static_cast<unsigned long long>(guest));
++        }
++    };
++    const uint32_t count = std::min<uint32_t>(thread->num_steps, uint32_t(thread->steps.size()));
++    for (uint32_t i = thread->num_steps - count; i != thread->num_steps; ++i) {
++        const auto& step = thread->steps[i % thread->steps.size()];
++        char from[80], to[80], why[48], line[240];
++        place(step.from, from, sizeof(from));
++        place(step.to, to, sizeof(to));
++        if (step.why == Gap || step.why == Stop || step.why == Away) {
++            std::snprintf(why, sizeof(why), "%s",
++                          step.why == Gap    ? "no block there"
++                          : step.why == Stop ? "not converted there"
++                                             : "another program");
++        } else {
++            std::snprintf(why, sizeof(why), "calls %llu",
++                          static_cast<unsigned long long>(step.why));
++        }
++        std::snprintf(line, sizeof(line), "CATONIX_STEP %s to %s: %s\n", from, to, why);
++        say(line);
++    }
 +}
 +
 +std::string Describe() {
@@ -1802,10 +1901,10 @@ index 0000000..eadbe35
 +#endif
 diff --git a/src/core/fex/converted_code.h b/src/core/fex/converted_code.h
 new file mode 100644
-index 0000000..12d1010
+index 0000000..4850228
 --- /dev/null
 +++ b/src/core/fex/converted_code.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,63 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1861,6 +1960,9 @@ index 0000000..12d1010
 +
 +/// Handles an ordered access that crosses 16 bytes, which the processor refuses.
 +bool FixUnaligned(void* context, const siginfo_t* info) noexcept;
++
++/// Says how the last stays of this thread in converted code went, oldest first. For a crash.
++void SaySteps(void (*say)(const char* line));
 +
 +/// One line for the log, or an empty string while it is not in use.
 +std::string Describe();
@@ -4474,10 +4576,10 @@ index 0000000..dc5d484
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/crash_report.cpp b/src/platform/catonix/crash_report.cpp
 new file mode 100644
-index 0000000..27e52e5
+index 0000000..1ea3222
 --- /dev/null
 +++ b/src/platform/catonix/crash_report.cpp
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,243 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -4490,6 +4592,7 @@ index 0000000..27e52e5
 +#include <sys/ucontext.h>
 +#include <unistd.h>
 +
++#include "core/fex/converted_code.h"
 +#include "platform/catonix/catonix_android.h"
 +#include "platform/catonix/crash_report.h"
 +
@@ -4619,6 +4722,10 @@ index 0000000..27e52e5
 +    Say(text);
 +#endif
 +
++#if defined(__aarch64__)
++    Core::Fex::Converted::SaySteps(Say);
++#endif
++
 +    // The return address first: a function that just called something may have no frame yet.
 +    int count = 0;
 +    const auto call = [&](std::uintptr_t address) {
@@ -4743,10 +4850,10 @@ index 0000000..9ffcd80
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/drop_form.h b/src/platform/catonix/drop_form.h
 new file mode 100644
-index 0000000..13be64d
+index 0000000..2daebff
 --- /dev/null
 +++ b/src/platform/catonix/drop_form.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,51 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -4772,12 +4879,29 @@ index 0000000..13be64d
 +    return form;
 +}
 +
++/// How a see-through draw is kept behind the pixels of the shaders above. Their depth is in memory
++/// as it should be, but a phone's driver keeps a coarse copy of the depth as well, which leaves
++/// them out, and can take that one's word for what is in front.
++enum class HazeTest : int {
++    AsItIs,   ///< The driver tests the depth where it likes.
++    Early,    ///< The shader asks for the test before it runs.
++    OwnDepth, ///< The shader writes the depth that it has anyway, so only the real test counts.
++};
++
++inline std::atomic<HazeTest>& HazeTestSwitch() {
++    static std::atomic<HazeTest> test{HazeTest::AsItIs};
++    return test;
++}
++
 +/// Bits of Shader::FragmentRuntimeInfo::drops.
 +enum : unsigned char {
 +    DropsAtEnd = 1,
 +    DropsWithOwnDepth = 2,
 +    /// With one sample for each pixel, an empty sample mask is a dropped pixel too.
 +    DropsByMask = 4,
++    /// See HazeTest.
++    TestsEarly = 8,
++    TestsOwnDepth = 16,
 +};
 +
 +} // namespace Platform::Catonix
@@ -5951,10 +6075,18 @@ index 74526c6..06d5756 100644
  
      void WaitEvent();
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv.cpp b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
-index 30bc68d..6ac9c5f 100644
+index 30bc68d..10e65f3 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv.cpp
 +++ b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
-@@ -315,7 +315,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
+@@ -10,6 +10,7 @@
+ #include "common/assert.h"
+ #include "common/func_traits.h"
+ #include "common/logging/log.h"
++#include "platform/catonix/drop_form.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
+ #include "shader_recompiler/backend/spirv/fma_split_diag.h"
+@@ -315,7 +316,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
              runtime_info.fs_info.addr_flags.persp_sample_ena) {
              ctx.AddCapability(spv::Capability::SampleRateShading);
          }
@@ -5964,7 +6096,7 @@ index 30bc68d..6ac9c5f 100644
              ctx.AddCapability(spv::Capability::Geometry);
          }
          if (info.stores.Get(IR::Attribute::StencilRef) && profile.supports_shader_stencil_export) {
-@@ -328,7 +329,7 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
+@@ -328,7 +330,7 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
      }
      if (stage == LogicalStage::Vertex || stage == LogicalStage::TessellationControl ||
          stage == LogicalStage::TessellationEval) {
@@ -5973,7 +6105,7 @@ index 30bc68d..6ac9c5f 100644
              ctx.AddCapability(spv::Capability::ShaderLayer);
          }
          if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
-@@ -406,10 +407,10 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
+@@ -406,11 +408,13 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
          } else {
              ctx.AddExecutionMode(main, spv::ExecutionMode::OriginUpperLeft);
          }
@@ -5984,8 +6116,11 @@ index 30bc68d..6ac9c5f 100644
 -        if (info.stores.GetAny(IR::Attribute::Depth)) {
 +        if (Sirit::ValidId(ctx.frag_depth)) {
              ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
++        } else if (ctx.runtime_info.fs_info.drops & Platform::Catonix::TestsEarly) {
++            ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
          }
          break;
+     case LogicalStage::Geometry:
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
 index b0ddd58..fb0dc0f 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
@@ -6496,7 +6631,7 @@ index dcb75bc..af1eacc 100644
      const u32 sampled = desc.is_written ? 2 : 1;
      switch (type) {
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
-index b5a416a..dc39f6a 100644
+index b5a416a..5919d7a 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 +++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 @@ -7,6 +7,7 @@
@@ -6507,7 +6642,7 @@ index b5a416a..dc39f6a 100644
  #include "shader_recompiler/backend/bindings.h"
  #include "shader_recompiler/info.h"
  #include "shader_recompiler/ir/value.h"
-@@ -84,6 +85,20 @@ public:
+@@ -84,6 +85,23 @@ public:
                        : AddLocalVariable(pointer_type_id, storage_class, initializer);
      }
  
@@ -6520,15 +6655,18 @@ index b5a416a..dc39f6a 100644
 +
 +    /// True when the pixel shader has to write the depth that the GPU found anyway.
 +    [[nodiscard]] bool WritesOwnDepth() const {
-+        return stage == Stage::Fragment &&
-+               (runtime_info.fs_info.drops & Platform::Catonix::DropsWithOwnDepth) != 0 &&
-+               info.has_discard && !info.stores.GetAny(IR::Attribute::Depth);
++        if (stage != Stage::Fragment || info.stores.GetAny(IR::Attribute::Depth)) {
++            return false;
++        }
++        const auto drops = runtime_info.fs_info.drops;
++        return (drops & Platform::Catonix::TestsOwnDepth) != 0 ||
++               ((drops & Platform::Catonix::DropsWithOwnDepth) != 0 && info.has_discard);
 +    }
 +
      [[nodiscard]] Id DefineVariable(Id type, std::optional<spv::BuiltIn> builtin,
                                      spv::StorageClass storage_class,
                                      std::optional<Id> initializer = std::nullopt) {
-@@ -183,11 +198,7 @@ public:
+@@ -183,11 +201,7 @@ public:
      Id EmitFlatbufferLoad(Id flatbuf_offset) {
          const auto& flatbuf_buffer{buffers[flatbuf_index]};
          ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
@@ -6541,7 +6679,7 @@ index b5a416a..dc39f6a 100644
      }
  
      Info& info;
-@@ -256,11 +267,14 @@ public:
+@@ -256,11 +270,14 @@ public:
      Id instance_id{};
      Id push_data_block{};
      Id base_vertex{};
@@ -6556,7 +6694,7 @@ index b5a416a..dc39f6a 100644
      Id sample_index{};
      Id clip_distances{};
      Id cull_distances{};
-@@ -336,6 +350,8 @@ public:
+@@ -336,6 +353,8 @@ public:
          BufferType buffer_type;
          std::array<Id, u32(PointerSize::NumClass)> offsets;
          std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
@@ -6565,7 +6703,7 @@ index b5a416a..dc39f6a 100644
  
          template <class Self>
          auto& Alias(this Self& self, PointerType alias) {
-@@ -348,6 +364,9 @@ public:
+@@ -348,6 +367,9 @@ public:
          }
      };
  
@@ -7895,10 +8033,10 @@ index 4aae787..4979871 100644
      fs_tri.vert
 diff --git a/src/video_core/host_shaders/depth_check.frag b/src/video_core/host_shaders/depth_check.frag
 new file mode 100644
-index 0000000..20d3120
+index 0000000..e92c3d7
 --- /dev/null
 +++ b/src/video_core/host_shaders/depth_check.frag
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,50 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7907,13 +8045,23 @@ index 0000000..20d3120
 +#extension GL_EXT_demote_to_helper_invocation : require
 +#endif
 +
++#if defined(EARLY)
++layout(early_fragment_tests) in;
++#endif
 +layout(location = 0) in vec2 uv;
++#if defined(HAZE)
++layout(location = 0) out vec4 haze;
++#else
 +layout(location = 0) out vec4 targets[6];
++#endif
 +#if defined(OWN_DEPTH)
 +out float gl_FragDepth;
 +#endif
 +
 +void main() {
++#if defined(HAZE)
++    haze = vec4(0.0);
++#else
 +#if defined(DROPS)
 +    // Drops every second square of four by four pixels.
 +    ivec2 cell = ivec2(gl_FragCoord.xy) >> 2;
@@ -7929,6 +8077,7 @@ index 0000000..20d3120
 +    for (int i = 0; i < 6; ++i) {
 +        targets[i] = vec4(value);
 +    }
++#endif
 +#if defined(OWN_DEPTH)
 +    gl_FragDepth = gl_FragCoord.z;
 +#endif
@@ -7940,10 +8089,10 @@ index 0000000..20d3120
 +}
 diff --git a/src/video_core/host_shaders/depth_check.vert b/src/video_core/host_shaders/depth_check.vert
 new file mode 100644
-index 0000000..05fceb6
+index 0000000..afa4218
 --- /dev/null
 +++ b/src/video_core/host_shaders/depth_check.vert
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,15 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7953,8 +8102,10 @@ index 0000000..05fceb6
 +
 +void main() {
 +    vec2 pos = vec2(float((gl_VertexIndex & 1) << 2), float((gl_VertexIndex & 2) << 1));
-+    // The first instance is far, the second one is near. Depth is reversed as in most games.
-+    gl_Position = vec4(pos - vec2(1.0), gl_InstanceIndex == 0 ? 0.125 : 0.5, 1.0);
++    // The first instance is far, the second one is near, the third one between them. Depth is
++    // reversed as in most games.
++    const float depth[3] = float[](0.125, 0.5, 0.25);
++    gl_Position = vec4(pos - vec2(1.0), depth[gl_InstanceIndex], 1.0);
 +    uv = pos * 0.5;
 +}
 diff --git a/src/video_core/host_shaders/fault_buffer_process.comp b/src/video_core/host_shaders/fault_buffer_process.comp
@@ -8089,15 +8240,16 @@ index 6a4bcbd..df459aa 100644
  #endif
 diff --git a/src/video_core/renderer_vulkan/depth_check.cpp b/src/video_core/renderer_vulkan/depth_check.cpp
 new file mode 100644
-index 0000000..71d6ca3
+index 0000000..633c9cf
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/depth_check.cpp
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,407 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <algorithm>
 +#include <array>
++#include <bit>
 +#include <cstring>
 +#include <string>
 +#include <vector>
@@ -8121,10 +8273,12 @@ index 0000000..71d6ca3
 +namespace Vulkan {
 +
 +using Platform::Catonix::DropForm;
++using Platform::Catonix::HazeTest;
 +
 +namespace {
 +
-+constexpr u32 Size = 64;
++/// Large enough for the GPU to draw it in more than one tile, as it does with a game's scene.
++constexpr u32 Size = 512;
 +/// As the surfaces of a scene in Unreal Engine: light, normals, three times material, shadows.
 +constexpr std::array Formats{
 +    vk::Format::eB10G11R11UfloatPack32, vk::Format::eA2B10G10R10UnormPack32,
@@ -8137,7 +8291,9 @@ index 0000000..71d6ca3
 +constexpr float Near = 0.5f;
 +
 +vk::UniquePipeline MakePipeline(vk::Device device, vk::PipelineLayout layout,
-+                                vk::ShaderModule vertex, vk::ShaderModule fragment) {
++                                vk::ShaderModule vertex, vk::ShaderModule fragment,
++                                bool is_haze = false) {
++    const u32 num_targets = is_haze ? 1 : NumTargets;
 +    const std::array stages{
 +        vk::PipelineShaderStageCreateInfo{
 +            .stage = vk::ShaderStageFlagBits::eVertex, .module = vertex, .pName = "main"},
@@ -8145,7 +8301,7 @@ index 0000000..71d6ca3
 +            .stage = vk::ShaderStageFlagBits::eFragment, .module = fragment, .pName = "main"},
 +    };
 +    const vk::PipelineRenderingCreateInfo rendering{
-+        .colorAttachmentCount = NumTargets,
++        .colorAttachmentCount = num_targets,
 +        .pColorAttachmentFormats = Formats.data(),
 +        .depthAttachmentFormat = DepthFormat,
 +        .stencilAttachmentFormat = DepthFormat,
@@ -8173,7 +8329,13 @@ index 0000000..71d6ca3
 +    blends.fill({.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
 +                                   vk::ColorComponentFlagBits::eB |
 +                                   vk::ColorComponentFlagBits::eA});
-+    const vk::PipelineColorBlendStateCreateInfo blending{.attachmentCount = NumTargets,
++    if (is_haze) {
++        // The haze is black and lets nothing through.
++        blends[0].blendEnable = true;
++        blends[0].srcColorBlendFactor = vk::BlendFactor::eOne;
++        blends[0].srcAlphaBlendFactor = vk::BlendFactor::eOne;
++    }
++    const vk::PipelineColorBlendStateCreateInfo blending{.attachmentCount = num_targets,
 +                                                         .pAttachments = blends.data()};
 +    const vk::GraphicsPipelineCreateInfo info{
 +        .pNext = &rendering,
@@ -8204,8 +8366,9 @@ index 0000000..71d6ca3
 +    }
 +};
 +
-+Found Try(const Instance& instance, Scheduler& scheduler, vk::Pipeline plain,
-+          vk::Pipeline dropping) {
++/// With `haze` it draws that between the two in a scope of its own, and counts by the picture.
++Found Try(const Instance& instance, Scheduler& scheduler, vk::Pipeline plain, vk::Pipeline dropping,
++          vk::Pipeline haze = {}) {
 +    const auto device = instance.GetDevice();
 +    std::vector<VideoCore::UniqueImage> images;
 +    images.reserve(NumTargets + 1);
@@ -8299,26 +8462,75 @@ index 0000000..71d6ca3
 +    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, dropping);
 +    cmdbuf.draw(3, 1, 0, 1);
 +    cmdbuf.endRendering();
++    constexpr auto depth_stages = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
++                                  vk::PipelineStageFlagBits2::eLateFragmentTests;
++    if (haze) {
++        const std::array to_haze{
++            vk::ImageMemoryBarrier2{
++                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
++                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
++                                 vk::AccessFlagBits2::eColorAttachmentWrite,
++                .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
++                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .image = images[0],
++                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
++            },
++            vk::ImageMemoryBarrier2{
++                .srcStageMask = depth_stages,
++                .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
++                .dstStageMask = depth_stages | vk::PipelineStageFlagBits2::eFragmentShader,
++                .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
++                                 vk::AccessFlagBits2::eShaderRead,
++                .oldLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
++                .newLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .image = images[NumTargets],
++                .subresourceRange = {depth_aspects, 0, 1, 0, 1},
++            },
++        };
++        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(to_haze.size()),
++                                 .pImageMemoryBarriers = to_haze.data()});
++        attachments[0].loadOp = vk::AttachmentLoadOp::eLoad;
++        attachments[NumTargets].loadOp = vk::AttachmentLoadOp::eLoad;
++        attachments[NumTargets].storeOp = vk::AttachmentStoreOp::eNone;
++        attachments[NumTargets].imageLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
++        rendering.colorAttachmentCount = 1;
++        cmdbuf.beginRendering(rendering);
++        cmdbuf.setDepthWriteEnable(false);
++        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, haze);
++        cmdbuf.draw(3, 1, 0, 2);
++        cmdbuf.endRendering();
++    }
++    const u32 shown = haze ? 0 : NumTargets;
++    const vk::ImageAspectFlags shown_aspects =
++        haze ? vk::ImageAspectFlagBits::eColor : depth_aspects;
 +    const vk::ImageMemoryBarrier2 to_copy{
-+        .srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-+                        vk::PipelineStageFlagBits2::eLateFragmentTests,
-+        .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
++        .srcStageMask = depth_stages | vk::PipelineStageFlagBits2::eColorAttachmentOutput,
++        .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
++                         vk::AccessFlagBits2::eColorAttachmentWrite,
 +        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
 +        .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
-+        .oldLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
++        .oldLayout = attachments[shown].imageLayout,
 +        .newLayout = vk::ImageLayout::eTransferSrcOptimal,
 +        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 +        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-+        .image = images[NumTargets],
-+        .subresourceRange = {depth_aspects, 0, 1, 0, 1},
++        .image = images[shown],
++        .subresourceRange = {shown_aspects, 0, 1, 0, 1},
 +    };
 +    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_copy});
 +    const vk::BufferImageCopy copy{
-+        .imageSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
++        .imageSubresource = {haze ? vk::ImageAspectFlagBits::eColor
++                                  : vk::ImageAspectFlagBits::eDepth,
++                             0, 0, 1},
 +        .imageExtent = {Size, Size, 1},
 +    };
-+    cmdbuf.copyImageToBuffer(images[NumTargets], vk::ImageLayout::eTransferSrcOptimal,
-+                             readback.Handle(), copy);
++    cmdbuf.copyImageToBuffer(images[shown], vk::ImageLayout::eTransferSrcOptimal, readback.Handle(),
++                             copy);
 +    const vk::MemoryBarrier2 to_host{
 +        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
 +        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -8340,6 +8552,13 @@ index 0000000..71d6ca3
 +        for (u32 x = 0; x < Size; ++x) {
 +            const bool is_dropped = ((x >> 2) + (y >> 2)) & 1;
 +            const float value = depth[y * Size + x];
++            if (haze) {
++                // Both formats have four bytes, and all zero is black.
++                const bool is_hazy = std::bit_cast<u32>(value) == 0;
++                found.dropped += is_dropped && is_hazy;
++                found.kept += !is_dropped && !is_hazy;
++                continue;
++            }
 +            found.dropped += is_dropped && value == Far;
 +            found.kept += !is_dropped && value == Near;
 +        }
@@ -8395,6 +8614,40 @@ index 0000000..71d6ca3
 +    }
 +    Platform::Catonix::DropFormSwitch() = chosen;
 +    LOG_WARNING(Render_Vulkan, "CATONIX_DROP_FORM {} chosen,{}", int(chosen), text);
++
++    // The haze of the distance against what the chosen form left behind.
++    const std::array hazes{
++        Compile(HostShaders::DEPTH_CHECK_FRAG, vk::ShaderStageFlagBits::eFragment, device,
++                {"HAZE"}),
++        Compile(HostShaders::DEPTH_CHECK_FRAG, vk::ShaderStageFlagBits::eFragment, device,
++                {"HAZE", "EARLY"}),
++        Compile(HostShaders::DEPTH_CHECK_FRAG, vk::ShaderStageFlagBits::eFragment, device,
++                {"HAZE", "OWN_DEPTH"}),
++    };
++    // Where the small picture comes out right as it is, the game's own may still not, so only the
++    // form that leaves the driver no choice is safe.
++    auto test = HazeTest::OwnDepth;
++    std::string haze_text;
++    bool is_plain_right = false;
++    for (u32 i = 0; i < hazes.size(); ++i) {
++        const auto haze = MakePipeline(device, *layout, vertex, hazes[i], true);
++        device.destroyShaderModule(hazes[i]);
++        const auto& dropping = pipelines[u32(chosen) + 1];
++        if (!haze || !pipelines[0] || !dropping) {
++            haze_text += fmt::format(" {}:refused", i);
++            continue;
++        }
++        const auto found = Try(instance, scheduler, *pipelines[0], *dropping, *haze);
++        haze_text += fmt::format(" {}:in front {} behind {} of {}", i, found.kept, found.dropped,
++                                 Found::Half);
++        if (HazeTest(i) == HazeTest::AsItIs) {
++            is_plain_right = found.IsRight();
++        } else if (HazeTest(i) == HazeTest::Early && !is_plain_right && found.IsRight()) {
++            test = HazeTest::Early;
++        }
++    }
++    Platform::Catonix::HazeTestSwitch() = test;
++    LOG_WARNING(Render_Vulkan, "CATONIX_HAZE_TEST {} chosen,{}", int(test), haze_text);
 +}
 +
 +} // namespace Vulkan
@@ -8421,10 +8674,10 @@ index 0000000..e9abf93
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/depth_probe.cpp b/src/video_core/renderer_vulkan/depth_probe.cpp
 new file mode 100644
-index 0000000..bf0cafe
+index 0000000..f9d80f8
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/depth_probe.cpp
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,173 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -8448,6 +8701,7 @@ index 0000000..bf0cafe
 +/// The draws that fill in a scene's surfaces have at least this many targets.
 +constexpr int MinTargets = 4;
 +constexpr auto Pause = 4s;
++constexpr u64 EnoughPixels = 10000;
 +/// A round takes the draws of about one frame.
 +constexpr auto RoundTime = 150ms;
 +
@@ -8578,7 +8832,8 @@ index 0000000..bf0cafe
 +        return;
 +    }
 +    if (!is_lost) {
-+        ++right_rounds;
++        // A menu shows next to none of them, which says little about a match.
++        right_rounds += dropping.drawn >= EnoughPixels;
 +    } else if (now == DropForm::Last) {
 +        right_rounds = RightRounds;
 +    } else {
@@ -11610,7 +11865,7 @@ index d2faec8..8aabe8a 100644
      }
      Refresh();
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..9754cb8 100644
+index b0ce8a3..27dec1e 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -14,10 +14,19 @@
@@ -11648,7 +11903,7 @@ index b0ce8a3..9754cb8 100644
  using Shader::LogicalStage;
  using Shader::Output;
  using Shader::Stage;
-@@ -32,13 +49,37 @@ using Shader::Stage;
+@@ -32,13 +49,50 @@ using Shader::Stage;
  constexpr static auto SpirvVersion1_6 = 0x00010600U;
  
  constexpr static std::array DescriptorHeapSizes = {
@@ -11660,6 +11915,19 @@ index b0ce8a3..9754cb8 100644
      vk::DescriptorPoolSize{vk::DescriptorType::eSampler, 1024},
  };
  
++/// See HazeTest in platform/catonix/drop_form.h.
++static u8 HowDepthIsTested(const AmdGpu::Regs& regs) {
++    using namespace Platform::Catonix;
++    const auto test = HazeTestSwitch().load(std::memory_order_relaxed);
++    const auto& depth = regs.depth_control;
++    if (test == HazeTest::AsItIs || !depth.depth_enable || depth.depth_write_enable ||
++        depth.depth_func == AmdGpu::CompareFunc::Always || !regs.depth_buffer.DepthValid() ||
++        regs.depth_shader_control.z_export_enable || !regs.blend_control[0].enable) {
++        return 0;
++    }
++    return test == HazeTest::Early ? TestsEarly : TestsOwnDepth;
++}
++
 +/// See platform/catonix/drop_form.h.
 +static u8 HowPixelsDrop(const AmdGpu::Regs& regs) {
 +    using namespace Platform::Catonix;
@@ -11687,7 +11955,7 @@ index b0ce8a3..9754cb8 100644
  static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl) {
      u32 num_outputs = 0;
  
-@@ -90,6 +131,146 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
+@@ -90,6 +144,146 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
      return num_outputs;
  }
  
@@ -11834,7 +12102,7 @@ index b0ce8a3..9754cb8 100644
  const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalStage l_stage) {
      auto& info = runtime_infos[u32(l_stage)];
      const auto& regs = liverpool->regs;
-@@ -125,6 +306,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -125,6 +319,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
      case Stage::Export: {
          BuildCommon(regs.es_program);
          info.es_info.vertex_data_size = regs.vgt_esgs_ring_itemsize;
@@ -11851,7 +12119,7 @@ index b0ce8a3..9754cb8 100644
          if (l_stage == LogicalStage::TessellationEval) {
              info.es_vs_info.tess_type = regs.tess_config.type;
              info.es_vs_info.tess_topology = regs.tess_config.topology;
-@@ -144,6 +335,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -144,6 +348,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
              regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
              regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
          info.vs_info.clip_disable = regs.IsClipDisabled();
@@ -11860,7 +12128,7 @@ index b0ce8a3..9754cb8 100644
          if (l_stage == LogicalStage::TessellationEval) {
              info.es_vs_info.tess_type = regs.tess_config.type;
              info.es_vs_info.tess_topology = regs.tess_config.topology;
-@@ -185,6 +378,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -185,6 +391,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
          const auto params_vc = AmdGpu::GetParams(regs.vs_program);
          gs_info.vs_copy = params_vc.code;
          gs_info.vs_copy_hash = params_vc.hash;
@@ -11868,15 +12136,15 @@ index b0ce8a3..9754cb8 100644
          DumpShader(gs_info.vs_copy, gs_info.vs_copy_hash, Shader::Stage::Vertex, 0, "copy.bin");
          break;
      }
-@@ -200,6 +394,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -200,6 +407,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
                                   (stencil_ref_export_enable << 1) |
                                   (regs.depth_shader_control.mask_export_enable << 2) |
                                   (regs.depth_shader_control.coverage_to_mask_enable << 3);
-+        info.fs_info.drops = HowPixelsDrop(regs);
++        info.fs_info.drops = HowPixelsDrop(regs) | HowDepthIsTested(regs);
          const auto& cb0_blend = regs.blend_control[0];
          if (cb0_blend.enable) {
              info.fs_info.dual_source_blending =
-@@ -222,6 +417,11 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -222,6 +430,11 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
                  .default_value = u8(ps_inputs[i].default_value),
              };
          }
@@ -11888,7 +12156,7 @@ index b0ce8a3..9754cb8 100644
          for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
              info.fs_info.color_buffers[i] = graphics_key.color_buffers[i];
          }
-@@ -251,8 +451,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -251,8 +464,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
  PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                               AmdGpu::Liverpool* liverpool_)
      : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
@@ -11906,7 +12174,7 @@ index b0ce8a3..9754cb8 100644
      profile = Shader::Profile{
          // When binding a UBO, we calculate its size considering the offset in the larger buffer
          // cache underlying resource. In some cases, it may produce sizes exceeding the system
-@@ -322,21 +530,175 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -322,21 +543,175 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                      instance_.GetModelName());
      }
      WarmUp();
@@ -12088,7 +12356,7 @@ index b0ce8a3..9754cb8 100644
          const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
          LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
  
-@@ -350,22 +712,24 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+@@ -350,22 +725,24 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
              }
              if (const auto* fs = infos[u32(Shader::LogicalStage::Fragment)]) {
                  LOG_INFO(Render_Vulkan, "Pipeline {:#x} resources fs buf={} img={} samp={}",
@@ -12117,7 +12385,7 @@ index b0ce8a3..9754cb8 100644
  
          if (EmulatorSettings.IsShaderCollect()) {
              for (auto stage = 0; stage < MaxShaderStages; ++stage) {
-@@ -376,25 +740,145 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+@@ -376,25 +753,145 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
              }
          }
          fetch_shader.reset();
@@ -12267,7 +12535,7 @@ index b0ce8a3..9754cb8 100644
  
          if (EmulatorSettings.IsShaderCollect()) {
              auto& m = modules[0];
-@@ -497,6 +981,99 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -497,6 +994,99 @@ bool PipelineCache::RefreshGraphicsKey() {
      return true;
  }
  
@@ -12367,7 +12635,7 @@ index b0ce8a3..9754cb8 100644
  bool PipelineCache::RefreshGraphicsStages() {
      const auto& regs = liverpool->regs;
      auto& key = graphics_key;
-@@ -532,6 +1109,16 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -532,6 +1122,16 @@ bool PipelineCache::RefreshGraphicsStages() {
  
      infos.fill(nullptr);
      modules.fill(nullptr);
@@ -12384,7 +12652,7 @@ index b0ce8a3..9754cb8 100644
      const auto result = bind_stage(Stage::Fragment, LogicalStage::Fragment);
      if (!result && regs.vs_output_control.clip_distance_enable &&
          profile.needs_clip_distance_emulation) {
-@@ -541,6 +1128,11 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -541,6 +1141,11 @@ bool PipelineCache::RefreshGraphicsStages() {
      }
  
      const auto* fs_info = infos[static_cast<u32>(LogicalStage::Fragment)];
@@ -12396,7 +12664,7 @@ index b0ce8a3..9754cb8 100644
      key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
      key.num_color_attachments = std::bit_width(key.mrt_mask);
  
-@@ -557,6 +1149,9 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -557,6 +1162,9 @@ bool PipelineCache::RefreshGraphicsStages() {
          if (!bind_stage(Stage::Export, LogicalStage::Vertex)) {
              return false;
          }
@@ -12406,7 +12674,7 @@ index b0ce8a3..9754cb8 100644
          if (!bind_stage(Stage::Geometry, LogicalStage::Geometry)) {
              return false;
          }
-@@ -637,18 +1232,28 @@ bool PipelineCache::RefreshComputeKey() {
+@@ -637,18 +1245,28 @@ bool PipelineCache::RefreshComputeKey() {
  vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                                const std::span<const u32>& code, size_t perm_idx,
                                                Shader::Backend::Bindings& binding) {
@@ -12437,7 +12705,7 @@ index b0ce8a3..9754cb8 100644
          using namespace Common::FS;
          const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
          if (!std::filesystem::exists(dump_dir)) {
-@@ -675,6 +1280,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -675,6 +1293,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      } else {
          module = CompileSPV(spv, instance.GetDevice());
      }
