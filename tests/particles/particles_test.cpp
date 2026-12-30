@@ -68,6 +68,10 @@ int main() {
     failed += !Vulkan::IsMeshParticle(none);
     none.rows[1][1] = NAN;
     failed += Vulkan::IsMeshParticle(none);
+    // One squeezed piece among many is still a draw of pieces.
+    pieces[5].rows[0] = pieces[5].rows[1];
+    failed += Vulkan::CountOthers(pieces.data(), 30) != 1;
+    failed += !Vulkan::AreMeshParticles(pieces.data(), 30);
     std::puts(failed ? "CHECK FAIL flying pieces" : "CHECK PASS flying pieces");
     return failed != 0;
 }

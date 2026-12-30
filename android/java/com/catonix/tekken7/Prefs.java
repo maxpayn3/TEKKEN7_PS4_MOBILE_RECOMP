@@ -13,9 +13,9 @@ import org.json.JSONObject;
 /** What the player chose, and how it reaches the PS4 core. */
 final class Prefs {
     /** The size that the 3D picture is drawn at. Text and bars always have the full one. */
-    static final String[] SIZES = {"1080p (original)", "900p (faster, sharpened)", "720p (fastest, a bit softer)"};
+    static final String[] SIZES = {"1080p (original)", "900p (a bit faster, sharpened)", "720p (fastest, sharpened)"};
     /** Tekken 7 draws its 3D picture 864 lines high and stretches it itself, so the others are as much smaller. */
-    private static final String[] SCENE_LINES = {"0", "720", "576"};
+    private static final String[] SCENE_LINES = {"0", "720", "640"};
 
     private final SharedPreferences p;
     private final Context context;
