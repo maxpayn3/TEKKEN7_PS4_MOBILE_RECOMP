@@ -7470,10 +7470,10 @@ index 6a4bcbd..df459aa 100644
  #endif
 diff --git a/src/video_core/renderer_vulkan/frame_record.cpp b/src/video_core/renderer_vulkan/frame_record.cpp
 new file mode 100644
-index 0000000..fa23d19
+index 0000000..a974e46
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/frame_record.cpp
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,451 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -7593,6 +7593,8 @@ index 0000000..fa23d19
 +    u64 pipeline{};
 +    u32 primitive{};
 +    u32 stages{};
++    /// How its draws treat depth and stencil, with the number of draws of each way.
++    std::vector<std::pair<std::string, u32>> depth_ways;
 +};
 +
 +std::string Describe(const SeenImage& image, const u8* samples) {
@@ -7670,6 +7672,45 @@ index 0000000..fa23d19
 +    };
 +}
 +
++/// Such as "w>=k": writes depth where it is greater or equal, and the shader can drop pixels.
++static std::string DepthWay(const AmdGpu::Regs& regs) {
++    static constexpr std::array Functions = {"never", "<", "=", "<=", ">", "!=", ">=", "always"};
++    const auto& control = regs.depth_control;
++    const auto& shader = regs.depth_shader_control;
++    std::string way;
++    if (!control.depth_enable) {
++        way = "off";
++    } else {
++        way = fmt::format("{}{}", control.depth_write_enable ? "w" : "r",
++                          Functions[u32(control.depth_func)]);
++    }
++    if (regs.depth_render_control.depth_clear_enable) {
++        way += "c";
++    }
++    if (shader.kill_enable) {
++        way += "k";
++    }
++    if (shader.z_export_enable) {
++        way += "z";
++    }
++    if (shader.mask_export_enable || shader.coverage_to_mask_enable) {
++        way += "m";
++    }
++    if (control.enable_color_writes_on_depth_fail || control.disable_color_writes_on_depth_pass) {
++        way += "!";
++    }
++    if (control.stencil_enable) {
++        way += fmt::format("/s{}{:x}&{:x}:{}{}{}w{:x}", Functions[u32(control.stencil_ref_func)],
++                           u32(regs.stencil_ref_front.stencil_test_val),
++                           u32(regs.stencil_ref_front.stencil_mask),
++                           u32(regs.stencil_control.stencil_fail_front),
++                           u32(regs.stencil_control.stencil_zpass_front),
++                           u32(regs.stencil_control.stencil_zfail_front),
++                           u32(regs.stencil_ref_front.stencil_write_mask));
++    }
++    return way;
++}
++
 +static u64 TargetKey(const AmdGpu::Regs& regs) {
 +    u64 key = 1;
 +    for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
@@ -7720,6 +7761,13 @@ index 0000000..fa23d19
 +    ++pass.draws;
 +    pass.max_instances = std::max(pass.max_instances, regs.num_instances.NumInstances());
 +    pass.layer_from_instance |= layer_from_instance;
++    const auto way = DepthWay(regs);
++    const auto same = std::ranges::find(pass.depth_ways, way, &std::pair<std::string, u32>::first);
++    if (same != pass.depth_ways.end()) {
++        ++same->second;
++    } else if (pass.depth_ways.size() < 24) {
++        pass.depth_ways.emplace_back(way, 1);
++    }
 +}
 +
 +void FrameRecord::BeforeDispatch() {
@@ -7745,8 +7793,8 @@ index 0000000..fa23d19
 +        if (!id || seen.size() >= MaxImagesPerPass) {
 +            continue;
 +        }
-+        const auto image =
-+            See(texture_cache, id, desc, desc.type == VideoCore::TextureCache::BindingType::Storage);
++        const auto image = See(texture_cache, id, desc,
++                               desc.type == VideoCore::TextureCache::BindingType::Storage);
 +        const auto same = std::ranges::find(seen, image.address, &SeenImage::address);
 +        if (same == seen.end()) {
 +            seen.push_back(image);
@@ -7801,8 +7849,8 @@ index 0000000..fa23d19
 +        points.push_back({w / 2, h / 2, 0, layers / 2});
 +        points.push_back({w / 2, h / 2, 0, layers - 1});
 +    }
-+    const auto aspect =
-+        image.info.props.is_depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
++    const auto aspect = image.info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
++                                                  : vk::ImageAspectFlagBits::eColor;
 +    std::vector<vk::BufferImageCopy> copies;
 +    first_sample = frame->used_samples;
 +    for (const auto& point : points) {
@@ -7847,15 +7895,19 @@ index 0000000..fa23d19
 +            const u8* samples = done->samples.mapped_data.data();
 +            u32 index = 0;
 +            for (const auto& pass : done->passes) {
-+                std::string line;
++                std::string line = pass.depth_ways.empty() ? "" : " depth";
++                for (const auto& [way, count] : pass.depth_ways) {
++                    line += fmt::format(" {}*{}", way, count);
++                }
 +                for (const auto& target : pass.targets) {
 +                    line += fmt::format(" ->{}", Describe(target, samples));
 +                }
 +                for (const auto& image : pass.images) {
-+                    line += fmt::format(" {}{}", image.written ? "->" : "<-",
-+                                        Describe(image, samples));
++                    line +=
++                        fmt::format(" {}{}", image.written ? "->" : "<-", Describe(image, samples));
 +                }
-+                LOG_WARNING(Render_Vulkan, "CATONIX_FRAME {}.{} {} draws={} instances={}{} pipe={:x}/{}/{}{}",
++                LOG_WARNING(Render_Vulkan,
++                            "CATONIX_FRAME {}.{} {} draws={} instances={}{} pipe={:x}/{}/{}{}",
 +                            number, index++, pass.name, pass.draws, pass.max_instances,
 +                            pass.layer_from_instance ? " layer=instance" : "", pass.pipeline,
 +                            pass.primitive, pass.stages, line);
