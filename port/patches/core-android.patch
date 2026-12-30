@@ -3809,36 +3809,30 @@ index 0000000..de68d5a
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/saved_shading.h b/src/platform/catonix/saved_shading.h
 new file mode 100644
-index 0000000..a9132ee
+index 0000000..0766912
 --- /dev/null
 +++ b/src/platform/catonix/saved_shading.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,23 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
 +
 +#include <cstdlib>
++#include <cstring>
 +
 +namespace Platform::Catonix {
 +
-+/// How much pixel work the player gives up for speed. The game keeps its picture size whatever its
-+/// settings file says, so the pixels get cheaper instead.
-+enum class SavedShading {
-+    None,   ///< Every pixel is worked out, as on the console.
-+    Light,  ///< Lights and shadows for two or four pixels at once, no mirrored scene on floors.
-+    Strong, ///< The same for four at once, and surfaces for two.
-+};
-+
-+inline SavedShading HowMuchShadingIsSaved() {
-+    static const SavedShading saved = [] {
++/// The player gives up what shiny floors mirror. The game draws it whatever its settings file says.
++///
++/// Shading several pixels at once saves more, but this game lights skin in a chessboard pattern,
++/// colour in one pixel and shine in the next, so faces lose their colour with it.
++inline bool IsShadingSaved() {
++    static const bool is_saved = [] {
 +        const char* const value = std::getenv("CATONIX_SAVED_SHADING");
-+        const int level = value ? std::atoi(value) : 0;
-+        return level >= 2   ? SavedShading::Strong
-+               : level == 1 ? SavedShading::Light
-+                            : SavedShading::None;
++        return value != nullptr && std::strcmp(value, "1") == 0;
 +    }();
-+    return saved;
++    return is_saved;
 +}
 +
 +} // namespace Platform::Catonix
@@ -9188,10 +9182,10 @@ index 1cac720..a7b1165 100644
  
  private:
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-index 3721e5d..bbffa6b 100644
+index 3721e5d..faf2155 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -2,10 +2,12 @@
+@@ -2,6 +2,7 @@
  // SPDX-License-Identifier: GPL-2.0-or-later
  
  #include <algorithm>
@@ -9199,12 +9193,7 @@ index 3721e5d..bbffa6b 100644
  #include <utility>
  #include <boost/container/small_vector.hpp>
  
- #include "common/assert.h"
-+#include "platform/catonix/saved_shading.h"
- #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
- #include "video_core/renderer_vulkan/liverpool_to_vk.h"
- #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
-@@ -32,7 +34,8 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -32,7 +33,8 @@ GraphicsPipeline::GraphicsPipeline(
      vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
      std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
      std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
@@ -9214,34 +9203,7 @@ index 3721e5d..bbffa6b 100644
      : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
        fetch_shader{std::move(fetch_shader_)} {
      const vk::Device device = instance.GetDevice();
-@@ -59,6 +62,15 @@ GraphicsPipeline::GraphicsPipeline(
-     pipeline_layout = std::move(layout);
-     SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
- 
-+    // Only shaders that look something up can cost enough, and a menu's picture has one source.
-+    if (const auto* fs = infos[u32(Shader::LogicalStage::Fragment)];
-+        fs && instance.IsCoarseShadingOn() && key.num_samples == 1 && fs->images.size() >= 2) {
-+        const bool is_surface = std::popcount(key.mrt_mask) >= 4;
-+        takes_shading_rate = std::popcount(key.mrt_mask) == 1 ||
-+                             (is_surface && Platform::Catonix::HowMuchShadingIsSaved() ==
-+                                                Platform::Catonix::SavedShading::Strong);
-+    }
-+
-     if (!preloading) {
-         VertexInputs<AmdGpu::Buffer> guest_buffers;
-         if (!instance.IsVertexInputDynamicState()) {
-@@ -160,6 +172,10 @@ GraphicsPipeline::GraphicsPipeline(
-         dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
-     }
- 
-+    if (takes_shading_rate) {
-+        dynamic_states.push_back(vk::DynamicState::eFragmentShadingRateKHR);
-+    }
-+
-     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
-         .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
-         .pDynamicStates = dynamic_states.data(),
-@@ -355,6 +371,8 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -355,6 +357,8 @@ GraphicsPipeline::GraphicsPipeline(
  
      const vk::GraphicsPipelineCreateInfo pipeline_info = {
          .pNext = &pipeline_rendering_ci,
@@ -9250,7 +9212,7 @@ index 3721e5d..bbffa6b 100644
          .stageCount = static_cast<u32>(shader_stages.size()),
          .pStages = shader_stages.data(),
          .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
-@@ -370,11 +388,42 @@ GraphicsPipeline::GraphicsPipeline(
+@@ -370,11 +374,42 @@ GraphicsPipeline::GraphicsPipeline(
          .layout = *pipeline_layout,
      };
  
@@ -9299,7 +9261,7 @@ index 3721e5d..bbffa6b 100644
  }
  
 diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
-index 0dea928..9b8c79e 100644
+index 0dea928..1d26bf4 100644
 --- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
 +++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
 @@ -89,7 +89,7 @@ public:
@@ -9311,39 +9273,11 @@ index 0dea928..9b8c79e 100644
      ~GraphicsPipeline();
  
      const std::optional<const Shader::Gcn::FetchShaderData>& GetFetchShader() const noexcept {
-@@ -100,6 +100,11 @@ public:
-         return key;
-     }
- 
-+    /// True when each draw has to say how many pixels one run of the pixel shader fills.
-+    bool TakesShadingRate() const {
-+        return takes_shading_rate;
-+    }
-+
-     /// Gets the attributes and bindings for vertex inputs.
-     template <typename Attribute, typename Binding>
-     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
-@@ -113,6 +118,7 @@ private:
- private:
-     GraphicsPipelineKey key;
-     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
-+    bool takes_shading_rate{};
- };
- 
- } // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
-index a097766..1fafc5d 100644
+index a097766..ecca419 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.cpp
 +++ b/src/video_core/renderer_vulkan/vk_instance.cpp
-@@ -10,6 +10,7 @@
- #include "common/types.h"
- #include "imgui/renderer/imgui_core.h"
- #include "sdl_window.h"
-+#include "platform/catonix/saved_shading.h"
- #include "video_core/renderer_vulkan/legacy_vertex_attributes.h"
- #include "video_core/renderer_vulkan/liverpool_to_vk.h"
- #include "video_core/renderer_vulkan/vk_instance.h"
-@@ -199,16 +200,38 @@ std::string Instance::GetDriverVersionName() {
+@@ -199,16 +199,38 @@ std::string Instance::GetDriverVersionName() {
  }
  
  bool Instance::CreateDevice() {
@@ -9392,7 +9326,7 @@ index a097766..1fafc5d 100644
      features = feature_chain.get().features;
      LOG_INFO(Render_Vulkan, "GPU_ClipCull: clip={} cull={} combined={} featClip={} featCull={}",
               properties.limits.maxClipDistances, properties.limits.maxCullDistances,
-@@ -216,10 +239,14 @@ bool Instance::CreateDevice() {
+@@ -216,10 +238,14 @@ bool Instance::CreateDevice() {
               static_cast<bool>(features.shaderClipDistance),
               static_cast<bool>(features.shaderCullDistance));
  
@@ -9411,7 +9345,7 @@ index a097766..1fafc5d 100644
      vk11_props = properties_chain.get<vk::PhysicalDeviceVulkan11Properties>();
      vk12_props = properties_chain.get<vk::PhysicalDeviceVulkan12Properties>();
      vk13_props = properties_chain.get<vk::PhysicalDeviceVulkan13Properties>();
-@@ -231,7 +258,7 @@ bool Instance::CreateDevice() {
+@@ -231,7 +257,7 @@ bool Instance::CreateDevice() {
          return false;
      }
  
@@ -9420,45 +9354,7 @@ index a097766..1fafc5d 100644
      const auto add_extension = [&](std::string_view extension) -> bool {
          const auto result =
              std::find_if(available_extensions.begin(), available_extensions.end(),
-@@ -356,6 +383,17 @@ bool Instance::CreateDevice() {
-                  image_2d_view_of_3d_features.sampler2DViewOf3D);
-     }
-     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-+    if (Platform::Catonix::HowMuchShadingIsSaved() != Platform::Catonix::SavedShading::None &&
-+        has_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
-+        const auto offered =
-+            physical_device
-+                .getFeatures2<vk::PhysicalDeviceFeatures2,
-+                              vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
-+                .get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
-+        coarse_shading = offered.pipelineFragmentShadingRate &&
-+                         add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
-+    }
-+    LOG_INFO(Render_Vulkan, "CATONIX_COARSE_SHADING {}", coarse_shading);
-     const bool calibrated_timestamps =
-         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
- 
-@@ -524,6 +562,9 @@ bool Instance::CreateDevice() {
-             .image2DViewOf3D = image_2d_view_of_3d_features.image2DViewOf3D,
-             .sampler2DViewOf3D = image_2d_view_of_3d_features.sampler2DViewOf3D,
-         },
-+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR{
-+            .pipelineFragmentShadingRate = true,
-+        },
-     };
- 
-     if (!custom_border_color) {
-@@ -575,6 +616,9 @@ bool Instance::CreateDevice() {
-     if (!image_2d_view_of_3d) {
-         device_chain.unlink<vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT>();
-     }
-+    if (!coarse_shading) {
-+        device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
-+    }
- 
-     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
-     if (device_result != vk::Result::eSuccess) {
-@@ -694,6 +738,10 @@ void Instance::CreateAllocator() {
+@@ -694,6 +720,10 @@ void Instance::CreateAllocator() {
          .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
          .physicalDevice = physical_device,
          .device = *device,
@@ -9469,7 +9365,7 @@ index a097766..1fafc5d 100644
          .pVulkanFunctions = &functions,
          .instance = *instance,
          .vulkanApiVersion = TargetVulkanApiVersion,
-@@ -767,6 +815,15 @@ void Instance::CollectPhysicalMemoryInfo() {
+@@ -767,6 +797,15 @@ void Instance::CollectPhysicalMemoryInfo() {
          total_memory_budget -= system_memory;
          return;
      }
@@ -9486,22 +9382,10 @@ index a097766..1fafc5d 100644
      const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
      total_memory_budget =
 diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
-index 4afd726..4f7c354 100644
+index 4afd726..f3bba88 100644
 --- a/src/video_core/renderer_vulkan/vk_instance.h
 +++ b/src/video_core/renderer_vulkan/vk_instance.h
-@@ -144,6 +144,11 @@ public:
-         return depth_clip_enable;
-     }
- 
-+    /// Returns true when one run of a pixel shader can fill several pixels and the player wants it.
-+    bool IsCoarseShadingOn() const {
-+        return coarse_shading;
-+    }
-+
-     /// Returns true when VK_EXT_depth_range_unrestricted is supported
-     bool IsDepthRangeUnrestrictedSupported() const {
-         return depth_range_unrestricted;
-@@ -239,6 +244,10 @@ public:
+@@ -239,6 +239,10 @@ public:
      }
  
      /// Returns true if the subgroup size can be set to match guest subgroup size
@@ -9512,14 +9396,6 @@ index 4afd726..4f7c354 100644
      bool IsSubgroupSize64Supported() const {
          return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
      }
-@@ -548,6 +557,7 @@ private:
-     bool maintenance_8{};
-     bool attachment_feedback_loop{};
-     bool image_2d_view_of_3d{};
-+    bool coarse_shading{};
-     bool supports_memory_budget{};
-     bool supports_block_texel_view{};
-     u64 total_memory_budget{};
 diff --git a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
 index d2faec8..8aabe8a 100644
 --- a/src/video_core/renderer_vulkan/vk_master_semaphore.cpp
@@ -10776,7 +10652,7 @@ index afcd3d8..5d692e5 100644
      while (wait() != vk::Result::eSuccess) {
          if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..64c1098 100644
+index 99db695..ee57847 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -5,8 +5,15 @@
@@ -10877,13 +10753,11 @@ index 99db695..64c1098 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -219,8 +272,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
-     }
+@@ -220,7 +273,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
--    UpdateDynamicState(pipeline, is_indexed);
+     UpdateDynamicState(pipeline, is_indexed);
 -    scheduler.BeginRendering(state);
-+    UpdateDynamicState(pipeline, is_indexed, state);
 +    const bool layer_by_layer = pipeline_cache.LastDrawGoesLayerByLayer();
 +    if (!layer_by_layer) {
 +        OpenScope(state);
@@ -10961,13 +10835,11 @@ index 99db695..64c1098 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -277,8 +374,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
-     }
+@@ -278,7 +375,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
--    UpdateDynamicState(pipeline, is_indexed);
+     UpdateDynamicState(pipeline, is_indexed);
 -    scheduler.BeginRendering(state);
-+    UpdateDynamicState(pipeline, is_indexed, state);
 +    OpenScope(state);
  
      // We can safely ignore both SGPR UD indices and results of fetch shader parsing, as vertex and
@@ -11324,7 +11196,7 @@ index 99db695..64c1098 100644
      u32 image_info_idx = first_image_idx;
      u32 image_binding_idx = 0;
      for (u32 array_size : image_descriptor_array_sizes) {
-@@ -908,11 +1245,194 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -908,11 +1245,147 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
      }
  }
  
@@ -11400,55 +11272,8 @@ index 99db695..64c1098 100644
 +            eDepthStencilAttachmentRead | eDepthStencilAttachmentWrite};
 +}
 +
-+vk::Extent2D Rasterizer::PixelsPerRun(const GraphicsPipeline* pipeline, const RenderState& state) {
-+    using Platform::Catonix::SavedShading;
-+    constexpr vk::Extent2D one{1, 1};
-+    const bool strong = Platform::Catonix::HowMuchShadingIsSaved() == SavedShading::Strong;
-+    // Small pictures have few pixels already.
-+    if (Platform::Catonix::IsDrawingCareful() || state.width < 1280) {
-+        return one;
-+    }
-+    const u32 written = pipeline->GetGraphicsKey().mrt_mask;
-+    if (std::popcount(written) >= 4) {
-+        return strong && db_desc.first ? vk::Extent2D{2, 1} : one;
-+    }
-+    const auto target_id =
-+        written ? cb_descs[std::countr_zero(written)].first : VideoCore::ImageId{};
-+    if (std::popcount(written) != 1 || !target_id) {
-+        return one;
-+    }
-+    const auto& target = texture_cache.GetImage(target_id).info;
-+    bool reads_depth = false;
-+    for (const auto& [id, desc] : pixel_images) {
-+        if (!id) {
-+            continue;
-+        }
-+        const auto& image = texture_cache.GetImage(id).info;
-+        if (image.size != target.size) {
-+            continue;
-+        }
-+        if (image.pixel_format == vk::Format::eB10G11R11UfloatPack32 || id == target_id) {
-+            return one; // hands on a finished picture, which has to stay sharp
-+        }
-+        reads_depth |= image.props.is_depth;
-+    }
-+    if (!reads_depth) {
-+        return one;
-+    }
-+    switch (target.pixel_format) {
-+    case vk::Format::eR8G8B8A8Unorm: // shadows
-+        return {2, 2};
-+    case vk::Format::eB10G11R11UfloatPack32: // lights, smoke and sparks
-+        return strong ? vk::Extent2D{2, 2} : vk::Extent2D{2, 1};
-+    default:
-+        return one;
-+    }
-+}
-+
 +bool Rasterizer::IsMirroredScene(const GraphicsPipeline* pipeline) {
-+    using Platform::Catonix::SavedShading;
-+    if (Platform::Catonix::HowMuchShadingIsSaved() == SavedShading::None ||
-+        Platform::Catonix::IsDrawingCareful()) {
++    if (!Platform::Catonix::IsShadingSaved() || Platform::Catonix::IsDrawingCareful()) {
 +        return false;
 +    }
 +    const auto& key = pipeline->GetGraphicsKey();
@@ -11520,7 +11345,7 @@ index 99db695..64c1098 100644
      state.width = instance.GetMaxFramebufferWidth();
      state.height = instance.GetMaxFramebufferHeight();
      state.num_layers = std::numeric_limits<u16>::max();
-@@ -920,7 +1440,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -920,7 +1393,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
      for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
          auto& [image_id, desc] = cb_descs[cb];
          if (!image_id) {
@@ -11533,7 +11358,7 @@ index 99db695..64c1098 100644
              continue;
          }
          auto* image = &texture_cache.GetImage(image_id);
-@@ -984,21 +1508,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -984,21 +1461,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
  
@@ -11557,7 +11382,7 @@ index 99db695..64c1098 100644
  
          state.width = std::min<u32>(state.width, image.info.size.width);
          state.height = std::min<u32>(state.height, image.info.size.height);
-@@ -1021,14 +1532,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1021,14 +1485,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
  
          image.usage.depth_target = true;
@@ -11593,7 +11418,7 @@ index 99db695..64c1098 100644
      return state;
  }
  
-@@ -1113,6 +1643,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1113,6 +1596,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
  }
  
  void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -11606,31 +11431,8 @@ index 99db695..64c1098 100644
      buffer_cache.CopyBuffer(dst, src, num_bytes, dst_gds, src_gds);
  }
  
-@@ -1175,7 +1711,8 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
-     }
- }
- 
--void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
-+void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
-+                                    const RenderState& state) {
-     UpdateViewportScissorState();
-     UpdateDepthStencilState();
-     UpdatePrimitiveState(is_indexed);
-@@ -1184,6 +1721,12 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
- 
-     auto& dynamic_state = scheduler.GetDynamicState();
-     dynamic_state.Commit(instance, scheduler.CommandBuffer());
-+    if (pipeline->TakesShadingRate()) {
-+        const auto pixels = PixelsPerRun(pipeline, state);
-+        // The rate of the pipeline alone counts, not one of a primitive or an attachment.
-+        constexpr std::array<vk::FragmentShadingRateCombinerOpKHR, 2> alone{};
-+        scheduler.CommandBuffer().setFragmentShadingRateKHR(&pixels, alone.data());
-+    }
- }
- 
- void Rasterizer::UpdateViewportScissorState() const {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
-index a1dc5fd..f34ef7f 100644
+index a1dc5fd..8500ac5 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
 @@ -12,7 +12,11 @@
@@ -11654,7 +11456,7 @@ index a1dc5fd..f34ef7f 100644
      void OnSubmit();
  
      PipelineCache& GetPipelineCache() {
-@@ -90,11 +96,26 @@ public:
+@@ -90,11 +96,23 @@ public:
  private:
      void PrepareRenderState(const GraphicsPipeline* pipeline);
      RenderState BeginRendering(const GraphicsPipeline* pipeline);
@@ -11672,17 +11474,13 @@ index a1dc5fd..f34ef7f 100644
      void DepthStencilCopy(bool is_depth, bool is_stencil);
      void EliminateFastClear();
  
--    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
-+    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed,
-+                            const RenderState& state);
-+    /// How many pixels one run of the current draw's pixel shader fills.
-+    vk::Extent2D PixelsPerRun(const GraphicsPipeline* pipeline, const RenderState& state);
+     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
 +    /// True for the draws that work out what shiny floors mirror. They are the dearest of a frame.
 +    bool IsMirroredScene(const GraphicsPipeline* pipeline);
      void UpdateViewportScissorState() const;
      void UpdateDepthStencilState() const;
      void UpdatePrimitiveState(bool is_indexed) const;
-@@ -117,6 +138,24 @@ private:
+@@ -117,6 +135,24 @@ private:
          bound_images.clear();
      }
  
@@ -11707,7 +11505,7 @@ index a1dc5fd..f34ef7f 100644
      bool IsComputeMetaClear(const Pipeline* pipeline);
      bool IsComputeImageCopy(const Pipeline* pipeline);
      bool IsComputeImageClear(const Pipeline* pipeline);
-@@ -138,6 +177,9 @@ private:
+@@ -138,6 +174,9 @@ private:
      using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
      std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
@@ -11717,7 +11515,7 @@ index a1dc5fd..f34ef7f 100644
      boost::container::small_vector<vk::DescriptorImageInfo,
                                     Shader::NUM_IMAGES + Shader::NUM_SAMPLERS>
          image_infos;
-@@ -155,8 +197,18 @@ private:
+@@ -155,8 +194,18 @@ private:
      u32 isolated_readconst_hits{};
      using ImageBindingInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      boost::container::small_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
