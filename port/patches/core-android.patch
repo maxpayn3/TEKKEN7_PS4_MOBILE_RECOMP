@@ -13013,7 +13013,7 @@ index afcd3d8..5d692e5 100644
      while (wait() != vk::Result::eSuccess) {
          if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..dfbac6a 100644
+index 99db695..17a8866 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -5,8 +5,15 @@
@@ -13033,7 +13033,7 @@ index 99db695..dfbac6a 100644
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
  #include "video_core/renderer_vulkan/readconst_snapshot_diag.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
-@@ -44,11 +51,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
+@@ -44,11 +51,18 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
        buffer_cache{instance, scheduler, liverpool_, texture_cache, page_manager},
        texture_cache{instance, scheduler, liverpool_, buffer_cache, page_manager},
        liverpool{liverpool_}, memory{Core::Memory::Instance()},
@@ -13049,10 +13049,11 @@ index 99db695..dfbac6a 100644
      memory->SetRasterizer(this);
 +    pipeline_cache.SetLayersAtOnce(DrawsIntoAllLayers(instance, scheduler));
 +    ChooseDropForm(instance, scheduler);
++    VideoCore::LogImageSizes(instance);
  }
  
  Rasterizer::~Rasterizer() = default;
-@@ -114,6 +127,9 @@ bool Rasterizer::FilterDraw() {
+@@ -114,6 +128,9 @@ bool Rasterizer::FilterDraw() {
  }
  
  void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
@@ -13062,7 +13063,7 @@ index 99db695..dfbac6a 100644
      // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
      const auto& key = pipeline->GetGraphicsKey();
      const auto& regs = liverpool->regs;
-@@ -200,6 +216,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -200,6 +217,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!FilterDraw()) {
          return;
      }
@@ -13071,7 +13072,7 @@ index 99db695..dfbac6a 100644
  
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
-@@ -211,7 +229,33 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -211,7 +230,33 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!BindResources(pipeline)) {
          return;
      }
@@ -13105,7 +13106,7 @@ index 99db695..dfbac6a 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -220,7 +264,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -220,7 +265,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -13120,7 +13121,7 @@ index 99db695..dfbac6a 100644
  
      const auto& vs_info = pipeline->GetStage(Shader::LogicalStage::Vertex);
      const auto& fetch_shader = pipeline->GetFetchShader();
-@@ -229,13 +279,56 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -229,13 +280,56 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
  
@@ -13182,7 +13183,7 @@ index 99db695..dfbac6a 100644
  
      ResetBindings();
      RetireIsolatedReadConstSnapshots();
-@@ -250,6 +343,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -250,6 +344,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
      if (!FilterDraw()) {
          return;
      }
@@ -13191,7 +13192,7 @@ index 99db695..dfbac6a 100644
  
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
-@@ -261,6 +356,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -261,6 +357,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
          return;
      }
      const auto state = BeginRendering(pipeline);
@@ -13203,7 +13204,7 @@ index 99db695..dfbac6a 100644
  
      buffer_cache.BindVertexBuffers(*pipeline);
      if (is_indexed) {
-@@ -278,7 +378,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -278,7 +379,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -13212,7 +13213,7 @@ index 99db695..dfbac6a 100644
  
      // We can safely ignore both SGPR UD indices and results of fetch shader parsing, as vertex and
      // instance offsets will be automatically applied by Vulkan from indirect args buffer.
-@@ -316,8 +416,10 @@ void Rasterizer::DispatchDirect() {
+@@ -316,8 +417,10 @@ void Rasterizer::DispatchDirect() {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -13223,7 +13224,7 @@ index 99db695..dfbac6a 100644
          return;
      }
  
-@@ -335,7 +437,12 @@ void Rasterizer::DispatchDirect() {
+@@ -335,7 +438,12 @@ void Rasterizer::DispatchDirect() {
  
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
@@ -13236,7 +13237,7 @@ index 99db695..dfbac6a 100644
  
      ResetBindings();
  }
-@@ -346,8 +453,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -346,8 +454,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -13247,7 +13248,7 @@ index 99db695..dfbac6a 100644
          return;
      }
  
-@@ -363,6 +472,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -363,6 +473,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
      cmdbuf.dispatchIndirect(buffer->Handle(), base);
@@ -13257,7 +13258,7 @@ index 99db695..dfbac6a 100644
  
      ResetBindings();
  }
-@@ -378,14 +490,233 @@ void Rasterizer::Finish() {
+@@ -378,14 +491,233 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -13493,7 +13494,7 @@ index 99db695..dfbac6a 100644
  }
  
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -405,6 +736,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -405,6 +737,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      // Bind resource buffers and textures.
      Shader::Backend::Bindings binding{};
      push_data = MakeUserData(liverpool->regs);
@@ -13501,7 +13502,7 @@ index 99db695..dfbac6a 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -414,11 +746,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -414,11 +747,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
          stage->PushUd(binding, push_data);
          BindBuffers(*stage, binding, push_data);
          BindTextures(*stage, binding);
@@ -13517,7 +13518,7 @@ index 99db695..dfbac6a 100644
          Common::RecursiveSharedLock lock{mapped_ranges_mutex};
          for (auto& range : mapped_ranges) {
              buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
-@@ -656,8 +992,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -656,8 +993,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                  buffer_infos.emplace_back(null_buffer.Handle(), 0, VK_WHOLE_SIZE);
              }
          } else {
@@ -13532,7 +13533,7 @@ index 99db695..dfbac6a 100644
              const u32 offset_aligned = Common::AlignDown(offset, alignment);
              const u32 adjust = offset - offset_aligned;
              ASSERT(adjust % 4 == 0);
-@@ -688,18 +1029,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -688,18 +1030,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
  
  std::unique_ptr<VideoCore::Buffer> Rasterizer::IsolateReadConstGuestBuffer(VAddr addr, u64 size) {
      const u64 alloc_size = std::max<u64>(size, instance.NonCoherentAtomSize());
@@ -13555,7 +13556,7 @@ index 99db695..dfbac6a 100644
          const VkResult flush_result =
              vmaFlushAllocation(instance.GetAllocator(), isolated->buffer.allocation, 0, flush_size);
          ASSERT_MSG(flush_result == VK_SUCCESS, "vmaFlushAllocation failed: {}",
-@@ -835,8 +1174,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -835,8 +1175,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              // The image is either bound as storage in a separate descriptor or bound as render
              // target in feedback loop. Depth images are excluded because they can't be bound as
              // storage and feedback loop doesn't make sense for them
@@ -13570,7 +13571,7 @@ index 99db695..dfbac6a 100644
                  image.Transit(instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                                        image.binding.is_target
                                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-@@ -869,6 +1212,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -869,6 +1213,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
          }
      }
  
@@ -13579,7 +13580,7 @@ index 99db695..dfbac6a 100644
      u32 image_info_idx = first_image_idx;
      u32 image_binding_idx = 0;
      for (u32 array_size : image_descriptor_array_sizes) {
-@@ -908,11 +1253,98 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -908,11 +1254,98 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
      }
  }
  
@@ -13679,7 +13680,7 @@ index 99db695..dfbac6a 100644
      state.width = instance.GetMaxFramebufferWidth();
      state.height = instance.GetMaxFramebufferHeight();
      state.num_layers = std::numeric_limits<u16>::max();
-@@ -920,7 +1352,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -920,7 +1353,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
      for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
          auto& [image_id, desc] = cb_descs[cb];
          if (!image_id) {
@@ -13692,7 +13693,7 @@ index 99db695..dfbac6a 100644
              continue;
          }
          auto* image = &texture_cache.GetImage(image_id);
-@@ -984,21 +1420,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -984,21 +1421,8 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
  
@@ -13716,7 +13717,7 @@ index 99db695..dfbac6a 100644
  
          state.width = std::min<u32>(state.width, image.info.size.width);
          state.height = std::min<u32>(state.height, image.info.size.height);
-@@ -1021,14 +1444,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1021,14 +1445,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
  
          image.usage.depth_target = true;
@@ -13752,7 +13753,7 @@ index 99db695..dfbac6a 100644
      return state;
  }
  
-@@ -1113,6 +1555,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1113,6 +1556,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
  }
  
  void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -14610,10 +14611,139 @@ index 826705d..deec680 100644
      bool supports_hdr = false; // SC supports HDR output
  };
 diff --git a/src/video_core/texture_cache/image.cpp b/src/video_core/texture_cache/image.cpp
-index a227c5d..cc5aac6 100644
+index a227c5d..d8bfbfd 100644
 --- a/src/video_core/texture_cache/image.cpp
 +++ b/src/video_core/texture_cache/image.cpp
-@@ -222,6 +222,13 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
+@@ -1,9 +1,14 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <mutex>
+ #include <ranges>
++#include <unordered_set>
++
+ #include "common/assert.h"
++#include "common/hash.h"
+ #include "common/logging/log.h"
++#include "platform/catonix/careful_drawing.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -18,6 +23,82 @@ using namespace Vulkan;
+ 
+ Common::IncrementalIdProvider<u64> Image::global_image_uid{};
+ 
++/// Images that turned out to need more than an exact one allows.
++static std::mutex freedom_mutex;
++static std::unordered_set<u64> needs_freedom;
++
++static u64 FreedomKey(const ImageInfo& info) {
++    return HashCombine(info.guest_address,
++                       u64(info.pixel_format) << 32 | info.size.width << 16 | info.size.height);
++}
++
++/// What an image needs that is only drawn to, sampled and copied.
++static vk::ImageUsageFlags ExactUsageFlags(const Vulkan::Instance& instance,
++                                           const ImageInfo& info) {
++    using enum vk::ImageUsageFlagBits;
++    vk::ImageUsageFlags usage = eTransferSrc | eTransferDst | eSampled;
++    if (info.props.is_depth) {
++        return usage | eDepthStencilAttachment;
++    }
++    usage |= eColorAttachment;
++    if (instance.IsAttachmentFeedbackLoopLayoutSupported()) {
++        // Asked for by a draw that reads what it draws to, which has its own layout then.
++        usage |= eAttachmentFeedbackLoopEXT;
++    }
++    return usage;
++}
++
++/// Says what a full HD target takes in memory with and without leave for every use. Where the
++/// driver can only compress the exact one, that one is a little larger: it carries a map of its
++/// blocks.
++void LogImageSizes(const Vulkan::Instance& instance) {
++    using enum vk::ImageCreateFlagBits;
++    using enum vk::ImageUsageFlagBits;
++    std::string text;
++    for (const auto format : {vk::Format::eR8G8B8A8Unorm, vk::Format::eB10G11R11UfloatPack32,
++                              vk::Format::eA2B10G10R10UnormPack32, vk::Format::eD32SfloatS8Uint}) {
++        ImageInfo info{};
++        info.props.is_depth = format == vk::Format::eD32SfloatS8Uint;
++        const auto exact = ExactUsageFlags(instance, info);
++        text += " " + vk::to_string(format) + "=";
++        for (const auto& [flags, usage] :
++             std::initializer_list<std::pair<vk::ImageCreateFlags, vk::ImageUsageFlags>>{
++                 {{}, exact},
++                 {{}, exact | eStorage},
++                 {eMutableFormat, exact},
++                 {eMutableFormat | eExtendedUsage, exact | eStorage}}) {
++            if (info.props.is_depth && usage != exact) {
++                continue;
++            }
++            const vk::ImageCreateInfo image_ci{
++                .flags = flags,
++                .imageType = vk::ImageType::e2D,
++                .format = format,
++                .extent = {1920, 1080, 1},
++                .mipLevels = 1,
++                .arrayLayers = 1,
++                .samples = vk::SampleCountFlagBits::e1,
++                .tiling = vk::ImageTiling::eOptimal,
++                .usage = usage,
++            };
++            const auto needs = instance.GetDevice().getImageMemoryRequirements(
++                vk::DeviceImageMemoryRequirements{.pCreateInfo = &image_ci});
++            text += fmt::format("{}/", needs.memoryRequirements.size);
++        }
++    }
++    LOG_WARNING(Render_Vulkan, "CATONIX_IMAGE_SIZES exact/storage/mutable/every use:{}", text);
++}
++
++static bool MayBeExact(const ImageInfo& info) {
++    constexpr u32 min_pixels = 128 * 128; // nothing to save in smaller ones
++    if (Platform::Catonix::IsDrawingCareful() || info.props.is_block || info.props.is_volume ||
++        info.size.width * info.size.height < min_pixels) {
++        return false;
++    }
++    std::scoped_lock lock{freedom_mutex};
++    return !needs_freedom.contains(FreedomKey(info));
++}
++
+ static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance* instance,
+                                            const ImageInfo& info) {
+     vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eTransferSrc |
+@@ -154,6 +235,20 @@ Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
+ 
+     constexpr auto tiling = vk::ImageTiling::eOptimal;
+     const auto supported_format = instance->GetSupportedFormat(info.pixel_format, format_features);
++    // What it can be without leave to be anything else.
++    const vk::PhysicalDeviceImageFormatInfo2 exact_info{
++        .format = supported_format,
++        .type = ConvertImageType(info.type),
++        .tiling = tiling,
++        .usage = ExactUsageFlags(*instance, info),
++    };
++    if (MayBeExact(info) &&
++        instance->GetPhysicalDevice().getImageFormatProperties2(exact_info).result ==
++            vk::Result::eSuccess) {
++        is_exact = true;
++        flags = {};
++        usage_flags = exact_info.usage;
++    }
+     const vk::PhysicalDeviceImageFormatInfo2 format_info{
+         .format = supported_format,
+         .type = ConvertImageType(info.type),
+@@ -213,6 +308,9 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
+         const auto view_id = backing->image_view_ids[std::distance(view_infos.begin(), it)];
+         return (*slot_image_views)[view_id];
+     }
++    if (AsksForMore(view_info)) {
++        AllowEveryUse();
++    }
+     const auto view_id = slot_image_views->insert(*instance, view_info, *this);
+     backing->image_view_infos.emplace_back(view_info);
+     backing->image_view_ids.emplace_back(view_id);
+@@ -222,6 +320,13 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
  Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                                     vk::PipelineStageFlags2 dst_stage,
                                     std::optional<SubresourceRange> subres_range) {
@@ -14627,7 +14757,7 @@ index a227c5d..cc5aac6 100644
      auto& last_state = backing->state;
      auto& subresource_states = backing->subresource_states;
  
-@@ -329,7 +336,8 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2
+@@ -329,7 +434,8 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2
  }
  
  void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
@@ -14637,7 +14767,7 @@ index a227c5d..cc5aac6 100644
      // Adjust pipeline stage
      const vk::PipelineStageFlags2 dst_pl_stage =
          (dst_mask == vk::AccessFlagBits2::eTransferRead ||
-@@ -344,7 +352,7 @@ void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
+@@ -344,7 +450,7 @@ void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
  
      if (!cmdbuf) {
          // When using external cmdbuf you are responsible for ending rp.
@@ -14646,7 +14776,26 @@ index a227c5d..cc5aac6 100644
          cmdbuf = scheduler->CommandBuffer();
      }
      cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-@@ -682,14 +690,17 @@ void Image::CopyImageWithBuffer(Image& src_image, vk::Buffer buffer, u64 offset)
+@@ -390,12 +496,12 @@ void Image::Upload(std::span<const vk::BufferImageCopy> upload_copies, vk::Buffe
+     // Provenance for late DEVICE_LOST digs. Keep this below normal release verbosity because
+     // uploads happen many times per frame.
+     LOG_TRACE(Render_Vulkan,
+-                "COPY_BUFFER_TO_IMAGE_PROV srcBuffer={:#x} offset={:#x} size={:#x} "
+-                "dstImage={:#x} tick={} copies={} width={} height={} guestSize={:#x} "
+-                "path=Image::Upload",
+-                u64(VkBuffer(buffer)), offset, info.guest_size, u64(VkImage(GetImage())),
+-                scheduler->CurrentTick(), static_cast<u32>(upload_copies.size()), info.size.width,
+-                info.size.height, info.guest_size);
++              "COPY_BUFFER_TO_IMAGE_PROV srcBuffer={:#x} offset={:#x} size={:#x} "
++              "dstImage={:#x} tick={} copies={} width={} height={} guestSize={:#x} "
++              "path=Image::Upload",
++              u64(VkBuffer(buffer)), offset, info.guest_size, u64(VkImage(GetImage())),
++              scheduler->CurrentTick(), static_cast<u32>(upload_copies.size()), info.size.width,
++              info.size.height, info.guest_size);
+     cmdbuf.copyBufferToImage(buffer, GetImage(), vk::ImageLayout::eTransferDstOptimal,
+                              upload_copies);
+     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+@@ -682,14 +788,17 @@ void Image::CopyImageWithBuffer(Image& src_image, vk::Buffer buffer, u64 offset)
  void Image::CopyMip(Image& src_image, u32 mip, u32 slice) {
      const auto& src_info = src_image.info;
  
@@ -14671,7 +14820,7 @@ index a227c5d..cc5aac6 100644
  
      const vk::ImageCopy image_copy{
          .srcSubresource{
-@@ -704,7 +715,10 @@ void Image::CopyMip(Image& src_image, u32 mip, u32 slice) {
+@@ -704,7 +813,10 @@ void Image::CopyMip(Image& src_image, u32 mip, u32 slice) {
              .baseArrayLayer = slice,
              .layerCount = dst_layers,
          },
@@ -14683,8 +14832,101 @@ index a227c5d..cc5aac6 100644
      };
  
      SetBackingSamples(info.num_samples);
+@@ -794,6 +906,92 @@ void Image::Clear(const vk::ClearValue& clear_value, const VideoCore::Subresourc
+                            vk_range);
+ }
+ 
++bool Image::AsksForMore(const ImageViewInfo& view_info) const {
++    if (!is_exact || info.props.is_depth) {
++        return false; // views of depth always have the format of the image
++    }
++    return view_info.is_storage ||
++           instance->GetSupportedFormat(view_info.format, format_features) !=
++               backing->image.image_ci.format;
++}
++
++void Image::AllowEveryUse() {
++    {
++        std::scoped_lock lock{freedom_mutex};
++        needs_freedom.insert(FreedomKey(info));
++    }
++    is_exact = false;
++    usage_flags = ImageUsageFlags(instance, info);
++
++    auto& old_backing = *backing;
++    auto& new_backing = backing_images.emplace_back();
++    auto image_ci = old_backing.image.image_ci;
++    image_ci.flags =
++        vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage;
++    image_ci.usage = usage_flags;
++    new_backing.num_samples = old_backing.num_samples;
++    new_backing.image = UniqueImage{instance->GetDevice(), instance->GetAllocator()};
++    new_backing.image.Create(image_ci);
++
++    const auto old_state = old_backing.state;
++    const bool is_empty =
++        old_state.layout == vk::ImageLayout::eUndefined && old_backing.subresource_states.empty();
++    if (!is_empty) {
++        scheduler->EndRendering();
++        const auto cmdbuf = scheduler->CommandBuffer();
++        auto barriers =
++            GetBarriers(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
++                        vk::PipelineStageFlagBits2::eCopy, std::nullopt);
++        const vk::ImageSubresourceRange whole{aspect_mask, 0, VK_REMAINING_MIP_LEVELS, 0,
++                                              VK_REMAINING_ARRAY_LAYERS};
++        barriers.push_back(vk::ImageMemoryBarrier2{
++            .srcStageMask = vk::PipelineStageFlagBits2::eNone,
++            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
++            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
++            .oldLayout = vk::ImageLayout::eUndefined,
++            .newLayout = vk::ImageLayout::eTransferDstOptimal,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = new_backing.image,
++            .subresourceRange = whole,
++        });
++        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
++            .imageMemoryBarrierCount = static_cast<u32>(barriers.size()),
++            .pImageMemoryBarriers = barriers.data(),
++        });
++        boost::container::small_vector<vk::ImageCopy, 8> regions;
++        for (u32 level = 0; level < info.resources.levels; ++level) {
++            const vk::ImageSubresourceLayers layers{aspect_mask, level, 0, info.resources.layers};
++            regions.push_back({
++                .srcSubresource = layers,
++                .dstSubresource = layers,
++                .extent = {std::max(info.size.width >> level, 1U),
++                           std::max(info.size.height >> level, 1U), 1},
++            });
++        }
++        cmdbuf.copyImage(old_backing.image, vk::ImageLayout::eTransferSrcOptimal, new_backing.image,
++                         vk::ImageLayout::eTransferDstOptimal, regions);
++        new_backing.state = {
++            .pl_stage = vk::PipelineStageFlagBits2::eCopy,
++            .access_mask = vk::AccessFlagBits2::eTransferWrite,
++            .layout = vk::ImageLayout::eTransferDstOptimal,
++        };
++        // The same draw may hold a view of the old image already.
++        if (old_state.layout != vk::ImageLayout::eUndefined) {
++            const auto back = GetBarriers(old_state.layout, old_state.access_mask,
++                                          old_state.pl_stage, std::nullopt);
++            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
++                .imageMemoryBarrierCount = static_cast<u32>(back.size()),
++                .pImageMemoryBarriers = back.data(),
++            });
++        }
++    }
++    LOG_INFO(Render_Vulkan, "CATONIX_EVERY_USE {}x{} {} was asked for more{}", info.size.width,
++             info.size.height, vk::to_string(info.pixel_format), is_empty ? "" : ", moved");
++    old_backing.num_samples = ~0U; // no longer one to go back to
++    backing = &new_backing;
++}
++
+ void Image::SetBackingSamples(u32 num_samples, bool copy_backing) {
+     if (!backing || backing->num_samples == num_samples) {
+         return;
 diff --git a/src/video_core/texture_cache/image.h b/src/video_core/texture_cache/image.h
-index 6af58cb..fcc9d8d 100644
+index 6af58cb..51acfb2 100644
 --- a/src/video_core/texture_cache/image.h
 +++ b/src/video_core/texture_cache/image.h
 @@ -12,6 +12,7 @@
@@ -14695,7 +14937,17 @@ index 6af58cb..fcc9d8d 100644
  #include <boost/container/small_vector.hpp>
  #include <boost/container/static_vector.hpp>
  
-@@ -129,7 +130,8 @@ struct Image {
+@@ -37,6 +38,9 @@ enum ImageFlagBits : u32 {
+ };
+ DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
+ 
++/// One line for the log: whether leave for every use costs this driver's compression.
++void LogImageSizes(const Vulkan::Instance& instance);
++
+ struct UniqueImage {
+     explicit UniqueImage() = default;
+     explicit UniqueImage(vk::Device device, VmaAllocator allocator)
+@@ -129,7 +133,8 @@ struct Image {
                           vk::PipelineStageFlags2 dst_stage,
                           std::optional<SubresourceRange> subres_range);
      void Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
@@ -14705,7 +14957,21 @@ index 6af58cb..fcc9d8d 100644
      void Upload(std::span<const vk::BufferImageCopy> upload_copies, vk::Buffer buffer, u64 offset);
      void Download(std::span<const vk::BufferImageCopy> download_copies, vk::Buffer buffer,
                    u64 offset, u64 download_size);
-@@ -157,6 +159,10 @@ public:
+@@ -142,6 +147,13 @@ struct Image {
+                  const VideoCore::SubresourceRange& mrt1_range);
+     void Clear(const vk::ClearValue& clear_value, const VideoCore::SubresourceRange& range);
+ 
++    /// True where this view asks for more than an exact image allows.
++    bool AsksForMore(const ImageViewInfo& view_info) const;
++
++    /// Moves the contents to an image that allows every use, and has the next image at this address
++    /// made like that from the start.
++    void AllowEveryUse();
++
+     void SetBackingSamples(u32 num_samples, bool copy_backing = true);
+ 
+ public:
+@@ -157,10 +169,17 @@ public:
      VAddr track_addr_end = 0;
      ImageId depth_id{};
      u64 depth_uid{};
@@ -14716,6 +14982,13 @@ index 6af58cb..fcc9d8d 100644
  
      // Resource state tracking
      vk::ImageUsageFlags usage_flags;
+     vk::FormatFeatureFlags2 format_features;
++    /// It allows only what it is used for: views of its own format, and none for shaders to write.
++    /// A phone's GPU then keeps it compressed, which saves much of its way to memory.
++    bool is_exact{};
+     struct State {
+         vk::PipelineStageFlags2 pl_stage = vk::PipelineStageFlagBits2::eAllCommands;
+         vk::AccessFlags2 access_mask = vk::AccessFlagBits2::eNone;
 diff --git a/src/video_core/texture_cache/image_info.cpp b/src/video_core/texture_cache/image_info.cpp
 index 1167bd7..357a3cf 100644
 --- a/src/video_core/texture_cache/image_info.cpp
@@ -14810,10 +15083,18 @@ index 543e144..328b7f5 100644
  
      struct {
 diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
-index d653c83..8eb5cd5 100644
+index d653c83..fb30129 100644
 --- a/src/video_core/texture_cache/texture_cache.cpp
 +++ b/src/video_core/texture_cache/texture_cache.cpp
-@@ -16,6 +16,10 @@
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <unordered_map>
+ #include <xxhash.h>
+ 
+ #include <mutex>
+@@ -16,6 +17,10 @@
  #include "common/scope_exit.h"
  #include "core/emulator_settings.h"
  #include "core/memory.h"
@@ -14824,7 +15105,7 @@ index d653c83..8eb5cd5 100644
  #include "video_core/buffer_cache/buffer_cache.h"
  #include "video_core/page_manager.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
-@@ -68,11 +72,10 @@ static void LogViewDimensionMismatch(const TextureCache::ImageDesc& desc, const
+@@ -68,11 +73,10 @@ static void LogViewDimensionMismatch(const TextureCache::ImageDesc& desc, const
          requested.num_bits, requested.num_samples, requested.resources.levels,
          requested.resources.layers, magic_enum::enum_name(requested.tile_mode),
          magic_enum::enum_name(requested.array_mode), magic_enum::enum_name(requested_micro),
@@ -14840,7 +15121,7 @@ index d653c83..8eb5cd5 100644
          magic_enum::enum_name(backing.tile_mode), magic_enum::enum_name(backing.array_mode),
          magic_enum::enum_name(backing_micro), AmdGpu::GetMicroTileThickness(backing.array_mode),
          vk::to_string(backing.pixel_format), vk::to_string(desc.view_info.format),
-@@ -358,6 +361,21 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
+@@ -358,6 +362,21 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
      return cache_image_id;
  }
  
@@ -14862,7 +15143,7 @@ index d653c83..8eb5cd5 100644
  ImageId TextureCache::ResolveDimensionOverlap(const ImageInfo& requested_info,
                                                ImageId cache_image_id) {
      auto& cache_image = slot_images[cache_image_id];
-@@ -429,6 +447,14 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+@@ -429,6 +448,14 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
      if (image_info.guest_address == cache_image.info.guest_address) {
          const u32 lhs_block_size = image_info.num_bits * image_info.num_samples;
          const u32 rhs_block_size = cache_image.info.num_bits * cache_image.info.num_samples;
@@ -14877,7 +15158,7 @@ index d653c83..8eb5cd5 100644
          if (image_info.BlockDim() != cache_image.info.BlockDim() ||
              lhs_block_size != rhs_block_size) {
              // Very likely this kind of overlap is caused by allocation from a pool.
-@@ -442,8 +468,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+@@ -442,8 +469,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
              return {depth_image_id, -1, -1};
          }
  
@@ -14887,15 +15168,59 @@ index d653c83..8eb5cd5 100644
              return {dimension_image_id, -1, -1};
          }
  
-@@ -646,6 +671,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
+@@ -636,6 +662,26 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+     return {merged_image_id, -1, -1};
+ }
  
-     RefreshImage(new_image);
++/// Says once for each kind of picture that is made again in another shape, and then at every
++/// thousandth time, because one that is made again in every frame costs time.
++static void LogExpanded(const ImageInfo& to, const ImageInfo& from, bool is_filled) {
++    static std::unordered_map<u64, u32> times;
++    const u64 kind = (u64(to.size.width) << 48) ^ (u64(to.size.height) << 32) ^
++                     (u64(to.size.depth) << 20) ^ (u64(from.size.width) << 24) ^
++                     (u64(from.size.height) << 8) ^ (u64(from.resources.layers) << 40) ^
++                     (u64(to.pixel_format) << 4) ^ u64(is_filled);
++    const u32 count = ++times[kind];
++    if ((count != 1 || times.size() > 40) && count % 1000 != 0) {
++        return;
++    }
++    LOG_INFO(Render_Vulkan,
++             "CATONIX_EXPANDED time {}: {}x{}x{} layers={} {} into {}x{}x{} layers={} {}{}", count,
++             from.size.width, from.size.height, from.size.depth, from.resources.layers,
++             vk::to_string(from.pixel_format), to.size.width, to.size.height, to.size.depth,
++             to.resources.layers, vk::to_string(to.pixel_format),
++             is_filled ? "" : ", read from memory first");
++}
++
+ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
+     const auto new_image_id =
+         slot_images.insert(instance, scheduler, blit_helper, slot_image_views, info);
+@@ -644,8 +690,23 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
+     auto& src_image = slot_images[image_id];
+     auto& new_image = slot_images[new_image_id];
+ 
+-    RefreshImage(new_image);
++    // The game's memory is only needed for what the copy doesn't fill. A picture that the GPU drew
++    // and that has the same extent fills all of it, so nothing is read for it.
++    const bool is_filled =
++        True(src_image.flags & ImageFlagBits::GpuModified) &&
++        False(src_image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::GpuDirty)) &&
++        info.num_samples == src_image.info.num_samples &&
++        info.props.is_block == src_image.info.props.is_block &&
++        info.resources.levels == src_image.info.resources.levels &&
++        (AreSamePicture(info, src_image.info) ||
++         (info.type == src_image.info.type && info.size == src_image.info.size &&
++          info.resources.layers == src_image.info.resources.layers));
++    LogExpanded(info, src_image.info, is_filled);
++    if (!is_filled) {
++        RefreshImage(new_image);
++    }
      new_image.CopyImage(src_image);
 +    const auto gpu_modified = src_image.flags & ImageFlagBits::GpuModified;
  
      if (src_image.binding.is_bound || src_image.binding.is_target) {
          src_image.binding.needs_rebind = 1u;
-@@ -653,11 +679,55 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
+@@ -653,11 +714,55 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
  
      FreeImage(image_id);
  
@@ -14951,7 +15276,7 @@ index d653c83..8eb5cd5 100644
  ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
      const auto& info = desc.info;
  
-@@ -666,6 +736,28 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -666,6 +771,28 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
      }
  
      std::scoped_lock lock{mutex};
@@ -14980,7 +15305,7 @@ index d653c83..8eb5cd5 100644
      ImageIds image_ids;
      ForEachImageInRegion(info.guest_address, info.guest_size,
                           [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });
-@@ -674,24 +766,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -674,24 +801,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
  
      // Check for a perfect match first
      for (const auto& cache_id : image_ids) {
@@ -14990,12 +15315,12 @@ index d653c83..8eb5cd5 100644
 -        }
 -        if (cache_image.info.guest_size != info.guest_size) {
 -            continue;
+-        }
+-        if (cache_image.info.size != info.size) {
+-            continue;
 +        if (is_perfect_match(slot_images[cache_id].info)) {
 +            image_id = cache_id;
          }
--        if (cache_image.info.size != info.size) {
--            continue;
--        }
 -        if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
 -            !IsViewTypeCompatible(info.type, cache_image.info.type)) {
 -            continue;
@@ -15018,7 +15343,7 @@ index d653c83..8eb5cd5 100644
      }
  
      // Try to resolve overlaps (if any)
-@@ -699,13 +787,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -699,13 +822,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
      int view_slice{-1};
      if (!image_id) {
          for (const auto& cache_id : image_ids) {
@@ -15042,7 +15367,7 @@ index d653c83..8eb5cd5 100644
                  image_id = overlap_image_id;
                  view_mip = overlap_view_mip;
                  view_slice = overlap_view_slice;
-@@ -729,6 +824,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+@@ -729,6 +859,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
      if (!image_id) {
          image_id = slot_images.insert(instance, scheduler, blit_helper, slot_image_views, info);
          RegisterImage(image_id);
@@ -15051,7 +15376,7 @@ index d653c83..8eb5cd5 100644
      }
  
      Image& image = slot_images[image_id];
-@@ -851,7 +948,11 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
+@@ -851,7 +983,11 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
          stencil_image.AssociateDepth(image_id, image.image_uid);
      }
  
@@ -15064,7 +15389,7 @@ index d653c83..8eb5cd5 100644
  }
  
  void TextureCache::RefreshImage(Image& image) {
-@@ -861,6 +962,7 @@ void TextureCache::RefreshImage(Image& image) {
+@@ -861,6 +997,7 @@ void TextureCache::RefreshImage(Image& image) {
  
      RENDERER_TRACE;
      TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
@@ -15072,7 +15397,7 @@ index d653c83..8eb5cd5 100644
  
      if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
          False(image.flags & ImageFlagBits::CpuDirty)) {
-@@ -977,6 +1079,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
+@@ -977,6 +1114,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
      ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                 "Trying to register an already registered image");
      image.flags |= ImageFlagBits::Registered;
@@ -15080,7 +15405,7 @@ index d653c83..8eb5cd5 100644
      total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
      image.lru_id = lru_cache.Insert(image_id, gc_tick);
      ForEachPage(image.info.guest_address, image.info.guest_size,
-@@ -988,6 +1091,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
+@@ -988,6 +1126,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
      ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                 "Trying to unregister an already unregistered image");
      image.flags &= ~ImageFlagBits::Registered;
@@ -15088,7 +15413,7 @@ index d653c83..8eb5cd5 100644
      lru_cache.Free(image.lru_id);
      total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
      ForEachPage(image.info.guest_address, image.info.guest_size, [this, image_id](u64 page) {
-@@ -1133,25 +1237,43 @@ void TextureCache::RunGarbageCollector() {
+@@ -1133,25 +1272,43 @@ void TextureCache::RunGarbageCollector() {
      const auto configure = [&](bool allow_aggressive) {
          pressured = total_used_memory >= pressure_gc_memory;
          aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
@@ -15135,7 +15460,7 @@ index d653c83..8eb5cd5 100644
          if (download) {
              DownloadImageMemory(image_id);
          }
-@@ -1174,8 +1296,14 @@ void TextureCache::RunGarbageCollector() {
+@@ -1174,8 +1331,14 @@ void TextureCache::RunGarbageCollector() {
      configure(false);
      lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
  
