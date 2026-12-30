@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..72dd8ab 100644
+index e56c54a..ecbe285 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -34,7 +34,7 @@ index e56c54a..72dd8ab 100644
  
  # Set Version
  set(EMULATOR_VERSION_MAJOR "0")
-@@ -990,6 +998,13 @@ endif()
+@@ -990,6 +998,14 @@ endif()
  
  if (ENABLE_FEX_GUEST_CPU)
      list(APPEND CORE
@@ -43,12 +43,13 @@ index e56c54a..72dd8ab 100644
 +        src/core/libraries/fiber/fiber_error.h
 +        src/core/guest_cpu/thread_activity.cpp
 +        src/core/guest_cpu/thread_activity.h
++        src/core/fex/by_hand.cpp
 +        src/core/fex/converted_code.cpp
 +        src/core/fex/converted_code.h
          src/core/fex/fex_guest_engine.cpp
          src/core/fex/fex_guest_engine.h
          src/core/guest_cpu/fex_guest_cpu.cpp
-@@ -1138,6 +1153,16 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1138,6 +1154,16 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/liverpool_to_vk.h
                 src/video_core/renderer_vulkan/vk_common.cpp
                 src/video_core/renderer_vulkan/vk_common.h
@@ -65,7 +66,7 @@ index e56c54a..72dd8ab 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -1161,6 +1186,14 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1161,6 +1187,14 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/readconst_snapshot_diag.h
                 src/video_core/renderer_vulkan/vk_resource_pool.cpp
                 src/video_core/renderer_vulkan/vk_resource_pool.h
@@ -80,7 +81,7 @@ index e56c54a..72dd8ab 100644
                 src/video_core/renderer_vulkan/vk_scheduler.cpp
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_shader_hle.cpp
-@@ -1253,7 +1286,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1287,24 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -106,7 +107,7 @@ index e56c54a..72dd8ab 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1319,13 @@ add_executable(shadps4
+@@ -1269,6 +1320,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -120,7 +121,7 @@ index e56c54a..72dd8ab 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1383,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1384,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -879,15 +880,671 @@ index ccee9e9..77f18f2 100644
      if (frameRate < 10) {
          PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.0f, 0.0f, 1.0f)); // Red
      } else if (frameRate >= 10 && frameRate < 20) {
-diff --git a/src/core/fex/converted_code.cpp b/src/core/fex/converted_code.cpp
+diff --git a/src/core/fex/by_hand.cpp b/src/core/fex/by_hand.cpp
 new file mode 100644
-index 0000000..9c00962
+index 0000000..ae5a5ae
 --- /dev/null
-+++ b/src/core/fex/converted_code.cpp
-@@ -0,0 +1,1014 @@
++++ b/src/core/fex/by_hand.cpp
+@@ -0,0 +1,609 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
++#include <array>
++#include <cstring>
++
++#include "core/fex/by_hand.h"
++
++extern "C" {
++#include "SoftFloat-3e/platform.h"
++#include "SoftFloat-3e/softfloat.h"
++}
++
++namespace Core::Fex::ByHand {
++
++namespace {
++
++struct Code {
++    const uint8_t* at{};
++    uint32_t segment{}; // 1 fs, 2 gs
++    uint32_t rex{};
++    uint32_t op{}; // D8 to DF, 0x9B, or 0x31 for the time stamp
++    uint32_t modrm{};
++    bool in_memory{};
++    uint32_t kind{}; // the middle field of modrm
++    uint32_t reg{};  // the last one
++};
++
++/// The instructions that Step knows. The rest of the family is rare: decimal numbers, logarithms,
++/// angles, and saving everything at once.
++bool IsKnown(const Code& code) {
++    const uint32_t kind = code.kind, modrm = code.modrm;
++    if (code.in_memory) {
++        switch (code.op) {
++        case 0xD8:
++        case 0xDA:
++        case 0xDC:
++        case 0xDE:
++            return true;
++        case 0xD9:
++            return kind != 1;
++        case 0xDB:
++            return kind != 4 && kind != 6;
++        case 0xDD:
++            return kind != 4 && kind != 5 && kind != 6;
++        default:
++            return kind != 4 && kind != 6;
++        }
++    }
++    switch (code.op) {
++    case 0xD8:
++        return true;
++    case 0xD9:
++        return kind <= 1 || modrm == 0xD0 || modrm == 0xE0 || modrm == 0xE1 || modrm == 0xE4 ||
++               modrm == 0xE5 || (modrm >= 0xE8 && modrm <= 0xEE) || modrm == 0xF6 ||
++               modrm == 0xF7 || modrm == 0xFA || modrm == 0xFC;
++    case 0xDA:
++        return kind <= 3 || modrm == 0xE9;
++    case 0xDB:
++        return kind <= 3 || kind == 5 || kind == 6 || modrm == 0xE2 || modrm == 0xE3;
++    case 0xDC:
++        return kind != 2 && kind != 3;
++    case 0xDD:
++        return kind != 1 && kind <= 5;
++    case 0xDE:
++        return kind != 2 && (kind != 3 || modrm == 0xD9);
++    default:
++        return kind == 0 || modrm == 0xE0 || kind == 5 || kind == 6;
++    }
++}
++
++/// Reads the first bytes. The address of an operand is left for later.
++bool Read(const uint8_t* at, Code& code) {
++    for (int i = 0;; ++i, ++at) {
++        if (*at == 0x64 || *at == 0x65) {
++            code.segment = *at - 0x63U;
++        } else if (*at != 0xF2 && *at != 0xF3 && *at != 0x2E && *at != 0x3E) {
++            break;
++        }
++        if (i == 8) {
++            return false;
++        }
++    }
++    if ((*at & 0xF0) == 0x40) {
++        code.rex = *at++;
++    }
++    if (at[0] == 0x0F && at[1] == 0x31) {
++        code.op = 0x31;
++        code.at = at + 2;
++        return true;
++    }
++    code.op = *at++;
++    code.at = at;
++    if (code.op == 0x9B) {
++        return true;
++    }
++    if (code.op < 0xD8 || code.op > 0xDF) {
++        return false;
++    }
++    code.modrm = *code.at++;
++    code.in_memory = code.modrm < 0xC0;
++    code.kind = code.modrm >> 3 & 7;
++    code.reg = code.modrm & 7;
++    return IsKnown(code);
++}
++
++uint64_t AddressOf(Code& code, const Guest& guest) {
++    const uint32_t mode = code.modrm >> 6;
++    uint64_t address = 0;
++    int32_t far = 0;
++    if (code.reg == 5 && mode == 0) {
++        std::memcpy(&far, code.at, 4);
++        code.at += 4;
++        address = reinterpret_cast<uint64_t>(code.at) + far;
++    } else {
++        bool has_base = true;
++        uint32_t base = code.reg;
++        if (code.reg == 4) {
++            const uint32_t sib = *code.at++;
++            base = sib & 7;
++            has_base = base != 5 || mode != 0;
++            const uint32_t index = (sib >> 3 & 7) | (code.rex & 2) << 2;
++            if (index != 4) {
++                address = guest.gregs[index] << (sib >> 6);
++            }
++        }
++        if (has_base) {
++            address += guest.gregs[base | (code.rex & 1) << 3];
++        }
++        if (mode == 1) {
++            far = static_cast<int8_t>(*code.at++);
++        } else if (mode == 2 || !has_base) {
++            std::memcpy(&far, code.at, 4);
++            code.at += 4;
++        }
++        address += far;
++    }
++    return address + (code.segment == 1 ? guest.fs_base : code.segment == 2 ? guest.gs_base : 0);
++}
++
++template <typename T>
++T From(uint64_t address) {
++    T value;
++    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
++    return value;
++}
++
++template <typename T>
++void To(uint64_t address, T value) {
++    std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
++}
++
++constexpr extFloat80_t Number(uint16_t sign_and_exponent, uint64_t significand) {
++    extFloat80_t number{};
++    number.signif = significand;
++    number.signExp = sign_and_exponent;
++    return number;
++}
++
++extFloat80_t FromI64(int64_t value) {
++    if (value == 0) {
++        return Number(0, 0);
++    }
++    const uint64_t size = value < 0 ? 0 - static_cast<uint64_t>(value) : value;
++    const int shift = __builtin_clzll(size);
++    return Number(static_cast<uint16_t>((value < 0 ? 0x8000 : 0) | (0x3FFF + 63 - shift)),
++                  size << shift);
++}
++
++class Unit {
++public:
++    explicit Unit(Guest& guest_) : guest{guest_} {
++        state.detectTininess = softfloat_tininess_afterRounding;
++        static constexpr std::array<uint8_t, 4> precisions{32, 80, 64, 80};
++        static constexpr std::array<uint8_t, 4> roundings{softfloat_round_near_even,
++                                                          softfloat_round_min, softfloat_round_max,
++                                                          softfloat_round_minMag};
++        state.roundingPrecision = precisions[*guest.control >> 8 & 3];
++        state.roundingMode = roundings[*guest.control >> 10 & 3];
++    }
++    ~Unit() {
++        if (state.exceptionFlags & softfloat_flag_invalid) {
++            *guest.invalid = 1;
++        }
++    }
++    Unit(const Unit&) = delete;
++    Unit& operator=(const Unit&) = delete;
++
++    uint32_t Place(uint32_t st) const {
++        return (*guest.top + st) & 7;
++    }
++    extFloat80_t Get(uint32_t st) const {
++        const auto* from = guest.registers[Place(st)];
++        return Number(static_cast<uint16_t>(from[1]), from[0]);
++    }
++    void Set(uint32_t st, extFloat80_t value) {
++        auto* to = guest.registers[Place(st)];
++        to[0] = value.signif;
++        to[1] = value.signExp;
++        *guest.in_use |= 1U << Place(st);
++    }
++    void Push(extFloat80_t value) {
++        *guest.top = (*guest.top - 1) & 7;
++        Set(0, value);
++    }
++    void Free(uint32_t st) {
++        *guest.in_use &= ~(1U << Place(st));
++    }
++    void Pop() {
++        Free(0);
++        *guest.top = (*guest.top + 1) & 7;
++    }
++
++    /// The eight calculations of D8 and its kin, in the order of the instruction set.
++    extFloat80_t Calculate(uint32_t kind, extFloat80_t a, extFloat80_t b) {
++        switch (kind) {
++        case 0:
++            return extF80_add(&state, a, b);
++        case 1:
++            return extF80_mul(&state, a, b);
++        case 4:
++            return extF80_sub(&state, a, b);
++        case 5:
++            return extF80_sub(&state, b, a);
++        case 6:
++            return extF80_div(&state, a, b);
++        default:
++            return extF80_div(&state, b, a);
++        }
++    }
++
++    struct Order {
++        bool less, equal, none;
++    };
++    Order Compare(extFloat80_t a, extFloat80_t b, bool any_nan_is_invalid) {
++        const bool none = IsNan(a) || IsNan(b);
++        if (none) {
++            if (any_nan_is_invalid || IsSignaling(a) || IsSignaling(b)) {
++                state.exceptionFlags |= softfloat_flag_invalid;
++            }
++            return {true, true, true};
++        }
++        return {extF80_lt(&state, a, b), extF80_eq(&state, a, b), false};
++    }
++    void ToStatus(Order order) {
++        *guest.codes[0] = order.less;
++        *guest.codes[1] = 0;
++        *guest.codes[2] = order.none;
++        *guest.codes[3] = order.equal;
++    }
++    void ToFlags(Order order) {
++        // Overflow and sign are cleared.
++        guest.nzcv = (order.equal ? 1ULL << 30 : 0) | (order.less ? 0 : 1ULL << 29);
++        guest.parity = order.none ? 0 : 1;
++        *guest.codes[1] = 0;
++    }
++
++    static bool IsNan(extFloat80_t a) {
++        return (a.signExp & 0x7FFF) == 0x7FFF && (a.signif << 1) != 0;
++    }
++
++    static bool IsSignaling(extFloat80_t a) {
++        return IsNan(a) && !(a.signif >> 62 & 1);
++    }
++
++    uint16_t Status() const {
++        return static_cast<uint16_t>(*guest.invalid | *guest.codes[0] << 8 | *guest.codes[1] << 9 |
++                                     *guest.codes[2] << 10 | *guest.top << 11 |
++                                     *guest.codes[3] << 14);
++    }
++    void SetStatus(uint32_t status) {
++        *guest.invalid = status & 1;
++        *guest.codes[0] = status >> 8 & 1;
++        *guest.codes[1] = status >> 9 & 1;
++        *guest.codes[2] = status >> 10 & 1;
++        *guest.top = status >> 11 & 7;
++        *guest.codes[3] = status >> 14 & 1;
++    }
++
++    int16_t ToI16(uint8_t rounding) {
++        const auto value = extF80_to_i32(&state, Get(0), rounding, false);
++        if (value < INT16_MIN || value > INT16_MAX) {
++            state.exceptionFlags |= softfloat_flag_invalid;
++            return INT16_MIN;
++        }
++        return static_cast<int16_t>(value);
++    }
++
++    bool Holds(uint32_t condition) const {
++        const bool below = !(guest.nzcv >> 29 & 1), equal = guest.nzcv >> 30 & 1;
++        switch (condition) {
++        case 0:
++            return below;
++        case 1:
++            return equal;
++        case 2:
++            return below || equal;
++        default:
++            return !__builtin_parity(static_cast<uint32_t>(guest.parity & 0xFF));
++        }
++    }
++
++    Guest& guest;
++    softfloat_state state{};
++};
++
++void InMemory(Unit& unit, const Code& code, uint64_t address) {
++    auto& guest = unit.guest;
++    auto& state = unit.state;
++    const uint32_t kind = code.kind;
++    if ((code.op & 1) == 0) {
++        const auto value = code.op == 0xD8   ? f32_to_extF80(&state, From<float32_t>(address))
++                           : code.op == 0xDC ? f64_to_extF80(&state, From<float64_t>(address))
++                           : code.op == 0xDA ? i32_to_extF80(From<int32_t>(address))
++                                             : i32_to_extF80(From<int16_t>(address));
++        if (kind == 2 || kind == 3) {
++            unit.ToStatus(unit.Compare(unit.Get(0), value, true));
++            if (kind == 3) {
++                unit.Pop();
++            }
++        } else {
++            unit.Set(0, unit.Calculate(kind, unit.Get(0), value));
++        }
++        return;
++    }
++    const uint8_t cut = softfloat_round_minMag, usual = state.roundingMode;
++    // A conversion to a smaller number is exact or rounds to that size, whatever the control word
++    // says about the precision.
++    switch (code.op << 4 | kind) {
++    case 0xD90:
++        return unit.Push(f32_to_extF80(&state, From<float32_t>(address)));
++    case 0xD92:
++    case 0xD93:
++        To(address, extF80_to_f32(&state, unit.Get(0)));
++        break;
++    case 0xD94: { // all but the registers
++        uint32_t words[7];
++        std::memcpy(words, reinterpret_cast<const void*>(address), sizeof(words));
++        *guest.control = static_cast<uint16_t>(words[0] | 0x40);
++        unit.SetStatus(words[1]);
++        *guest.in_use = 0;
++        for (uint32_t i = 0; i < 8; ++i) {
++            *guest.in_use |= (words[2] >> i * 2 & 3) != 3 ? 1U << i : 0;
++        }
++        return;
++    }
++    case 0xD95:
++        *guest.control = From<uint16_t>(address) | 0x40; // a bit that is always set
++        return;
++    case 0xD96: {
++        uint32_t words[7]{0xFFFF0000U | *guest.control, 0xFFFF0000U | unit.Status(), 0xFFFF0000U};
++        for (uint32_t i = 0; i < 8; ++i) {
++            words[2] |= (*guest.in_use >> i & 1) ? 0 : 3U << i * 2;
++        }
++        words[6] = 0xFFFF0000U;
++        std::memcpy(reinterpret_cast<void*>(address), words, sizeof(words));
++        *guest.control |= 0x3F;
++        return;
++    }
++    case 0xD97:
++        To(address, *guest.control);
++        return;
++    case 0xDB0:
++        return unit.Push(i32_to_extF80(From<int32_t>(address)));
++    case 0xDB1:
++        To<int32_t>(address, extF80_to_i32(&state, unit.Get(0), cut, false));
++        break;
++    case 0xDB2:
++    case 0xDB3:
++        To<int32_t>(address, extF80_to_i32(&state, unit.Get(0), usual, false));
++        break;
++    case 0xDB5:
++        return unit.Push(Number(From<uint16_t>(address + 8), From<uint64_t>(address)));
++    case 0xDB7: {
++        const auto value = unit.Get(0);
++        To(address, value.signif);
++        To(address + 8, value.signExp);
++        break;
++    }
++    case 0xDD0:
++        return unit.Push(f64_to_extF80(&state, From<float64_t>(address)));
++    case 0xDD1:
++    case 0xDF1:
++        if (code.op == 0xDD) {
++            To<int64_t>(address, extF80_to_i64(&state, unit.Get(0), cut, false));
++        } else {
++            To<int16_t>(address, unit.ToI16(cut));
++        }
++        break;
++    case 0xDD2:
++    case 0xDD3:
++        To(address, extF80_to_f64(&state, unit.Get(0)));
++        break;
++    case 0xDD7:
++        To(address, unit.Status());
++        return;
++    case 0xDF0:
++        return unit.Push(i32_to_extF80(From<int16_t>(address)));
++    case 0xDF2:
++    case 0xDF3:
++        To<int16_t>(address, unit.ToI16(usual));
++        break;
++    case 0xDF5:
++        return unit.Push(FromI64(From<int64_t>(address)));
++    default: // DF /7
++        To<int64_t>(address, extF80_to_i64(&state, unit.Get(0), usual, false));
++        break;
++    }
++    if (kind != 2) {
++        unit.Pop();
++    }
++}
++
++void InRegisters(Unit& unit, const Code& code) {
++    auto& guest = unit.guest;
++    const uint32_t kind = code.kind, reg = code.reg;
++    const auto compare = [&](bool any_nan_is_invalid) {
++        return unit.Compare(unit.Get(0), unit.Get(reg), any_nan_is_invalid);
++    };
++    switch (code.op) {
++    case 0xD8:
++        if (kind == 2 || kind == 3) {
++            unit.ToStatus(compare(true));
++            if (kind == 3) {
++                unit.Pop();
++            }
++        } else {
++            unit.Set(0, unit.Calculate(kind, unit.Get(0), unit.Get(reg)));
++        }
++        return;
++    case 0xD9:
++        break;
++    case 0xDA:
++    case 0xDB:
++        if (kind <= 3) {
++            if (unit.Holds(kind) == (code.op == 0xDA)) {
++                unit.Set(0, unit.Get(reg));
++            }
++        } else if (code.op == 0xDA) { // fucompp
++            unit.ToStatus(compare(false));
++            unit.Pop();
++            unit.Pop();
++        } else if (kind >= 5) {
++            unit.ToFlags(compare(kind == 6));
++        } else if (code.modrm == 0xE2) {
++            *guest.invalid = 0;
++        } else {
++            *guest.control = 0x37F;
++            unit.SetStatus(0);
++            *guest.in_use = 0;
++        }
++        return;
++    case 0xDC:
++    case 0xDE:
++        if (code.modrm == 0xD9 && code.op == 0xDE) { // fcompp
++            unit.ToStatus(compare(true));
++            unit.Pop();
++        } else {
++            unit.Set(reg, unit.Calculate(kind, unit.Get(0), unit.Get(reg)));
++        }
++        if (code.op == 0xDE) {
++            unit.Pop();
++        }
++        return;
++    case 0xDD:
++        if (kind == 0) {
++            unit.Free(reg);
++        } else if (kind == 2 || kind == 3) {
++            unit.Set(reg, unit.Get(0));
++        } else {
++            unit.ToStatus(compare(false));
++        }
++        if (kind == 3 || kind == 5) {
++            unit.Pop();
++        }
++        return;
++    default:
++        if (kind == 0) {
++            unit.Free(reg);
++            unit.Pop();
++        } else if (code.modrm == 0xE0) {
++            guest.gregs[0] = (guest.gregs[0] & ~0xFFFFULL) | unit.Status();
++        } else {
++            unit.ToFlags(compare(kind == 6));
++            unit.Pop();
++        }
++        return;
++    }
++    // D9
++    if (kind == 0) {
++        return unit.Push(unit.Get(reg));
++    }
++    if (kind == 1) {
++        const auto first = unit.Get(0);
++        unit.Set(0, unit.Get(reg));
++        unit.Set(reg, first);
++        *guest.codes[1] = 0;
++        return;
++    }
++    // From one on in the order of the instruction set, each rounded to the nearest.
++    static constexpr std::array<extFloat80_t, 7> constants{
++        Number(0x3FFF, 0x8000000000000000), // 1
++        Number(0x4000, 0xD49A784BCD1B8AFE), // binary logarithm of 10
++        Number(0x3FFF, 0xB8AA3B295C17F0BC), // of e
++        Number(0x4000, 0xC90FDAA22168C235), // pi
++        Number(0x3FFD, 0x9A209A84FBCFF799), // decimal logarithm of 2
++        Number(0x3FFE, 0xB17217F7D1CF79AC), // natural one
++        Number(0, 0),
++    };
++    if (kind == 5) {
++        auto constant = constants[reg];
++        const uint8_t rounding = unit.state.roundingMode;
++        if (reg == 1) { // lies a little below the exact number, the four others above
++            constant.signif += rounding == softfloat_round_max;
++        } else if (reg != 0 && reg != 6) {
++            constant.signif -=
++                rounding == softfloat_round_min || rounding == softfloat_round_minMag;
++        }
++        return unit.Push(constant);
++    }
++    const auto value = unit.Get(0);
++    const uint32_t exponent = value.signExp & 0x7FFF;
++    switch (code.modrm) {
++    case 0xE0:
++        *guest.codes[1] = 0;
++        return unit.Set(0, Number(value.signExp ^ 0x8000, value.signif));
++    case 0xE1:
++        *guest.codes[1] = 0;
++        return unit.Set(0, Number(static_cast<uint16_t>(exponent), value.signif));
++    case 0xE4:
++        return unit.ToStatus(unit.Compare(value, Number(0, 0), true));
++    case 0xE5: { // what kind of number: C3, C2 and C0
++        const bool empty = !(*guest.in_use >> unit.Place(0) & 1);
++        const bool special = exponent == 0x7FFF, normal = value.signif >> 63;
++        const uint32_t what = empty                ? 5
++                              : special && !normal ? 0
++                              : Unit::IsNan(value) ? 1
++                              : special            ? 3
++                              : value.signif == 0  ? (exponent == 0 ? 4 : 0)
++                              : exponent == 0      ? 6
++                              : normal             ? 2
++                                                   : 0;
++        *guest.codes[0] = what & 1;
++        *guest.codes[1] = value.signExp >> 15;
++        *guest.codes[2] = what >> 1 & 1;
++        *guest.codes[3] = what >> 2;
++        return;
++    }
++    case 0xF6:
++    case 0xF7:
++        *guest.top = (*guest.top + (code.modrm == 0xF6 ? 7 : 1)) & 7;
++        *guest.codes[1] = 0;
++        return;
++    case 0xFA:
++        return unit.Set(0, extF80_sqrt(&unit.state, value));
++    case 0xFC:
++        unit.state.roundingPrecision = 80;
++        return unit.Set(0, extF80_roundToInt(&unit.state, value, unit.state.roundingMode, false));
++    default: // D0 does nothing
++        return;
++    }
++}
++
++/// The live translator's count, which the rest of the emulator knows the speed of.
++uint64_t TimeStamp() {
++    static const uint32_t shift = [] {
++        uint64_t frequency = 0;
++        asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
++        uint32_t steps = 0;
++        for (; frequency && frequency < 1'000'000'000; frequency <<= 1) {
++            ++steps;
++        }
++        return steps;
++    }();
++    uint64_t now;
++    asm volatile("mrs %0, cntvct_el0" : "=r"(now));
++    return now << shift;
++}
++
++} // namespace
++
++bool Can(const uint8_t* at) {
++    Code code;
++    return Read(at, code);
++}
++
++bool Step(Guest& guest) {
++    Code code;
++    if (!Read(reinterpret_cast<const uint8_t*>(guest.rip), code)) {
++        return false;
++    }
++    if (code.op == 0x31) {
++        const uint64_t now = TimeStamp();
++        guest.gregs[0] = now & 0xFFFFFFFF;
++        guest.gregs[2] = now >> 32;
++    } else if (code.op != 0x9B) {
++        Unit unit{guest};
++        if (code.in_memory) {
++            const uint64_t address = AddressOf(code, guest);
++            InMemory(unit, code, address);
++        } else {
++            InRegisters(unit, code);
++        }
++    }
++    guest.rip = reinterpret_cast<uint64_t>(code.at);
++    return true;
++}
++
++} // namespace Core::Fex::ByHand
+diff --git a/src/core/fex/by_hand.h b/src/core/fex/by_hand.h
+new file mode 100644
+index 0000000..36a35d1
+--- /dev/null
++++ b/src/core/fex/by_hand.h
+@@ -0,0 +1,34 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <cstdint>
++
++/// Instructions that converted code leaves out: the old 80 bit floating point ones, for which this
++/// processor has nothing alike, and the time stamp counter. They are done here one at a time, so
++/// that the live translator isn't needed for them.
++namespace Core::Fex::ByHand {
++
++/// The part of the guest's state that they use.
++struct Guest {
++    uint64_t* gregs; ///< 16, in the order of the instruction set
++    uint64_t rip;    ///< moves on
++    uint64_t nzcv;   ///< the flags where this processor has them, with the carry inverted
++    uint64_t parity; ///< a byte whose parity is the flag
++    uint64_t fs_base, gs_base;
++    uint64_t (*registers)[2]; ///< the eight 80 bit ones, by number and not by place on the stack
++    uint8_t* top;             ///< which one is the first
++    uint8_t* codes[4];        ///< C0 to C3 of the status word
++    uint8_t* invalid;         ///< its "invalid operation"
++    uint16_t* control;
++    uint8_t* in_use; ///< a bit for each register
++};
++
++/// True where Step would do the instruction at this address.
++bool Can(const uint8_t* code);
++
++/// Does the instruction at guest.rip. Returns false and changes nothing when it isn't one of them.
++bool Step(Guest& guest);
++
++} // namespace Core::Fex::ByHand
+diff --git a/src/core/fex/converted_code.cpp b/src/core/fex/converted_code.cpp
+new file mode 100644
+index 0000000..d93829d
+--- /dev/null
++++ b/src/core/fex/converted_code.cpp
+@@ -0,0 +1,1125 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "by_hand.h"
 +#include "converted_code.h"
 +
 +#include <FEXCore/Core/CoreState.h>
@@ -937,7 +1594,7 @@ index 0000000..9c00962
 +    uint32_t guest; // minus base
 +    uint32_t word;  // index into the code
 +};
-+constexpr uint32_t KnownVersion = 3;
++constexpr uint32_t KnownVersion = 4;
 +
 +struct JumpEntry {
 +    uint64_t guest;
@@ -1120,7 +1777,9 @@ index 0000000..9c00962
 +    std::atomic<uint64_t> lookups{};   // jumps that needed the table
 +    std::atomic<uint64_t> elsewhere{}; // left for a program without converted code
 +    std::atomic<uint64_t> calls{};     // system calls done without the live translator
-+    std::atomic<uint64_t> ticks{};     // spent in converted code
++    std::atomic<uint64_t> by_hand{};   // instructions done one at a time, see by_hand.h
++    std::array<std::atomic<uint32_t>, 4096> of_call{}; // system calls by their number
++    std::atomic<uint64_t> ticks{};                     // spent in converted code
 +};
 +std::mutex CountersMutex;
 +std::vector<Counters*> AllCounters; // never freed, so that a line can always be written
@@ -1224,18 +1883,51 @@ index 0000000..9c00962
 +    return gate.operation;
 +}
 +
-+/// A block whose first instruction was not converted only says so and leaves.
++/// A block whose first instruction was not converted only says so and leaves: its address goes to
++/// x17, the reason to x16, and then a jump goes to State::leave. Any block may begin with a number
++/// in x16, so only the whole row tells.
 +bool LeavesAtOnce(const uint32_t* host) {
-+    for (int i = 0; i < 5; ++i) {
-+        const uint32_t word = host[i];
-+        if ((word & 0xFFE0001F) == 0xD2800010) { // movz x16, #reason
-+            return (word >> 5 & 0xFFFF) != UnknownBlock;
-+        }
-+        if ((word & 0x1F800000) != 0x12800000 || (word & 31) != 17) { // movz, movn or movk to x17
-+            return false;
-+        }
++    constexpr uint32_t Load = 0xF9400000 | offsetof(State, leave) / 8 << 10 | 28 << 5 | 24;
++    constexpr uint32_t Jump = 0xD61F0000 | 24 << 5;
++    int i = 0;
++    while (i < 4 && (host[i] & 0x1F800000) == 0x12800000 && (host[i] & 31) == 17) {
++        ++i; // movz, movn or movk to x17
 +    }
-+    return false;
++    return i > 0 && (host[i] & 0xFFE0001F) == 0xD2800010 &&
++           (host[i] >> 5 & 0xFFFF) != UnknownBlock && host[i + 1] == Load && host[i + 2] == Jump;
++}
++
++/// Does what converted code left out where that can be done here. Goes on until the next address is
++/// something else.
++bool DoByHand(State& state, FEXCore::Core::CPUState& guest) {
++    using namespace FEXCore::X86State;
++    ByHand::Guest hand{.gregs = state.gregs,
++                       .rip = state.rip,
++                       .nzcv = state.nzcv,
++                       .parity = state.parity,
++                       .fs_base = state.fs_base,
++                       .gs_base = state.gs_base,
++                       .registers = guest.mm,
++                       .top = &guest.flags[X87FLAG_TOP_LOC],
++                       .codes = {&guest.flags[X87FLAG_C0_LOC], &guest.flags[X87FLAG_C1_LOC],
++                                 &guest.flags[X87FLAG_C2_LOC], &guest.flags[X87FLAG_C3_LOC]},
++                       .invalid = &guest.flags[X87FLAG_IE_LOC],
++                       .control = &guest.FCW,
++                       .in_use = &guest.AbridgedFTW};
++    uint64_t steps = 0;
++    // The program could have a branch into the middle of the row, which is a block of its own then.
++    // It makes no difference: these instructions are the same there.
++    while (ByHand::Step(hand)) {
++        ++steps;
++    }
++    if (steps == 0) {
++        return false;
++    }
++    state.rip = hand.rip;
++    state.nzcv = hand.nzcv;
++    state.parity = hand.parity;
++    Add(Here->counters->by_hand, steps);
++    return true;
 +}
 +
 +/// The rounding mode and "tiny numbers are zero" of an MXCSR in this processor's words. It has one
@@ -1617,7 +2309,7 @@ index 0000000..9c00962
 +bool Has(uint64_t rip) {
 +    const Image* image = ImageOf(rip);
 +    const uint32_t* host = image ? Find(*image, rip) : nullptr;
-+    return host && !LeavesAtOnce(host);
++    return host && (!LeavesAtOnce(host) || ByHand::Can(reinterpret_cast<const uint8_t*>(rip)));
 +}
 +
 +static void FromFrame(State& state, const FEXCore::Core::CPUState& guest) {
@@ -1674,33 +2366,34 @@ index 0000000..9c00962
 +        bool is_stop = false; // at an instruction that was not converted
 +        Image* image = ImageOf(guest.rip);
 +        const uint32_t* host = image ? Find(*image, guest.rip) : nullptr;
-+        if (host && !LeavesAtOnce(host)) {
++        if (host) {
 +            FromFrame(state, guest);
 +            state.rip = guest.rip;
-+            state.reason = UnknownBlock;
-+            const uint64_t began = Ticks();
 +            uint64_t lookups = 0;
-+            do {
-+                ++lookups;
-+                thread.cache[state.rip % JumpEntries] = {state.rip,
-+                                                         reinterpret_cast<uint64_t>(host)};
-+                catonix_enter_converted(&state, thread.cache, host);
-+                is_stop = state.reason != UnknownBlock;
-+                if (is_stop) {
-+                    break;
++            for (const uint64_t began = Ticks();;) {
++                if (LeavesAtOnce(host)) {
++                    is_stop = !DoByHand(state, guest);
++                } else {
++                    ++lookups;
++                    thread.cache[state.rip % JumpEntries] = {state.rip,
++                                                             reinterpret_cast<uint64_t>(host)};
++                    catonix_enter_converted(&state, thread.cache, host);
++                    is_stop = state.reason != UnknownBlock && !DoByHand(state, guest);
 +                }
 +                image = ImageOf(state.rip);
-+                host = image ? Find(*image, state.rip) : nullptr;
-+            } while (host && !LeavesAtOnce(host));
-+            Add(counters.ticks, Ticks() - began);
++                host = image && !is_stop ? Find(*image, state.rip) : nullptr;
++                if (!host) {
++                    Add(counters.ticks, Ticks() - began);
++                    break;
++                }
++            }
 +            Add(counters.lookups, lookups);
 +            ToFrame(guest, state);
-+            image = ImageOf(guest.rip);
 +        }
 +        if (image) {
 +            // The live translator does what is missing here, and comes back at the next block.
 +            const uint32_t offset = static_cast<uint32_t>(guest.rip - image->origin);
-+            if (host || is_stop) {
++            if (is_stop) {
 +                image->stopped.fetch_add(1, std::memory_order_relaxed);
 +                image->stops.Add(offset);
 +                note(from, Stop);
@@ -1718,6 +2411,8 @@ index 0000000..9c00962
 +            return;
 +        }
 +        Add(counters.calls, 1);
++        auto& of_call = counters.of_call[std::min<uint64_t>(operation, 4095)];
++        of_call.store(of_call.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 +        note(from, operation);
 +        guest.gregs[REG_R10] = guest.gregs[REG_RCX];
 +        guest.gregs[REG_RAX] = operation;
@@ -1856,12 +2551,54 @@ index 0000000..9c00962
 +    }
 +}
 +
-+std::string Describe() {
++/// An instruction by its opcode, without operands. For the log.
++static std::string OpcodeAt(uint64_t address) {
++    const auto* at = reinterpret_cast<const uint8_t*>(address);
++    char name[24];
++    while (*at == 0x66 || *at == 0xF0 || *at == 0xF2 || *at == 0xF3 || *at == 0x64) {
++        ++at;
++    }
++    at += (*at & 0xF0) == 0x40;
++    if (*at == 0xC4) {
++        std::snprintf(name, sizeof(name), "vex%u:%02X", at[1] & 31, at[3]);
++    } else if (*at == 0xC5) {
++        std::snprintf(name, sizeof(name), "vex1:%02X", at[2]);
++    } else if (*at == 0x0F) {
++        std::snprintf(name, sizeof(name), "0F%02X/%u", at[1], at[2] >> 3 & 7);
++    } else {
++        std::snprintf(name, sizeof(name), "%02X/%u", at[0], at[1] >> 3 & 7);
++    }
++    return name;
++}
++
++/// The places that were met most often.
++static std::string MostOften(const Notes& notes, const std::function<std::string(uint32_t)>& name) {
++    std::array<std::pair<uint32_t, uint32_t>, 4> most{};
++    for (const auto& place : notes.places) {
++        const uint32_t offset = place.offset.load(std::memory_order_relaxed);
++        const uint32_t times = place.times.load(std::memory_order_relaxed);
++        if (offset != 0 && times > most.back().first) {
++            most.back() = {times, offset - 1};
++            std::sort(most.begin(), most.end(), std::greater<>{});
++        }
++    }
++    std::string line;
++    for (const auto& [times, offset] : most) {
++        if (times != 0) {
++            line += (line.empty() ? "" : ",") + name(offset) + "*" + std::to_string(times);
++        }
++    }
++    return line;
++}
++
++std::string Describe(const std::function<std::string(uint64_t)>& name_of_call) {
 +    const uint32_t count = NumImages.load(std::memory_order_acquire);
 +    if (count == 0) {
 +        return {};
 +    }
-+    uint64_t entries = 0, lookups = 0, elsewhere = 0, calls = 0, ticks = 0;
++    uint64_t entries = 0, lookups = 0, elsewhere = 0, calls = 0, by_hand = 0, ticks = 0;
++    static std::array<uint32_t, 4096> before{};
++    std::array<uint32_t, 4096> of_call{};
 +    size_t threads;
 +    {
 +        std::scoped_lock lock{CountersMutex};
@@ -1871,6 +2608,10 @@ index 0000000..9c00962
 +            lookups += c->lookups.load(std::memory_order_relaxed);
 +            elsewhere += c->elsewhere.load(std::memory_order_relaxed);
 +            calls += c->calls.load(std::memory_order_relaxed);
++            by_hand += c->by_hand.load(std::memory_order_relaxed);
++            for (size_t i = 0; i < of_call.size(); ++i) {
++                of_call[i] += c->of_call[i].load(std::memory_order_relaxed);
++            }
 +            ticks += c->ticks.load(std::memory_order_relaxed);
 +        }
 +    }
@@ -1880,7 +2621,7 @@ index 0000000..9c00962
 +    std::string line = "ran_ms=" + number(ticks * 1000 / std::max<uint64_t>(frequency, 1)) +
 +                       " threads=" + number(threads) + " entries=" + number(entries) +
 +                       " lookups=" + number(lookups) + " system_calls=" + number(calls) +
-+                       " left_for_others=" + number(elsewhere) +
++                       " by_hand=" + number(by_hand) + " left_for_others=" + number(elsewhere) +
 +                       " unaligned_places=" + number(UnalignedPlaces.load()) +
 +                       " unaligned_atomics=" + number(UnalignedInAtomics.load()) + " |";
 +    for (uint32_t i = 0; i < count; ++i) {
@@ -1891,8 +2632,34 @@ index 0000000..9c00962
 +            line += " " + image.name + " missing=" + number(gaps) + "/" +
 +                    number(image.missing.used.load()) + " stops=" + number(stopped) + "/" +
 +                    number(image.stops.used.load());
++            const auto here = [](uint32_t offset) {
++                char text[16];
++                std::snprintf(text, sizeof(text), "+%x", offset);
++                return std::string{text};
++            };
++            const auto opcode = [&image](uint32_t offset) {
++                return OpcodeAt(image.origin + offset);
++            };
++            line += " (missing " + MostOften(image.missing, here) + " stops " +
++                    MostOften(image.stops, opcode) + ")";
 +        }
 +    }
++    line += " | calls since the last line:";
++    for (int rank = 0; rank < 14; ++rank) {
++        size_t most = 0;
++        for (size_t i = 0; i < of_call.size(); ++i) {
++            if (of_call[i] - before[i] > of_call[most] - before[most]) {
++                most = i;
++            }
++        }
++        const uint32_t times = of_call[most] - before[most];
++        if (times == 0) {
++            break;
++        }
++        line += " " + name_of_call(most) + "=" + number(times);
++        before[most] = of_call[most];
++    }
++    before = of_call;
 +    return line;
 +}
 +
@@ -1901,10 +2668,10 @@ index 0000000..9c00962
 +#endif
 diff --git a/src/core/fex/converted_code.h b/src/core/fex/converted_code.h
 new file mode 100644
-index 0000000..4850228
+index 0000000..4ffd0b8
 --- /dev/null
 +++ b/src/core/fex/converted_code.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,64 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1964,8 +2731,9 @@ index 0000000..4850228
 +/// Says how the last stays of this thread in converted code went, oldest first. For a crash.
 +void SaySteps(void (*say)(const char* line));
 +
-+/// One line for the log, or an empty string while it is not in use.
-+std::string Describe();
++/// One line for the log, or an empty string while it is not in use. The function says what the
++/// system function with a number is called.
++std::string Describe(const std::function<std::string(uint64_t)>& name_of_call);
 +
 +} // namespace Core::Fex::Converted
 diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
@@ -2396,7 +3164,7 @@ index e9157d4..63232ad 100644
      std::filesystem::path host_path = mount->host_path;
  
 diff --git a/src/core/guest_cpu/fex_hle_bridge.cpp b/src/core/guest_cpu/fex_hle_bridge.cpp
-index 9362cb7..f07d502 100644
+index 9362cb7..64fbbe7 100644
 --- a/src/core/guest_cpu/fex_hle_bridge.cpp
 +++ b/src/core/guest_cpu/fex_hle_bridge.cpp
 @@ -2,6 +2,7 @@
@@ -2418,7 +3186,21 @@ index 9362cb7..f07d502 100644
  HleGuestBridge::HleGuestBridge(HleCallRegistry& registry_, RangeValidator validator_,
                                 void* validator_context_, FailureReporter reporter_,
                                 void* reporter_context_, ExecutableRangeQuery executable_query_,
-@@ -92,6 +97,7 @@ Fex::EngineResult<bool> HleGuestBridge::Invoke(HleCallFrame& frame) {
+@@ -64,7 +69,12 @@ HleGuestBridge::HleGuestBridge(HleCallRegistry& registry_, RangeValidator valida
+       executable_query{executable_query_}, executable_query_context{executable_query_context_} {}
+ 
+ Fex::EngineResult<bool> HleGuestBridge::Invoke(HleCallFrame& frame) {
+-    const auto adapter = registry.Find(frame.operation);
++    std::shared_ptr<HleCallAdapter> beyond;
++    const HleCallAdapter* adapter = registry.Get(frame.operation);
++    if (adapter == nullptr) {
++        beyond = registry.Find(frame.operation);
++        adapter = beyond.get();
++    }
+     if (adapter == nullptr) {
+         const HleCallFailure failure{ENOSYS, "unregistered HLE operation"};
+         Report(failure);
+@@ -92,6 +102,7 @@ Fex::EngineResult<bool> HleGuestBridge::Invoke(HleCallFrame& frame) {
      frame.revoke_host_range = RevokeHostRange;
      frame.host_range_context = this;
      const ActiveHleCallScope active_frame{frame};
@@ -2480,11 +3262,33 @@ index a6a8d24..afb87ed 100644
  } // namespace Core::GuestCpu
  
  #endif
+diff --git a/src/core/guest_cpu/hle_call_adapter.cpp b/src/core/guest_cpu/hle_call_adapter.cpp
+index 16afa6a..b067726 100644
+--- a/src/core/guest_cpu/hle_call_adapter.cpp
++++ b/src/core/guest_cpu/hle_call_adapter.cpp
+@@ -19,6 +19,9 @@ std::shared_ptr<HleCallAdapter> HleCallRegistry::Register(std::shared_ptr<HleCal
+     }
+     adapter->AssignOperation(next_operation++, name);
+     adapters.emplace_back(adapter);
++    if (const auto index = adapter->Operation() - 1; index < quick.size()) {
++        quick[index].store(adapter.get(), std::memory_order_release);
++    }
+     return adapter;
+ }
+ 
 diff --git a/src/core/guest_cpu/hle_call_adapter.h b/src/core/guest_cpu/hle_call_adapter.h
-index 0706aca..9b33135 100644
+index 0706aca..36ea4d0 100644
 --- a/src/core/guest_cpu/hle_call_adapter.h
 +++ b/src/core/guest_cpu/hle_call_adapter.h
-@@ -33,6 +33,12 @@ struct HleCallFrame final {
+@@ -5,6 +5,7 @@
+ #include "guest_cpu.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <cerrno>
+ #include <cstddef>
+ #include <cstdint>
+@@ -33,6 +34,12 @@ struct HleCallFrame final {
      std::array<u64, 16> gpr{};
      std::array<std::array<u64, 2>, 16> xmm{};
      std::uintptr_t rsp{};
@@ -2497,7 +3301,7 @@ index 0706aca..9b33135 100644
      bool (*validate_range)(void* context, std::uintptr_t address, std::size_t size,
                             bool writable){};
      void* validate_context{};
-@@ -45,6 +51,9 @@ struct HleCallFrame final {
+@@ -45,6 +52,9 @@ struct HleCallFrame final {
  [[nodiscard]] bool PublishHostRange(const void* pointer, std::size_t size, bool writable);
  [[nodiscard]] bool RevokeHostRange(const void* pointer);
  
@@ -2507,7 +3311,66 @@ index 0706aca..9b33135 100644
  struct HleCallFailure final {
      int error{};
      std::string_view name;
-@@ -314,4 +323,9 @@ inline std::shared_ptr<HleCallAdapter> MakeUnsupportedHleCallAdapter() {
+@@ -78,7 +88,14 @@ public:
+                                              std::string_view name);
+     [[nodiscard]] std::shared_ptr<HleCallAdapter> Find(u64 operation) const;
+ 
++    /// The same for every call of the game: without a lock, as they are never taken out again.
++    [[nodiscard]] const HleCallAdapter* Get(u64 operation) const noexcept {
++        return operation - 1 < quick.size() ? quick[operation - 1].load(std::memory_order_acquire)
++                                            : nullptr;
++    }
++
+ private:
++    std::array<std::atomic<const HleCallAdapter*>, 1U << 16> quick{};
+     mutable std::shared_mutex registry_mutex;
+     u64 next_operation{1};
+     std::vector<std::shared_ptr<HleCallAdapter>> adapters;
+@@ -144,10 +161,9 @@ struct CallCursor final {
+ 
+ private:
+     std::optional<u64> NextStackSlot() {
+-        if (frame.rsp == 0 || frame.rsp > std::numeric_limits<std::uintptr_t>::max() - stack_offset ||
+-            frame.validate_range == nullptr ||
+-            !frame.validate_range(frame.validate_context, frame.rsp + stack_offset, sizeof(u64),
+-                                  false)) {
++        // The guest wrote its return address right there a moment ago.
++        if (frame.rsp < 4096 ||
++            frame.rsp > std::numeric_limits<std::uintptr_t>::max() - stack_offset) {
+             return std::nullopt;
+         }
+         u64 value{};
+@@ -203,24 +219,11 @@ std::optional<T> DecodeArgument(CallCursor& cursor) {
+         const auto value = cursor.NextInteger();
+         if (!value) return std::nullopt;
+         if (*value != 0) {
+-            using PointedTo = std::remove_cv_t<std::remove_pointer_t<T>>;
+-            constexpr std::size_t minimum_size = [] {
+-                if constexpr (std::is_void_v<PointedTo> || !requires { sizeof(PointedTo); }) {
+-                    return std::size_t{1};
+-                } else {
+-                    return sizeof(PointedTo);
+-                }
+-            }();
+-            // Guest VMM only. HLE opaque handles (host new) live outside VMM;
+-            // publish via PublishHostRange when possible. If still unmapped, allow
+-            // non-null host-side addresses so FEX matches native x86 handle semantics.
+-            if (cursor.frame.validate_range == nullptr ||
+-                !cursor.frame.validate_range(cursor.frame.validate_context,
+-                                             static_cast<std::uintptr_t>(*value), minimum_size,
+-                                             !std::is_const_v<std::remove_pointer_t<T>>)) {
+-                if (*value < 4096) {
+-                    return std::nullopt;
+-                }
++            // Anything above the first page is let through, mapped or not: handles of ours live
++            // outside the guest's memory. So there is nothing to look up, which used to take two
++            // locks for every pointer of every call.
++            if (*value < 4096) {
++                return std::nullopt;
+             }
+         }
+         return reinterpret_cast<T>(static_cast<std::uintptr_t>(*value));
+@@ -314,4 +317,9 @@ inline std::shared_ptr<HleCallAdapter> MakeUnsupportedHleCallAdapter() {
      return std::make_shared<detail::UnsupportedHleCallAdapter>();
  }
  
@@ -4117,10 +4980,10 @@ index 0000000..9ab2d68
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..5b648b0
+index 0000000..64484a9
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,410 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -4148,8 +5011,11 @@ index 0000000..5b648b0
 +
 +#include "common/io_file.h"
 +#include "common/logging/log.h"
++#include "common/singleton.h"
 +#include "common/types.h"
 +#include "core/fex/converted_code.h"
++#include "core/guest_cpu/hle_call_adapter.h"
++#include "core/linker.h"
 +#include "platform/catonix/catonix_android.h"
 +#include "platform/catonix/memory_watch.h"
 +#include "platform/catonix/speed_watch.h"
@@ -4355,6 +5221,13 @@ index 0000000..5b648b0
 +
 +namespace {
 +
++std::string NameOfCall(u64 number) {
++    const auto call =
++        Common::Singleton<Core::Linker>::Instance()->GetHLESymbols().GetHleCallRegistry().Find(
++            number);
++    return call ? std::string{call->Name()} : std::to_string(number);
++}
++
 +using Clock = std::chrono::steady_clock;
 +
 +/// Times of the last pictures of the game. Only the presenting thread touches it.
@@ -4469,7 +5342,7 @@ index 0000000..5b648b0
 +             FreePhoneMemoryMb(), gpu.textures >> 20, gpu.kept_textures >> 20, gpu.buffers >> 20,
 +             TakeSceneSize());
 +    LOG_INFO(Render_Vulkan, "CATONIX_SPEED {}", DescribeSpeed(seconds, frames));
-+    if (const auto converted = Core::Fex::Converted::Describe(); !converted.empty()) {
++    if (const auto converted = Core::Fex::Converted::Describe(NameOfCall); !converted.empty()) {
 +        LOG_INFO(Render_Vulkan, "CATONIX_CONVERTED {}", converted);
 +        Core::Fex::Converted::SaveNotes();
 +    }
@@ -8531,10 +9404,10 @@ index 6a4bcbd..df459aa 100644
  #endif
 diff --git a/src/video_core/renderer_vulkan/depth_check.cpp b/src/video_core/renderer_vulkan/depth_check.cpp
 new file mode 100644
-index 0000000..633c9cf
+index 0000000..612df4e
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/depth_check.cpp
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,409 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -8881,7 +9754,6 @@ index 0000000..633c9cf
 +            device.destroyShaderModule(fragment);
 +        }
 +    };
-+    // Dropped at the end is what works on every driver known so far, so nothing earlier is chosen.
 +    auto chosen = DropForm::AtEnd;
 +    std::string text;
 +    auto [layout_result, layout] = device.createPipelineLayoutUnique({});
@@ -8898,7 +9770,10 @@ index 0000000..633c9cf
 +        const auto found = Try(instance, scheduler, *pipelines[0], *pipelines[form + 1]);
 +        text += fmt::format(" {}:kept {} dropped {} of {}", form, found.kept, found.dropped,
 +                            Found::Half);
-+        if (form >= u32(DropForm::AtEnd) && found.IsRight() && !is_found) {
++        // A match showed the sky over the cut-out clothes although AtEnd was right here. With a
++        // depth of the shader's own the driver has nothing left to decide, so that goes first.
++        if (form >= u32(DropForm::AtEnd) && found.IsRight() &&
++            (!is_found || DropForm(form) == DropForm::OwnDepth)) {
 +            is_found = true;
 +            chosen = DropForm(form);
 +        }
@@ -9216,10 +10091,10 @@ index 0000000..70dc2d5
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/frame_record.cpp b/src/video_core/renderer_vulkan/frame_record.cpp
 new file mode 100644
-index 0000000..8d304ef
+index 0000000..6dfa5a8
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/frame_record.cpp
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,562 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -9230,6 +10105,7 @@ index 0000000..8d304ef
 +#include <filesystem>
 +#include <fstream>
 +#include <string>
++#include <utility>
 +#include <vector>
 +
 +#include <fmt/format.h>
@@ -9253,7 +10129,10 @@ index 0000000..8d304ef
 +constexpr u32 MaxPasses = 160;
 +constexpr u32 MaxImagesPerPass = 16;
 +constexpr u32 SampleBytes = 16;
-+constexpr u32 MaxSamples = 4096;
++constexpr u32 MaxSamples = 65536;
++/// The scene's depth and picture are looked at in this many places, to see which pass changes them.
++constexpr u32 GridWidth = 48, GridHeight = 27, GridPoints = GridWidth * GridHeight;
++constexpr u32 MaxGrids = 40;
 +constexpr auto TimeBetweenRecords = std::chrono::seconds{12};
 +
 +float SmallFloat(u32 bits, u32 mantissa_bits) {
@@ -9327,6 +10206,8 @@ index 0000000..8d304ef
 +    bool written{}; // by this pass
 +    u32 first_sample{};
 +    u32 num_samples{};
++    bool has_grid{};
++    u32 first_of_grid{};
 +};
 +
 +struct Pass {
@@ -9379,6 +10260,7 @@ index 0000000..8d304ef
 +
 +    VideoCore::Buffer samples;
 +    u32 used_samples{};
++    u32 used_grids{};
 +    std::vector<Pass> passes;
 +    Pass current;
 +};
@@ -9559,6 +10441,7 @@ index 0000000..8d304ef
 +                if (image.written && texture_cache.Holds(image.id, image.uid)) {
 +                    Peek(image.id, image.base_layer, image.level, image.first_sample,
 +                         image.num_samples);
++                    LookAll(image.id, image.first_of_grid, image.has_grid);
 +                }
 +            }
 +        }
@@ -9619,6 +10502,108 @@ index 0000000..8d304ef
 +        image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, frame->samples.Handle(), copies);
 +}
 +
++void FrameRecord::LookAll(VideoCore::ImageId image_id, u32& first_sample, bool& is_done) {
++    auto& image = texture_cache.GetImage(image_id);
++    const auto format = image.info.pixel_format;
++    const u32 w = image.HostSize().width, h = image.HostSize().height;
++    if ((format != vk::Format::eD32SfloatS8Uint && format != vk::Format::eD32Sfloat &&
++         format != vk::Format::eB10G11R11UfloatPack32) ||
++        image.info.size.width < 1280 || image.info.size.width >= 1920 ||
++        image.backing->num_samples != 1 || frame->used_grids == MaxGrids ||
++        frame->used_samples + GridPoints > MaxSamples) {
++        return;
++    }
++    is_done = true;
++    first_sample = frame->used_samples;
++    frame->used_samples += GridPoints;
++    ++frame->used_grids;
++    std::vector<vk::BufferImageCopy> copies;
++    copies.reserve(GridPoints);
++    for (u32 i = 0; i < GridPoints; ++i) {
++        copies.push_back({
++            .bufferOffset = u64{first_sample + i} * SampleBytes,
++            .imageSubresource{
++                .aspectMask = image.info.props.is_depth ? vk::ImageAspectFlagBits::eDepth
++                                                        : vk::ImageAspectFlagBits::eColor,
++                .layerCount = 1,
++            },
++            .imageOffset = {s32((i % GridWidth * 2 + 1) * w / (GridWidth * 2)),
++                            s32((i / GridWidth * 2 + 1) * h / (GridHeight * 2)), 0},
++            .imageExtent = {1, 1, 1},
++        });
++    }
++    scheduler.EndRendering();
++    image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {});
++    scheduler.CommandBuffer().copyImageToBuffer(
++        image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, frame->samples.Handle(), copies);
++}
++
++/// Follows the scene's depth through the frame. A place is cut-out when the surfaces brought its
++/// depth nearer than the solid shapes before them had. Says for each pass how many places it moved,
++/// and how many of the cut-out ones got another colour.
++template <typename Passes>
++static void LogDepthMap(u32 number, const Passes& passes, const u8* samples) {
++    std::array<float, GridPoints> depth{};
++    std::array<u32, GridPoints> colour{};
++    std::array<bool, GridPoints> cut_out{};
++    VAddr depth_at{}, colour_at{};
++    u32 index = 0;
++    for (const auto& pass : passes) {
++        const u32 pass_index = index++;
++        for (const auto* list : {&pass.targets, &pass.images}) {
++            for (const auto& image : *list) {
++                if (!image.has_grid) {
++                    continue;
++                }
++                const auto read = [&](u32 i, auto& to) {
++                    std::memcpy(&to, samples + (image.first_of_grid + i) * SampleBytes, 4);
++                };
++                u32 nearer = 0, farther = 0, moved_cut_out = 0, all_cut_out = 0;
++                if (image.format == vk::Format::eB10G11R11UfloatPack32) {
++                    const bool is_same = std::exchange(colour_at, image.address) == image.address;
++                    u32 moved = 0;
++                    for (u32 i = 0; i < GridPoints; ++i) {
++                        u32 now;
++                        read(i, now);
++                        const bool has_moved = now != std::exchange(colour[i], now);
++                        moved += has_moved;
++                        moved_cut_out += has_moved && cut_out[i];
++                        all_cut_out += cut_out[i];
++                    }
++                    if (is_same) {
++                        LOG_WARNING(Render_Vulkan,
++                                    "CATONIX_DEPTH_MAP {}.{} picture {:x}: {} of {} places got "
++                                    "another colour, {} of {} cut-out ones",
++                                    number, pass_index, image.address, moved, GridPoints,
++                                    moved_cut_out, all_cut_out);
++                    }
++                    continue;
++                }
++                const bool is_first = std::exchange(depth_at, image.address) != image.address;
++                const bool fills_surfaces = pass.targets.size() >= 5;
++                for (u32 i = 0; i < GridPoints; ++i) {
++                    float now;
++                    read(i, now);
++                    const float before = std::exchange(depth[i], now);
++                    // The scene has the far end at zero.
++                    nearer += now > before;
++                    farther += now < before;
++                    moved_cut_out += now != before && cut_out[i];
++                    if (fills_surfaces) {
++                        cut_out[i] = !is_first && now > before;
++                    }
++                    all_cut_out += cut_out[i];
++                }
++                LOG_WARNING(Render_Vulkan,
++                            "CATONIX_DEPTH_MAP {}.{} depth {:x}{}: {} places nearer, {} farther, "
++                            "{} cut-out, {} of those moved",
++                            number, pass_index, image.address, is_first ? " first" : "", nearer,
++                            farther, all_cut_out, moved_cut_out);
++            }
++        }
++    }
++}
++
 +void FrameRecord::EndFrame() {
 +    if (frame) {
 +        if (pass_open) {
@@ -9658,6 +10643,7 @@ index 0000000..8d304ef
 +                            pass.layer_from_instance ? " layer=instance" : "", pass.pipeline,
 +                            pass.primitive, pass.stages, line);
 +            }
++            LogDepthMap(number, done->passes, samples);
 +            std::error_code ec;
 +            std::filesystem::remove(MarkerPath(), ec);
 +        });
@@ -9673,10 +10659,10 @@ index 0000000..8d304ef
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/frame_record.h b/src/video_core/renderer_vulkan/frame_record.h
 new file mode 100644
-index 0000000..b129a0b
+index 0000000..22de88d
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/frame_record.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -9701,9 +10687,9 @@ index 0000000..b129a0b
 +class Scheduler;
 +
 +/// Writes down how a 3D frame came together: which passes ran in which order, what they drew into,
-+/// what they read, and the values of a few single pixels of every target after its pass. When a part
-+/// of the picture is missing, the log then shows the pass that lost it. Only a handful of frames are
-+/// recorded, and no picture is kept.
++/// what they read, and the values of a few single pixels of every target after its pass. When a
++/// part of the picture is missing, the log then shows the pass that lost it. Only a handful of
++/// frames are recorded, and no picture is kept.
 +class FrameRecord {
 +public:
 +    using Binding = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
@@ -9728,7 +10714,9 @@ index 0000000..b129a0b
 +    struct Frame;
 +
 +    void ClosePass();
-+    void Peek(VideoCore::ImageId image_id, u32 base_layer, u32 level, u32& first_sample, u32& num_samples);
++    void Peek(VideoCore::ImageId image_id, u32 base_layer, u32 level, u32& first_sample,
++              u32& num_samples);
++    void LookAll(VideoCore::ImageId image_id, u32& first_sample, bool& is_done);
 +
 +    const Instance& instance;
 +    Scheduler& scheduler;

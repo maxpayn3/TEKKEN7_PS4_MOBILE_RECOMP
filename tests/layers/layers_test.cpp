@@ -135,7 +135,7 @@ int main(int, char** argv) {
     scheduler.Begin();
     const bool works = Vulkan::DrawsIntoAllLayers(instance, scheduler);
     Vulkan::ChooseDropForm(instance, scheduler);
-    const bool drops = Platform::Catonix::DropFormSwitch() == Platform::Catonix::DropForm::AtEnd;
+    const bool drops = Platform::Catonix::DropFormSwitch() == Platform::Catonix::DropForm::OwnDepth;
 
     // The pipeline file: made, read back, and a broken one left alone.
     const std::filesystem::path file = std::filesystem::path{argv[1]} / "pipelines.bin";
