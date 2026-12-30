@@ -122,7 +122,7 @@ if grep -q "^functions .* whole" out/native.txt && grep -q 'text="Close"' out/ui
 adb shell input keyevent BACK; sleep 2
 
 echo "== crash report, with the converted code"
-fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; dump; tap_like "Play with the converted code"; sleep 1
+fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; dump; tap_like "Play with the converted code.*"; sleep 1
 play; sleep 30
 adb pull $D/files/run out/run-converted > /dev/null; adb pull $D/files/core/shadPS4/log out/log-converted > /dev/null
 grep -ah "CATONIX_CONVERTED" -r out/run-converted out/log-converted | sort -u | head -5 | cut -c1-300

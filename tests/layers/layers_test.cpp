@@ -13,6 +13,8 @@
 #include <fmt/format.h>
 #include <unistd.h>
 
+#include "platform/catonix/drop_form.h"
+#include "video_core/renderer_vulkan/depth_check.h"
 #include "video_core/renderer_vulkan/layer_check.h"
 #include "video_core/renderer_vulkan/pass_clock.h"
 #include "video_core/renderer_vulkan/pipeline_store.h"
@@ -115,7 +117,7 @@ int main(int, char** argv) {
     std::printf("driver: %s\n", instance.physical.getProperties().deviceName.data());
     const float priority = 1.0f;
     const vk::DeviceQueueCreateInfo queue{.queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority};
-    vk::PhysicalDeviceVulkan13Features v13{.synchronization2 = true, .dynamicRendering = true};
+    vk::PhysicalDeviceVulkan13Features v13{.shaderDemoteToHelperInvocation = true, .synchronization2 = true, .dynamicRendering = true};
     vk::PhysicalDeviceVulkan12Features v12{.pNext = &v13, .shaderOutputLayer = true};
     const vk::PhysicalDeviceFeatures2 features{.pNext = &v12, .features = {.independentBlend = true, .geometryShader = true}};
     instance.device = instance.physical.createDevice({.pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue}).value;
@@ -132,6 +134,8 @@ int main(int, char** argv) {
     scheduler.cmdbuf = instance.device.allocateCommandBuffers({.commandPool = pool, .commandBufferCount = 1}).value.at(0);
     scheduler.Begin();
     const bool works = Vulkan::DrawsIntoAllLayers(instance, scheduler);
+    Vulkan::ChooseDropForm(instance, scheduler);
+    const bool drops = Platform::Catonix::DropFormSwitch() == Platform::Catonix::DropForm::AtEnd;
 
     // The pipeline file: made, read back, and a broken one left alone.
     const std::filesystem::path file = std::filesystem::path{argv[1]} / "pipelines.bin";
@@ -155,8 +159,8 @@ int main(int, char** argv) {
         keeps &= std::filesystem::exists(file); // cut short, so not used and not removed either
     }
     const bool times = TimesPasses(instance, pool, scheduler.queue);
-    const bool ok = works && keeps && times && validation_errors == 0;
-    std::printf("%s: layers %s, pipeline file %s, pass clock %s, %d validation errors\n", ok ? "PASS" : "FAIL", works ? "right" : "wrong",
+    const bool ok = works && drops && keeps && times && validation_errors == 0;
+    std::printf("%s: layers %s, dropped pixels %s, pipeline file %s, pass clock %s, %d validation errors\n", ok ? "PASS" : "FAIL", works ? "right" : "wrong", drops ? "right" : "wrong",
                 keeps ? "right" : "wrong", times ? "right" : "wrong", validation_errors);
     return ok ? 0 : 1;
 }
