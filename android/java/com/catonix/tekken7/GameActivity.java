@@ -89,6 +89,7 @@ public final class GameActivity extends SDLActivity {
         env("BACHATA_CRASH_REGISTERS", "1");
         env("CATONIX_CAREFUL_DRAWING", prefs.carefulDrawing() ? "1" : "0");
         env("CATONIX_SAVE_TRAFFIC", prefs.saveTraffic() ? "1" : "0");
+        env("CATONIX_QUICK_DEPTH", prefs.quickDepth() ? "1" : "0");
         env("CATONIX_FRAME_SKIP", prefs.frameSkip() ? "1" : "0");
         env("CATONIX_SCENE_LINES", prefs.sceneLines());
         env("CATONIX_GAME_SETTINGS", Prefs.settingsDir(this).getPath());

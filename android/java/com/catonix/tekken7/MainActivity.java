@@ -117,6 +117,7 @@ public final class MainActivity extends Activity {
         fill(size, java.util.Arrays.asList(Prefs.SIZES), prefs.size(), prefs::size);
         graphics.addView(size);
         graphics.addView(toggle("Fewer drawing breaks (same picture, faster)", prefs.saveTraffic(), prefs::saveTraffic));
+        graphics.addView(toggle("Skip hidden pixels sooner (new, to be tested)", prefs.quickDepth(), prefs::quickDepth));
         graphics.addView(toggle("Frame skip (draws every second frame, so the match runs faster)",
                 prefs.frameSkip(), prefs::frameSkip));
 
@@ -368,8 +369,57 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** Hands the logs to an app that the player picks. This app itself has no internet access. */
+    /** Says what a report holds, and sends it only when the player presses Send. */
     private void sendReport() {
+        new AlertDialog.Builder(this)
+                .setTitle("Send a report to CATONIX?")
+                .setMessage(REPORT_HOLDS + " It is deleted after 30 days.")
+                .setPositiveButton("Send", (d, w) -> upload())
+                .setNeutralButton("Share it myself", (d, w) -> shareReport())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static final String REPORT_HOLDS = "It holds the log of this run and where it stopped, your phone's model "
+            + "and graphics driver, the app's version and your settings. It holds no game files, no name and no "
+            + "personal files.";
+
+    private void upload() {
+        toast("Sending the report");
+        String crash = LogExport.clean(this, ReportUpload.crash(lastStatus()));
+        new Thread(() -> {
+            String id = null, problem = null;
+            try {
+                java.util.Map<String, String> facts = new java.util.LinkedHashMap<>();
+                facts.put("X-App", LogExport.version(this));
+                facts.put("X-Phone", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
+                facts.put("X-Chip", android.os.Build.SOC_MANUFACTURER + " " + android.os.Build.SOC_MODEL);
+                facts.put("X-Crash", crash);
+                id = ReportUpload.send(ReportUpload.ADDRESS, LogExport.bytes(this), facts);
+            } catch (IOException | RuntimeException e) {
+                android.util.Log.w("CATONIX", "report not sent", e);
+                problem = e instanceof java.net.UnknownHostException || e instanceof java.net.ConnectException
+                        ? "no connection to the server" : String.valueOf(e.getMessage());
+            }
+            String number = id, why = problem;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                if (number != null) {
+                    new AlertDialog.Builder(this).setTitle("Report sent")
+                            .setMessage("Thank you. Its number is " + number + ".")
+                            .setPositiveButton("Close", null).show();
+                } else {
+                    new AlertDialog.Builder(this).setTitle("The report was not sent")
+                            .setMessage("The reason: " + why + ". You can share the file yourself instead.")
+                            .setPositiveButton("Share it myself", (d, w) -> shareReport())
+                            .setNegativeButton("Close", null).show();
+                }
+            });
+        }, "report").start();
+    }
+
+    /** Hands the logs to an app that the player picks. */
+    private void shareReport() {
         try {
             LogExport.Saved saved = LogExport.toDownloads(this);
             Intent send = new Intent(Intent.ACTION_SEND).setType("application/zip")
@@ -384,7 +434,7 @@ public final class MainActivity extends Activity {
 
     private boolean isAsking;
 
-    /** Asks once after a crash. Nothing leaves the phone unless the player picks where it goes. */
+    /** Asks once after a crash. Nothing leaves the phone unless the player presses Send. */
     private void offerReport() {
         File f = Prefs.statusFile(this);
         String status = lastStatus();
@@ -396,9 +446,8 @@ public final class MainActivity extends Activity {
         isAsking = true;
         new AlertDialog.Builder(this)
                 .setTitle("The game crashed")
-                .setMessage("Do you want to send a report? It holds the log of this run, your phone's model, the app's "
-                        + "version and your settings. It holds no game files and no personal files.")
-                .setPositiveButton("Send a report", (d, w) -> sendReport())
+                .setMessage("Do you want to send a report to CATONIX? " + REPORT_HOLDS + " It is deleted after 30 days.")
+                .setPositiveButton("Send a report", (d, w) -> upload())
                 .setNegativeButton("Not now", null)
                 .setOnDismissListener(d -> {
                     isAsking = false;

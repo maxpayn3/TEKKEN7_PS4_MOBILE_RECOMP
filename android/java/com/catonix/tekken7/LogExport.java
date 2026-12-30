@@ -28,7 +28,7 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * Puts the text logs of this app into one zip in Download. It holds no game file and no list of the
- * phone's storage: the game folder's path is cut out of every line. Nothing is uploaded.
+ * phone's storage: the game folder's path is cut out of every line. This class uploads nothing.
  */
 final class LogExport {
     private static final int MAX_TEXT = 24 << 20;
@@ -56,8 +56,31 @@ final class LogExport {
         v.put(MediaStore.Downloads.IS_PENDING, 1);
         Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
         if (uri == null) throw new IOException("Download is not available");
-        try (OutputStream out = resolver.openOutputStream(uri);
-             ZipOutputStream zip = new ZipOutputStream(out)) {
+        try (OutputStream out = resolver.openOutputStream(uri)) {
+            write(c, out);
+        } catch (IOException | RuntimeException e) {
+            resolver.delete(uri, null, null);
+            throw e instanceof IOException ? (IOException) e : new IOException(e);
+        }
+        v.clear();
+        v.put(MediaStore.Downloads.IS_PENDING, 0);
+        resolver.update(uri, v, null, null);
+        return new Saved(name, uri);
+    }
+
+    /** A text as it may leave the phone: without the game folder's name or any storage path. */
+    static String clean(Context c, String text) {
+        return new Scrubber(gameNames(new Prefs(c))).clean(text);
+    }
+
+    static byte[] bytes(Context c) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        write(c, out);
+        return out.toByteArray();
+    }
+
+    private static void write(Context c, OutputStream to) throws IOException {
+        try (ZipOutputStream zip = new ZipOutputStream(to)) {
             Scrubber scrub = new Scrubber(gameNames(new Prefs(c)));
             add(zip, "device.txt", device(c));
             add(zip, "how_it_ended.txt", exits(c));
@@ -68,14 +91,7 @@ final class LogExport {
             File[] logs = new File(Prefs.coreDir(c), "log").listFiles(File::isFile);
             if (logs != null) for (File f : logs) addFile(zip, scrub, "core/" + f.getName(), f);
             add(zip, "logcat.txt", scrub.clean(logcat()));
-        } catch (IOException | RuntimeException e) {
-            resolver.delete(uri, null, null);
-            throw e instanceof IOException ? (IOException) e : new IOException(e);
         }
-        v.clear();
-        v.put(MediaStore.Downloads.IS_PENDING, 0);
-        resolver.update(uri, v, null, null);
-        return new Saved(name, uri);
     }
 
     /** Removes the game folder's own path and any other shared-storage path from a text. */
@@ -142,7 +158,7 @@ final class LogExport {
                 + "\n3d picture: " + p.pictureNote()
                 + "\ngame folder: " + (p.sourceNote().isEmpty() ? "not picked" : p.sourceNote())
                 + "\nfast cpu: " + p.fastCpu() + "\nconverted code: " + p.convertedCode()
-                + "\nfewer breaks: " + p.saveTraffic() + "\nframe skip: " + p.frameSkip()
+                + "\nfewer breaks: " + p.saveTraffic() + "\nquick depth: " + p.quickDepth() + "\nframe skip: " + p.frameSkip()
                 + "\ncareful drawing: " + p.carefulDrawing()
                 + "\ntouch buttons: " + (p.touch() ? p.padLayout().isEmpty() ? "standard" : "arranged" : "off") + "\n";
     }

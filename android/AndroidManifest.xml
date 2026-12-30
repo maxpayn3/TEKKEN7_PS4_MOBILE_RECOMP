@@ -10,8 +10,10 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
 
-    <!-- The PS4 core opens the player's game folder by path. No INTERNET permission on purpose:
-         this app cannot send anything anywhere. -->
+    <!-- Only for a report that the player chooses to send, see ReportUpload. The game's own process
+         gets no network: the core closes that off before it starts, see CloseNetwork. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The PS4 core opens the player's game folder by path. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.VIBRATE" />
 

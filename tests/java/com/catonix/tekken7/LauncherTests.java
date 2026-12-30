@@ -12,13 +12,51 @@ import java.util.List;
 public final class LauncherTests {
     private static int failed;
 
+    /** The sender against a small server on this machine. */
+    private static void reports() throws Exception {
+        java.util.List<String> got = new java.util.ArrayList<>();
+        int[] answer = {201};
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/v1/report", x -> {
+            got.add(x.getRequestMethod() + " " + x.getRequestHeaders().getFirst("X-Phone") + " "
+                    + x.getRequestBody().readAllBytes().length);
+            byte[] body = "{\"id\":\"0a1b2c3d\"}\n".getBytes();
+            x.sendResponseHeaders(answer[0], body.length);
+            x.getResponseBody().write(body);
+            x.close();
+        });
+        server.start();
+        try {
+            String to = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1/report";
+            java.util.Map<String, String> facts = java.util.Map.of("X-Phone", "Nothing\r\nA059");
+            check("a report gets its number", "0a1b2c3d", ReportUpload.send(to, new byte[5000], facts));
+            check("what the server got", "[POST Nothing  A059 5000]", got.toString());
+            for (int code : new int[] {429, 500}) {
+                answer[0] = code;
+                String why = "sent";
+                try {
+                    ReportUpload.send(to, new byte[10], facts);
+                } catch (java.io.IOException e) {
+                    why = e.getMessage();
+                }
+                check("refused with " + code, code == 429 ? "the server is busy, try again later"
+                        : "the server answered 500", why);
+            }
+        } finally {
+            server.stop(0);
+        }
+        check("the crash in few words", "CRASH detail=x", ReportUpload.crash("stage=RUNNING\nerror=CRASH detail=x\nstage=END"));
+        check("no crash line", "no error line", ReportUpload.crash("stage=RUNNING"));
+    }
+
     private static void check(String what, Object expected, Object actual) {
         boolean ok = expected == null ? actual == null : expected.equals(actual);
         System.out.println((ok ? "PASS " : "FAIL ") + what + (ok ? "" : ": expected " + expected + ", got " + actual));
         if (!ok) failed++;
     }
 
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws Exception {
         File game = new File(args[0]);
         GameCheck ok = GameCheck.inspect(game);
         check("a complete folder can start", GameCheck.Problem.NONE, ok.problem);
@@ -35,6 +73,7 @@ public final class LauncherTests {
         Files.copy(new File(game, "eboot.bin").toPath(), empty.resolve("eboot.bin"), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         check("no param.sfo", GameCheck.Problem.NO_PARAM, GameCheck.inspect(empty.toFile()).problem);
 
+        reports();
         check("a crash is worth a report", true, RunReport.crashed("stage=RUNNING\nerror=CRASH detail=x", -1));
         check("a lost drive is not", false, RunReport.crashed("error=DRIVE_LOST\nerror=CORE_STOPPED", -1));
         check("closing the game is not", false, RunReport.crashed("stage=RUNNING\nstage=FIRST_FRAME", RunReport.REASON_USER_REQUESTED));

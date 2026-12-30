@@ -51,6 +51,9 @@ final class Prefs {
     /** Keeps pictures in the graphics chip's own memory where it can. The picture stays the same. */
     boolean saveTraffic() { return p.getBoolean("save_traffic", true); }
     void saveTraffic(boolean v) { p.edit().putBoolean("save_traffic", v).apply(); }
+    /** Off by default: the picture should be the same, but no match has shown it yet. */
+    boolean quickDepth() { return p.getBoolean("quick_depth", false); }
+    void quickDepth(boolean v) { p.edit().putBoolean("quick_depth", v).apply(); }
     /** Draws only every second frame of a match, while the game computes all of them. */
     boolean frameSkip() { return p.getBoolean("frame_skip", false); }
     void frameSkip(boolean v) { p.edit().putBoolean("frame_skip", v).apply(); }

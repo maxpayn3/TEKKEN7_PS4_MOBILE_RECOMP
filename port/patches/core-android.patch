@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..e0979f9 100644
+index e56c54a..8c875f0 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -87,7 +87,7 @@ index e56c54a..e0979f9 100644
                 src/video_core/renderer_vulkan/vk_scheduler.cpp
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_shader_hle.cpp
-@@ -1253,7 +1293,25 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1293,26 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -95,6 +95,7 @@ index e56c54a..e0979f9 100644
 +if (ENABLE_CATONIX_ANDROID)
 +    # SDLActivity loads libmain.so and calls SDL_main in it.
 +    add_library(shadps4 SHARED src/platform/catonix/catonix_android.cpp
++        src/platform/catonix/close_network.cpp
 +        src/platform/catonix/crash_report.cpp
 +        src/platform/catonix/memory_watch.cpp
 +        src/platform/catonix/speed_watch.cpp
@@ -105,7 +106,7 @@ index e56c54a..e0979f9 100644
 +    target_compile_definitions(shadps4 PRIVATE ENABLE_CATONIX_ANDROID)
 +    target_link_libraries(shadps4 PRIVATE adrenotools android log)
 +    target_link_options(shadps4 PRIVATE -Wl,-Bsymbolic -Wl,--build-id=sha1 -Wl,-z,max-page-size=16384
-+        -Wl,--gc-sections -Wl,--wrap=pthread_create
++        -Wl,--gc-sections -Wl,--wrap=pthread_create -Wl,--wrap=getaddrinfo
 +        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/platform/catonix/exports.map)
 +else()
 +    add_executable(shadps4 src/main.cpp)
@@ -114,7 +115,7 @@ index e56c54a..e0979f9 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1327,13 @@ add_executable(shadps4
+@@ -1269,6 +1328,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -128,7 +129,7 @@ index e56c54a..e0979f9 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1391,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1392,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -5389,34 +5390,36 @@ index 8a5d21b..e804fee 100644
          if (controllers[i]->m_sdl_gamepad == g) {
              return i;
 diff --git a/src/main.cpp b/src/main.cpp
-index 13733ed..7c75977 100644
+index 13733ed..44b135f 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -10,6 +10,11 @@
+@@ -10,6 +10,12 @@
  #include <vector>
  #include <CLI/CLI.hpp>
  #include <SDL3/SDL_messagebox.h>
 +#ifdef ENABLE_CATONIX_ANDROID
 +#include <SDL3/SDL_main.h>
 +#include "platform/catonix/catonix_android.h"
++#include "platform/catonix/close_network.h"
 +#include "platform/catonix/stall_report.h"
 +#endif
  
  #include "common/arch.h"
  #include "common/key_manager.h"
-@@ -185,6 +190,11 @@ static void InstallBachataSigsysTrap() {
+@@ -185,6 +191,12 @@ static void InstallBachataSigsysTrap() {
  
  int main(int argc, char* argv[]) {
      InstallBachataSigsysTrap();
 +#ifdef ENABLE_CATONIX_ANDROID
 +    Platform::Catonix::RedirectStdio();
++    std::printf("CATONIX_NETWORK closed=%d\n", Platform::Catonix::CloseNetwork());
 +    Platform::Catonix::ReportStage("STARTING");
 +    Platform::Catonix::OpenGameSource();
 +#endif
  #ifdef _WIN32
      SetConsoleOutputCP(CP_UTF8);
  #endif
-@@ -461,6 +471,18 @@ int main(int argc, char* argv[]) {
+@@ -461,6 +473,18 @@ int main(int argc, char* argv[]) {
          }
      }
  
@@ -5435,7 +5438,7 @@ index 13733ed..7c75977 100644
  #ifdef ENABLE_BACHATA_RUNTIME
      Core::Loader::Elf executable;
      executable.Open(ebootPath);
-@@ -524,6 +546,18 @@ int main(int argc, char* argv[]) {
+@@ -524,6 +548,18 @@ int main(int argc, char* argv[]) {
      emulator->onRuntimeStopped = [&runtime_client](int exit_code) {
          runtime_client.SendStopped(exit_code);
      };
@@ -5456,10 +5459,10 @@ index 13733ed..7c75977 100644
  
 diff --git a/src/platform/catonix/careful_drawing.h b/src/platform/catonix/careful_drawing.h
 new file mode 100644
-index 0000000..44030cf
+index 0000000..6a8c1f5
 --- /dev/null
 +++ b/src/platform/catonix/careful_drawing.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,60 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -5500,6 +5503,23 @@ index 0000000..44030cf
 +
 +inline bool SavesTraffic() {
 +    return TrafficSwitch().load(std::memory_order_relaxed);
++}
++
++/// Whether pixels may be thrown away by their depth before their shader has run, where Vulkan gives
++/// the same picture either way. Off, such shaders write the depth that they have anyway, which
++/// makes the GPU run them for hidden pixels too. That was once needed to keep the haze behind
++/// clothes, before the real reason was found, see DepthStore in drop_form.h. The player turns it
++/// on, and TrafficTrial then measures it.
++inline std::atomic<bool>& QuickDepthSwitch() {
++    static std::atomic<bool> is_quick = [] {
++        const char* const value = std::getenv("CATONIX_QUICK_DEPTH");
++        return !IsDrawingCareful() && value != nullptr && std::strcmp(value, "1") == 0;
++    }();
++    return is_quick;
++}
++
++inline bool TestsDepthQuickly() {
++    return QuickDepthSwitch().load(std::memory_order_relaxed);
 +}
 +
 +} // namespace Platform::Catonix
@@ -5999,6 +6019,96 @@ index 0000000..c0e7a84
 +/// Opens the Vulkan loader, with the player's own driver when CATONIX_DRIVER_DIR and
 +/// CATONIX_DRIVER_NAME are set. Returns vkGetInstanceProcAddr, or null.
 +void* LoadVulkan();
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/close_network.cpp b/src/platform/catonix/close_network.cpp
+new file mode 100644
+index 0000000..2586666
+--- /dev/null
++++ b/src/platform/catonix/close_network.cpp
+@@ -0,0 +1,65 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "platform/catonix/close_network.h"
++
++#include <cerrno>
++#include <cstddef>
++#include <iterator>
++#include <linux/audit.h>
++#include <linux/filter.h>
++#include <linux/seccomp.h>
++#include <netdb.h>
++#include <sys/prctl.h>
++#include <sys/socket.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++/// Looking up a name asks Android's own service and needs no internet socket, so it is refused
++/// here. The linker sends every getaddrinfo in libmain.so to this one.
++extern "C" int __wrap_getaddrinfo(const char*, const char*, const addrinfo*, addrinfo** out) {
++    if (out != nullptr) {
++        *out = nullptr;
++    }
++    return EAI_FAIL;
++}
++
++namespace Platform::Catonix {
++
++bool CloseNetwork() {
++#if defined(__aarch64__)
++    constexpr __u32 Arch = AUDIT_ARCH_AARCH64;
++#else
++    constexpr __u32 Arch = AUDIT_ARCH_X86_64;
++#endif
++    constexpr __u32 Allow = SECCOMP_RET_ALLOW;
++    // The app without the internet permission got this same answer from Android.
++    constexpr __u32 Refuse = SECCOMP_RET_ERRNO | EACCES;
++    sock_filter code[] = {
++        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
++        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, Arch, 0, 5),
++        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
++        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 3),
++        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[0])),
++        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0),
++        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0),
++        BPF_STMT(BPF_RET | BPF_K, Allow),
++        BPF_STMT(BPF_RET | BPF_K, Refuse),
++    };
++    const sock_fprog filter{.len = static_cast<unsigned short>(std::size(code)), .filter = code};
++    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
++        return false;
++    }
++    // Every thread that already runs gets it too. Otherwise at least this one and all it starts.
++    if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &filter) != 0 &&
++        syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &filter) != 0) {
++        return false;
++    }
++    const int probe = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (probe >= 0) {
++        close(probe);
++    }
++    return probe < 0;
++}
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/close_network.h b/src/platform/catonix/close_network.h
+new file mode 100644
+index 0000000..bf8cc91
+--- /dev/null
++++ b/src/platform/catonix/close_network.h
+@@ -0,0 +1,13 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++namespace Platform::Catonix {
++
++/// Takes the internet away from this process, for good: no internet socket can be made any more by
++/// any thread. The app may use the internet only for a report that the player chose to send, and
++/// that runs in another process. Returns false when the phone refused.
++bool CloseNetwork();
 +
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/crash_report.cpp b/src/platform/catonix/crash_report.cpp
@@ -7180,15 +7290,17 @@ index 0000000..c82fe4c
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/traffic_trial.cpp b/src/platform/catonix/traffic_trial.cpp
 new file mode 100644
-index 0000000..cf47f93
+index 0000000..4646345
 --- /dev/null
 +++ b/src/platform/catonix/traffic_trial.cpp
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,102 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <algorithm>
 +#include <array>
++#include <atomic>
++#include <string_view>
 +#include <vector>
 +
 +#include "common/logging/log.h"
@@ -7209,7 +7321,9 @@ index 0000000..cf47f93
 +constexpr u32 ShortFramesInMenus = 8;
 +
 +struct Trial {
-+    bool is_over = !SavesTraffic();
++    std::atomic<bool>& is_used;
++    std::string_view name;
++    bool is_over = !is_used.load();
 +    u32 frame{};
 +    u32 turn{};
 +    u32 short_frames{};
@@ -7227,10 +7341,15 @@ index 0000000..cf47f93
 +} // namespace
 +
 +void TryTraffic(u64 gpu_nanoseconds) {
-+    static Trial trial;
-+    if (trial.is_over) {
++    static std::array trials{
++        Trial{TrafficSwitch(), "fewer trips to memory"},
++        Trial{QuickDepthSwitch(), "quick depth tests"},
++    };
++    const auto next = std::ranges::find(trials, false, &Trial::is_over);
++    if (next == trials.end()) {
 +        return;
 +    }
++    auto& trial = *next;
 +    if (gpu_nanoseconds == 0) {
 +        ++trial.unreported; // comes together with the next one
 +        return;
@@ -7244,11 +7363,11 @@ index 0000000..cf47f93
 +    if (ms < LeastMs) {
 +        // No match, or not any more. The turn starts again.
 +        trial.frame = 0;
-+        TrafficSwitch() = true;
++        trial.is_used = true;
 +        return;
 +    }
 +    const bool is_on = trial.turn % 2 != 0;
-+    TrafficSwitch() = is_on;
++    trial.is_used = is_on;
 +    if (++trial.frame <= FramesToSettle) {
 +        return;
 +    }
@@ -7265,14 +7384,14 @@ index 0000000..cf47f93
 +    trial.is_over = trial.turn == NumTurns;
 +    const bool stays_on = on < off * 1.01;
 +    LOG_WARNING(Render_Vulkan,
-+                "CATONIX_TRIAL graphics chip per frame: {:.2f} ms without, {:.2f} ms with fewer "
-+                "trips to memory, {} frames each{}",
-+                off, on, trial.times[1].size(),
++                "CATONIX_TRIAL graphics chip per frame: {:.2f} ms without, {:.2f} ms with {}, {} "
++                "frames each{}",
++                off, on, trial.name, trial.times[1].size(),
 +                !trial.is_over ? ""
 +                : stays_on     ? ", stays on"
 +                               : ", stays off");
 +    if (trial.is_over) {
-+        TrafficSwitch() = stays_on;
++        trial.is_used = stays_on;
 +    }
 +}
 +
@@ -7721,7 +7840,7 @@ index 74526c6..06d5756 100644
  
      void WaitEvent();
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv.cpp b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
-index 30bc68d..10e65f3 100644
+index 30bc68d..07e0c66 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv.cpp
 +++ b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
 @@ -10,6 +10,7 @@
@@ -7751,7 +7870,7 @@ index 30bc68d..10e65f3 100644
              ctx.AddCapability(spv::Capability::ShaderLayer);
          }
          if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
-@@ -406,11 +408,13 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
+@@ -406,11 +408,15 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
          } else {
              ctx.AddExecutionMode(main, spv::ExecutionMode::OriginUpperLeft);
          }
@@ -7762,7 +7881,9 @@ index 30bc68d..10e65f3 100644
 -        if (info.stores.GetAny(IR::Attribute::Depth)) {
 +        if (Sirit::ValidId(ctx.frag_depth)) {
              ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
-+        } else if (ctx.runtime_info.fs_info.drops & Platform::Catonix::TestsEarly) {
++        } else if ((ctx.runtime_info.fs_info.drops & Platform::Catonix::TestsEarly) &&
++                   std::ranges::none_of(info.buffers, &BufferResource::is_written) &&
++                   std::ranges::none_of(info.images, &ImageResource::is_written)) {
 +            ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
          }
          break;
@@ -9633,7 +9754,7 @@ index ffc3786..ec69c67 100644
  
  } // namespace AmdGpu
 diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
-index 7e83c4c..2e55ee4 100644
+index 7e83c4c..d880d05 100644
 --- a/src/video_core/buffer_cache/buffer_cache.cpp
 +++ b/src/video_core/buffer_cache/buffer_cache.cpp
 @@ -9,6 +9,8 @@
@@ -9891,10 +10012,23 @@ index 7e83c4c..2e55ee4 100644
          buffer_ranges.Subtract(buffer.CpuAddr(), buffer.SizeBytes());
      }
  }
-@@ -931,6 +1004,17 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size,
+@@ -930,6 +1003,29 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size,
+             total_size_bytes += range_size;
          },
          [&] { src_buffer = UploadCopies(buffer, copies, total_size_bytes); });
- 
++    // These pages now hold what the game wrote, and nothing of the GPU's any more. As long as they
++    // are taken for the GPU's, every small block of constants in them is copied outside of the
++    // rendering scope.
++    if (!is_written) {
++        for (const auto& copy : copies) {
++            const VAddr from = buffer_start + copy.dstOffset;
++            if (memory_tracker->IsRegionGpuModified(from, copy.size)) {
++                memory_tracker->UnmarkRegionAsGpuModified(from, copy.size);
++                gpu_modified_ranges.Subtract(from, copy.size);
++            }
++        }
++    }
++
 +    // The game often changes memory between two draws of one rendering scope. When no recorded
 +    // command has read that memory yet, the copy can go before all of them.
 +    if (src_buffer && scheduler.IsRendering() && Platform::Catonix::EarlyCopiesSwitch() &&
@@ -9905,11 +10039,10 @@ index 7e83c4c..2e55ee4 100644
 +        src_buffer = VK_NULL_HANDLE;
 +    }
 +    MarkUsed(device_addr, size);
-+
+ 
      if (src_buffer) {
          scheduler.EndRendering();
-         const auto cmdbuf = scheduler.CommandBuffer();
-@@ -1012,6 +1096,9 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr,
+@@ -1012,6 +1108,9 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr,
          return false;
      }
      Image& image = texture_cache.GetImage(image_id);
@@ -9919,7 +10052,7 @@ index 7e83c4c..2e55ee4 100644
      ASSERT_MSG(device_addr == image.info.guest_address,
                 "Texel buffer aliases image subresources {:x} : {:x}", device_addr,
                 image.info.guest_address);
-@@ -1058,6 +1145,45 @@ void BufferCache::SynchronizeBuffersInRange(VAddr device_addr, u64 size) {
+@@ -1058,6 +1157,45 @@ void BufferCache::SynchronizeBuffersInRange(VAddr device_addr, u64 size) {
          u32 size = static_cast<u32>(end - start);
          SynchronizeBuffer(buffer, start, size, false, false);
      });
@@ -9965,7 +10098,7 @@ index 7e83c4c..2e55ee4 100644
  }
  
  void BufferCache::WriteDataBuffer(Buffer& buffer, VAddr address, const void* value, u32 num_bytes) {
-@@ -1126,19 +1252,30 @@ void BufferCache::RunGarbageCollector() {
+@@ -1126,19 +1264,30 @@ void BufferCache::RunGarbageCollector() {
      if (total_used_memory < trigger_gc_memory) {
          return;
      }
@@ -15264,10 +15397,10 @@ index d2faec8..8aabe8a 100644
      }
      Refresh();
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..f2ea78a 100644
+index b0ce8a3..5d3c240 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-@@ -14,10 +14,20 @@
+@@ -14,17 +14,36 @@
  #include "shader_recompiler/info.h"
  #include "shader_recompiler/recompiler.h"
  #include "shader_recompiler/runtime_info.h"
@@ -15287,8 +15420,9 @@ index b0ce8a3..f2ea78a 100644
 +#include "video_core/renderer_vulkan/spirv_variants.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
++#include "video_core/renderer_vulkan/vk_rasterizer.h"
  #include "video_core/renderer_vulkan/vk_scheduler.h"
-@@ -25,6 +35,14 @@
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
  
  namespace Vulkan {
  
@@ -15303,7 +15437,7 @@ index b0ce8a3..f2ea78a 100644
  using Shader::LogicalStage;
  using Shader::Output;
  using Shader::Stage;
-@@ -32,13 +50,74 @@ using Shader::Stage;
+@@ -32,13 +51,89 @@ using Shader::Stage;
  constexpr static auto SpirvVersion1_6 = 0x00010600U;
  
  constexpr static std::array DescriptorHeapSizes = {
@@ -15320,6 +15454,20 @@ index b0ce8a3..f2ea78a 100644
 +    using namespace Platform::Catonix;
 +    const auto test = HazeTestSwitch().load(std::memory_order_relaxed);
 +    const auto& depth = regs.depth_control;
++    if (TestsDepthQuickly()) {
++        // The test changes nothing that is kept, so it doesn't matter to the picture whether it
++        // comes before a shader that drops pixels. Without being told, a driver puts it after.
++        const bool tests = (depth.depth_enable && regs.depth_buffer.DepthValid()) ||
++                           (depth.stencil_enable && regs.depth_buffer.StencilValid());
++        const bool writes = (depth.depth_enable && depth.depth_write_enable) ||
++                            regs.depth_render_control.depth_clear_enable || WritesStencil(regs);
++        const auto& control = regs.depth_shader_control;
++        return tests && !writes && control.kill_enable && !control.z_export_enable &&
++                       !control.stencil_test_val_export_enable &&
++                       !control.stencil_op_val_export_enable && !control.mask_export_enable
++                   ? TestsEarly
++                   : 0;
++    }
 +    if (test == HazeTest::AsItIs || !depth.depth_enable || depth.depth_write_enable ||
 +        depth.depth_func == AmdGpu::CompareFunc::Always || !regs.depth_buffer.DepthValid() ||
 +        regs.depth_shader_control.z_export_enable || !regs.blend_control[0].enable) {
@@ -15357,7 +15505,8 @@ index b0ce8a3..f2ea78a 100644
 +    using namespace Platform::Catonix;
 +    const auto form = DropFormSwitch().load(std::memory_order_relaxed);
 +    const auto& control = regs.depth_shader_control;
-+    if (form == DropForm::Demote || (!control.kill_enable && !control.mask_export_enable)) {
++    if (form == DropForm::Demote || TestsDepthQuickly() ||
++        (!control.kill_enable && !control.mask_export_enable)) {
 +        return 0;
 +    }
 +    u8 drops = DropsAtEnd;
@@ -15379,7 +15528,7 @@ index b0ce8a3..f2ea78a 100644
  static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl) {
      u32 num_outputs = 0;
  
-@@ -90,6 +169,146 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
+@@ -90,6 +185,146 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
      return num_outputs;
  }
  
@@ -15526,7 +15675,7 @@ index b0ce8a3..f2ea78a 100644
  const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalStage l_stage) {
      auto& info = runtime_infos[u32(l_stage)];
      const auto& regs = liverpool->regs;
-@@ -125,6 +344,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -125,6 +360,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
      case Stage::Export: {
          BuildCommon(regs.es_program);
          info.es_info.vertex_data_size = regs.vgt_esgs_ring_itemsize;
@@ -15543,7 +15692,7 @@ index b0ce8a3..f2ea78a 100644
          if (l_stage == LogicalStage::TessellationEval) {
              info.es_vs_info.tess_type = regs.tess_config.type;
              info.es_vs_info.tess_topology = regs.tess_config.topology;
-@@ -144,6 +373,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -144,6 +389,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
              regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
              regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
          info.vs_info.clip_disable = regs.IsClipDisabled();
@@ -15552,7 +15701,7 @@ index b0ce8a3..f2ea78a 100644
          if (l_stage == LogicalStage::TessellationEval) {
              info.es_vs_info.tess_type = regs.tess_config.type;
              info.es_vs_info.tess_topology = regs.tess_config.topology;
-@@ -185,6 +416,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -185,6 +432,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
          const auto params_vc = AmdGpu::GetParams(regs.vs_program);
          gs_info.vs_copy = params_vc.code;
          gs_info.vs_copy_hash = params_vc.hash;
@@ -15560,7 +15709,7 @@ index b0ce8a3..f2ea78a 100644
          DumpShader(gs_info.vs_copy, gs_info.vs_copy_hash, Shader::Stage::Vertex, 0, "copy.bin");
          break;
      }
-@@ -200,6 +432,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -200,6 +448,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
                                   (stencil_ref_export_enable << 1) |
                                   (regs.depth_shader_control.mask_export_enable << 2) |
                                   (regs.depth_shader_control.coverage_to_mask_enable << 3);
@@ -15569,7 +15718,7 @@ index b0ce8a3..f2ea78a 100644
          const auto& cb0_blend = regs.blend_control[0];
          if (cb0_blend.enable) {
              info.fs_info.dual_source_blending =
-@@ -222,6 +456,11 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -222,6 +472,11 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
                  .default_value = u8(ps_inputs[i].default_value),
              };
          }
@@ -15581,7 +15730,7 @@ index b0ce8a3..f2ea78a 100644
          for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
              info.fs_info.color_buffers[i] = graphics_key.color_buffers[i];
          }
-@@ -251,8 +490,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
+@@ -251,8 +506,16 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(Stage stage, LogicalS
  PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                               AmdGpu::Liverpool* liverpool_)
      : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
@@ -15599,7 +15748,7 @@ index b0ce8a3..f2ea78a 100644
      profile = Shader::Profile{
          // When binding a UBO, we calculate its size considering the offset in the larger buffer
          // cache underlying resource. In some cases, it may produce sizes exceeding the system
-@@ -322,21 +569,175 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+@@ -322,21 +585,175 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                      instance_.GetModelName());
      }
      WarmUp();
@@ -15781,7 +15930,7 @@ index b0ce8a3..f2ea78a 100644
          const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
          LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
  
-@@ -350,22 +751,24 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+@@ -350,22 +767,24 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
              }
              if (const auto* fs = infos[u32(Shader::LogicalStage::Fragment)]) {
                  LOG_INFO(Render_Vulkan, "Pipeline {:#x} resources fs buf={} img={} samp={}",
@@ -15810,7 +15959,7 @@ index b0ce8a3..f2ea78a 100644
  
          if (EmulatorSettings.IsShaderCollect()) {
              for (auto stage = 0; stage < MaxShaderStages; ++stage) {
-@@ -376,25 +779,145 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
+@@ -376,25 +795,145 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline() {
              }
          }
          fetch_shader.reset();
@@ -15960,7 +16109,7 @@ index b0ce8a3..f2ea78a 100644
  
          if (EmulatorSettings.IsShaderCollect()) {
              auto& m = modules[0];
-@@ -497,6 +1020,192 @@ bool PipelineCache::RefreshGraphicsKey() {
+@@ -497,6 +1036,192 @@ bool PipelineCache::RefreshGraphicsKey() {
      return true;
  }
  
@@ -16153,7 +16302,7 @@ index b0ce8a3..f2ea78a 100644
  bool PipelineCache::RefreshGraphicsStages() {
      const auto& regs = liverpool->regs;
      auto& key = graphics_key;
-@@ -532,6 +1241,16 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -532,6 +1257,16 @@ bool PipelineCache::RefreshGraphicsStages() {
  
      infos.fill(nullptr);
      modules.fill(nullptr);
@@ -16170,7 +16319,7 @@ index b0ce8a3..f2ea78a 100644
      const auto result = bind_stage(Stage::Fragment, LogicalStage::Fragment);
      if (!result && regs.vs_output_control.clip_distance_enable &&
          profile.needs_clip_distance_emulation) {
-@@ -541,6 +1260,11 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -541,6 +1276,11 @@ bool PipelineCache::RefreshGraphicsStages() {
      }
  
      const auto* fs_info = infos[static_cast<u32>(LogicalStage::Fragment)];
@@ -16182,7 +16331,7 @@ index b0ce8a3..f2ea78a 100644
      key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
      key.num_color_attachments = std::bit_width(key.mrt_mask);
  
-@@ -557,6 +1281,9 @@ bool PipelineCache::RefreshGraphicsStages() {
+@@ -557,6 +1297,9 @@ bool PipelineCache::RefreshGraphicsStages() {
          if (!bind_stage(Stage::Export, LogicalStage::Vertex)) {
              return false;
          }
@@ -16192,7 +16341,7 @@ index b0ce8a3..f2ea78a 100644
          if (!bind_stage(Stage::Geometry, LogicalStage::Geometry)) {
              return false;
          }
-@@ -637,18 +1364,28 @@ bool PipelineCache::RefreshComputeKey() {
+@@ -637,18 +1380,28 @@ bool PipelineCache::RefreshComputeKey() {
  vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                                const std::span<const u32>& code, size_t perm_idx,
                                                Shader::Backend::Bindings& binding) {
@@ -16223,7 +16372,7 @@ index b0ce8a3..f2ea78a 100644
          using namespace Common::FS;
          const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
          if (!std::filesystem::exists(dump_dir)) {
-@@ -675,6 +1412,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -675,6 +1428,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      } else {
          module = CompileSPV(spv, instance.GetDevice());
      }
@@ -16851,7 +17000,7 @@ index afcd3d8..eecbe9a 100644
      while (wait() != vk::Result::eSuccess) {
          if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..1ca8050 100644
+index 99db695..bda916c 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -4,9 +4,19 @@
@@ -17555,7 +17704,7 @@ index 99db695..1ca8050 100644
  }
  
 +/// True when the draw can change the stencil values.
-+static bool WritesStencil(const AmdGpu::Regs& regs) {
++bool WritesStencil(const AmdGpu::Regs& regs) {
 +    if (!regs.depth_control.stencil_enable) {
 +        return false;
 +    }
@@ -17859,7 +18008,7 @@ index 99db695..1ca8050 100644
          // Vulkan requires providing at least one viewport.
          constexpr vk::Viewport empty_viewport = {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
-index a1dc5fd..39e50e0 100644
+index a1dc5fd..da78cf9 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
 @@ -12,7 +12,16 @@
@@ -17879,7 +18028,17 @@ index a1dc5fd..39e50e0 100644
  #include "video_core/texture_cache/texture_cache.h"
  
  namespace AmdGpu {
-@@ -72,8 +81,14 @@ public:
+@@ -29,6 +38,9 @@ class Scheduler;
+ class RenderState;
+ class GraphicsPipeline;
+ 
++/// True when the draw can change the stencil.
++[[nodiscard]] bool WritesStencil(const AmdGpu::Regs& regs);
++
+ class Rasterizer {
+ public:
+     explicit Rasterizer(const Instance& instance, Scheduler& scheduler,
+@@ -72,8 +84,14 @@ public:
      void CpSync();
      u64 Flush();
      void Finish();
@@ -17894,7 +18053,7 @@ index a1dc5fd..39e50e0 100644
      PipelineCache& GetPipelineCache() {
          return pipeline_cache;
      }
-@@ -90,6 +105,22 @@ public:
+@@ -90,6 +108,22 @@ public:
  private:
      void PrepareRenderState(const GraphicsPipeline* pipeline);
      RenderState BeginRendering(const GraphicsPipeline* pipeline);
@@ -17917,7 +18076,7 @@ index a1dc5fd..39e50e0 100644
      void Resolve();
      void DepthStencilCopy(bool is_depth, bool is_stencil);
      void EliminateFastClear();
-@@ -117,6 +148,24 @@ private:
+@@ -117,6 +151,24 @@ private:
          bound_images.clear();
      }
  
@@ -17942,7 +18101,7 @@ index a1dc5fd..39e50e0 100644
      bool IsComputeMetaClear(const Pipeline* pipeline);
      bool IsComputeImageCopy(const Pipeline* pipeline);
      bool IsComputeImageClear(const Pipeline* pipeline);
-@@ -138,6 +187,9 @@ private:
+@@ -138,6 +190,9 @@ private:
      using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
      std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
@@ -17952,7 +18111,7 @@ index a1dc5fd..39e50e0 100644
      boost::container::small_vector<vk::DescriptorImageInfo,
                                     Shader::NUM_IMAGES + Shader::NUM_SAMPLERS>
          image_infos;
-@@ -155,8 +207,44 @@ private:
+@@ -155,8 +210,44 @@ private:
      u32 isolated_readconst_hits{};
      using ImageBindingInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      boost::container::small_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
