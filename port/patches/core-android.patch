@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..8c875f0 100644
+index e56c54a..5154b2c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -49,7 +49,7 @@ index e56c54a..8c875f0 100644
          src/core/fex/fex_guest_engine.cpp
          src/core/fex/fex_guest_engine.h
          src/core/guest_cpu/fex_guest_cpu.cpp
-@@ -1138,6 +1154,22 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1138,6 +1154,25 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/liverpool_to_vk.h
                 src/video_core/renderer_vulkan/vk_common.cpp
                 src/video_core/renderer_vulkan/vk_common.h
@@ -59,6 +59,9 @@ index e56c54a..8c875f0 100644
 +               src/video_core/renderer_vulkan/full_cover.cpp
 +               src/video_core/renderer_vulkan/full_cover.h
 +               src/video_core/renderer_vulkan/haze_watch.cpp
++               src/video_core/renderer_vulkan/mesh_particles.h
++               src/video_core/renderer_vulkan/particle_guard.cpp
++               src/video_core/renderer_vulkan/particle_guard.h
 +               src/video_core/renderer_vulkan/haze_watch.h
 +               src/video_core/renderer_vulkan/pass_clock.cpp
 +               src/video_core/renderer_vulkan/pass_clock.h
@@ -72,7 +75,7 @@ index e56c54a..8c875f0 100644
                 src/video_core/renderer_vulkan/vk_compute_pipeline.cpp
                 src/video_core/renderer_vulkan/vk_compute_pipeline.h
                 src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
-@@ -1161,6 +1193,14 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+@@ -1161,6 +1196,14 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                 src/video_core/renderer_vulkan/readconst_snapshot_diag.h
                 src/video_core/renderer_vulkan/vk_resource_pool.cpp
                 src/video_core/renderer_vulkan/vk_resource_pool.h
@@ -87,7 +90,7 @@ index e56c54a..8c875f0 100644
                 src/video_core/renderer_vulkan/vk_scheduler.cpp
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_shader_hle.cpp
-@@ -1253,7 +1293,26 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1296,26 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -115,7 +118,7 @@ index e56c54a..8c875f0 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1328,13 @@ add_executable(shadps4
+@@ -1269,6 +1331,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -129,7 +132,7 @@ index e56c54a..8c875f0 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1392,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1395,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -7298,16 +7301,18 @@ index 0000000..c82fe4c
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/traffic_trial.cpp b/src/platform/catonix/traffic_trial.cpp
 new file mode 100644
-index 0000000..4646345
+index 0000000..8465c99
 --- /dev/null
 +++ b/src/platform/catonix/traffic_trial.cpp
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,114 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <algorithm>
 +#include <array>
 +#include <atomic>
++#include <cstdlib>
++#include <cstring>
 +#include <string_view>
 +#include <vector>
 +
@@ -7328,14 +7333,21 @@ index 0000000..4646345
 +/// The parts of one frame are sometimes reported with two.
 +constexpr u32 ShortFramesInMenus = 8;
 +
++/// While a trial runs, what it tries is off half of the time. Players shouldn't pay for that.
++bool AreWanted() {
++    const char* const value = std::getenv("CATONIX_TRIALS");
++    return value != nullptr && std::strcmp(value, "1") == 0;
++}
++
 +struct Trial {
 +    std::atomic<bool>& is_used;
 +    std::string_view name;
-+    bool is_over = !is_used.load();
++    bool is_over = !AreWanted() || !is_used.load();
 +    u32 frame{};
 +    u32 turn{};
 +    u32 short_frames{};
 +    u32 unreported{};
++    double turn_ms{};
 +    std::array<std::vector<double>, 2> times{};
 +};
 +
@@ -7377,12 +7389,15 @@ index 0000000..4646345
 +    const bool is_on = trial.turn % 2 != 0;
 +    trial.is_used = is_on;
 +    if (++trial.frame <= FramesToSettle) {
++        trial.turn_ms = 0.0;
 +        return;
 +    }
-+    trial.times[is_on].push_back(ms);
++    // One report can hold half a frame and the next one and a half, so only their sum counts.
++    trial.turn_ms += ms;
 +    if (trial.frame < FramesPerTurn + FramesToSettle) {
 +        return;
 +    }
++    trial.times[is_on].push_back(trial.turn_ms / FramesPerTurn);
 +    trial.frame = 0;
 +    if (++trial.turn % 8 != 0) {
 +        return;
@@ -7393,7 +7408,7 @@ index 0000000..4646345
 +    const bool stays_on = on < off * 1.01;
 +    LOG_WARNING(Render_Vulkan,
 +                "CATONIX_TRIAL graphics chip per frame: {:.2f} ms without, {:.2f} ms with {}, {} "
-+                "frames each{}",
++                "turns each{}",
 +                off, on, trial.name, trial.times[1].size(),
 +                !trial.is_over ? ""
 +                : stays_on     ? ", stays on"
@@ -12500,10 +12515,10 @@ index 0000000..a811ee6
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/haze_watch.cpp b/src/video_core/renderer_vulkan/haze_watch.cpp
 new file mode 100644
-index 0000000..d5ed9de
+index 0000000..ab3381d
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/haze_watch.cpp
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,428 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -12531,8 +12546,9 @@ index 0000000..d5ed9de
 +constexpr u32 GridBytes = GridPoints * 4;
 +/// Before the first draw, in between and behind the last one.
 +constexpr u32 MaxCuts = 7, NumGrids = MaxCuts + 2;
-+constexpr u32 PassesBetweenChecks = 1, PassesWhileSearching = 1, PassesWhenDone = 12;
-+constexpr u32 ChecksWhenDone = 6000;
++/// A check costs the GPU milliseconds, and the thread that feeds it as well.
++constexpr u32 PassesBetweenChecks = 60, PassesWhileSearching = 60, PassesWhenDone = 600;
++constexpr u32 ChecksWhenDone = 600;
 +constexpr u32 MaxDraws = 512;
 +constexpr u32 MaxWrong = 24;
 +constexpr u32 WrongPlaces = GridPoints / 50;
@@ -12872,7 +12888,10 @@ index 0000000..d5ed9de
 +    const u32 wrong = wrong_at(last);
 +    if (wrong < WrongPlaces) {
 +        spare_grids.push_back(std::move(done->grids));
-+        last_good = done;
++        // Some passes hold only a few of the effects.
++        if (!last_good || done->draws.size() * 2 >= last_good->draws.size()) {
++            last_good = done;
++        }
 +        return;
 +    }
 +    ++num_wrong;
@@ -12922,7 +12941,7 @@ index 0000000..d5ed9de
 +    Close();
 +    pass_address = 0;
 +    if (num_checks >= next_told) {
-+        next_told = num_checks + 500;
++        next_told = num_checks + 50;
 +        LOG_INFO(Render_Vulkan, "CATONIX_HAZE {} checks, {} wrong", num_checks, num_wrong);
 +    }
 +}
@@ -13382,6 +13401,302 @@ index 0000000..1abc657
 +/// got its own. Games fill colour tables and volumes of light like this. Where the driver gets it
 +/// wrong, such draws have to go one layer at a time, which costs a rendering scope for each.
 +bool DrawsIntoAllLayers(const Instance& instance, Scheduler& scheduler);
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/mesh_particles.h b/src/video_core/renderer_vulkan/mesh_particles.h
+new file mode 100644
+index 0000000..12bac95
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/mesh_particles.h
+@@ -0,0 +1,67 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <cmath>
++#include <cstring>
++
++#include "common/types.h"
++
++namespace Vulkan {
++
++/// What a UE4 game hands over for one flying piece: colour, the three rows of its place, velocity,
++/// the picture it shows, and the share of its life that is over.
++struct MeshParticle {
++    std::array<float, 4> colour;
++    std::array<std::array<float, 4>, 3> rows;
++    std::array<float, 4> velocity;
++    std::array<u16, 4> pictures;
++    float between_pictures;
++    float life;
++};
++static_assert(sizeof(MeshParticle) == 96);
++
++/// Turned and made larger or smaller, a piece keeps its three axes at right angles. Memory that
++/// holds something else hardly ever looks like that.
++inline bool IsMeshParticle(const MeshParticle& piece) {
++    if (!(piece.life >= 0.f && piece.life <= 1.f)) {
++        return false;
++    }
++    for (const float value : piece.colour) {
++        if (!(std::abs(value) < 1e6f)) {
++            return false;
++        }
++    }
++    const auto dot = [&](u32 a, u32 b) {
++        double sum = 0.0;
++        for (const auto& row : piece.rows) {
++            sum += double{row[a]} * row[b];
++        }
++        return sum;
++    };
++    const std::array lengths{std::sqrt(dot(0, 0)), std::sqrt(dot(1, 1)), std::sqrt(dot(2, 2))};
++    for (u32 a = 0; a < 3; ++a) {
++        const u32 b = (a + 1) % 3;
++        if (!(lengths[a] < 1e6) ||
++            !(std::abs(dot(a, b)) <= 0.02 * lengths[a] * lengths[b] + 1e-3)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++inline bool AreMeshParticles(const void* memory, u32 count) {
++    MeshParticle piece;
++    for (u32 i = 0; i < count; ++i) {
++        // Another thread may be writing it.
++        std::memcpy(&piece, static_cast<const u8*>(memory) + i * sizeof(piece), sizeof(piece));
++        if (!IsMeshParticle(piece)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/particle_guard.cpp b/src/video_core/renderer_vulkan/particle_guard.cpp
+new file mode 100644
+index 0000000..d55de97
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/particle_guard.cpp
+@@ -0,0 +1,151 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <limits>
++#include <thread>
++
++#include "common/logging/log.h"
++#include "core/memory.h"
++#include "video_core/amdgpu/regs.h"
++#include "video_core/renderer_vulkan/mesh_particles.h"
++#include "video_core/renderer_vulkan/particle_guard.h"
++#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
++
++namespace Vulkan {
++
++using namespace std::chrono_literals;
++
++namespace {
++
++constexpr auto LongestWait = 4ms, LongestWaitOfSubmit = 8ms;
++constexpr auto Nap = 100us;
++constexpr auto LongestLook = 250ms;
++constexpr u32 LeastParts = 5;     ///< of a piece that the vertex shader takes in
++constexpr u32 MostPieces = 512;   ///< more are not looked at
++constexpr u32 WrongToGiveUp = 12; ///< by then a kind of draw is just different
++constexpr u32 MaxTold = 60;
++constexpr std::size_t MaxLate = 32;
++
++double Milliseconds(std::chrono::steady_clock::duration time) {
++    return std::chrono::duration<double, std::milli>(time).count();
++}
++
++} // namespace
++
++std::optional<ParticleGuard::Pieces> ParticleGuard::Find(const AmdGpu::Regs& regs,
++                                                         const GraphicsPipeline& pipeline) {
++    using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
++    const auto& vs_info = pipeline.GetStage(Shader::LogicalStage::Vertex);
++    VAddr first = std::numeric_limits<VAddr>::max(), last = 0;
++    u32 parts = 0;
++    for (const auto& attrib : pipeline.GetFetchShader()->attributes) {
++        if (attrib.GetStepRate() == InstanceIdType::None) {
++            continue;
++        }
++        const auto buffer = attrib.GetSharp(vs_info);
++        if (buffer.GetStride() != sizeof(MeshParticle)) {
++            continue;
++        }
++        first = std::min<VAddr>(first, buffer.base_address);
++        last = std::max<VAddr>(last, buffer.base_address);
++        ++parts;
++    }
++    const u32 count = regs.num_instances.NumInstances();
++    if (parts < LeastParts || last - first >= sizeof(MeshParticle) || first % 4 != 0 ||
++        count == 0 || count > MostPieces ||
++        !Core::Memory::Instance()->IsValidMapping(first, count * sizeof(MeshParticle))) {
++        return std::nullopt;
++    }
++    return Pieces{reinterpret_cast<const void*>(first), count};
++}
++
++bool ParticleGuard::IsReady(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline, u64 hash) {
++    const auto [it, is_new] = kinds.try_emplace(hash);
++    auto& kind = it->second;
++    if (is_new) {
++        const auto& fetch = pipeline.GetFetchShader();
++        kind.can_be = fetch && std::ranges::count_if(fetch->attributes, [](const auto& attrib) {
++                                   return attrib.GetStepRate() !=
++                                          Shader::Gcn::VertexAttribute::InstanceIdType::None;
++                               }) >= LeastParts;
++    }
++    if (!kind.can_be) {
++        return true;
++    }
++    const auto pieces = Find(regs, pipeline);
++    if (!pieces) {
++        return true;
++    }
++    if (AreMeshParticles(pieces->memory, pieces->count)) {
++        ++kind.right;
++        ++num_right;
++        return true;
++    }
++    if (kind.wrong >= WrongToGiveUp && kind.wrong * 4 > kind.right) {
++        return true;
++    }
++
++    const auto start = Clock::now();
++    bool is_right = false;
++    while (!is_right && Clock::now() - start < LongestWait && waited < LongestWaitOfSubmit) {
++        std::this_thread::sleep_for(Nap);
++        is_right = AreMeshParticles(pieces->memory, pieces->count);
++    }
++    if (is_right) {
++        // What else belongs to the last piece is written next to it, at about the same time.
++        std::this_thread::sleep_for(Nap);
++    }
++    const auto time = Clock::now() - start;
++    waited += time;
++    ++num_waits;
++    if (told < MaxTold) {
++        ++told;
++        LOG_WARNING(Render_Vulkan,
++                    "CATONIX_PARTICLES pipe={:x} {} pieces at {} not there yet, {} {:.2f} ms, "
++                    "right before {} wrong {}",
++                    hash, pieces->count, pieces->memory, is_right ? "came after" : "waited",
++                    Milliseconds(time), kind.right, kind.wrong);
++    }
++    if (is_right) {
++        ++kind.right;
++        return true;
++    }
++    ++kind.wrong;
++    ++num_left_out;
++    if (late.size() < MaxLate) {
++        late.push_back({pieces->memory, pieces->count, start});
++    }
++    return false;
++}
++
++void ParticleGuard::EndSubmit() {
++    waited = {};
++    const auto now = Clock::now();
++    std::erase_if(late, [&](const Late& entry) {
++        const auto age = now - entry.seen;
++        const bool came =
++            Core::Memory::Instance()->IsValidMapping(reinterpret_cast<VAddr>(entry.memory),
++                                                     entry.count * sizeof(MeshParticle)) &&
++            AreMeshParticles(entry.memory, entry.count);
++        if (!came && age < LongestLook) {
++            return false;
++        }
++        if (told < MaxTold) {
++            ++told;
++            LOG_WARNING(Render_Vulkan, "CATONIX_PARTICLES {} pieces at {} {} {:.0f} ms",
++                        entry.count, entry.memory, came ? "were there after" : "not there after",
++                        Milliseconds(age));
++        }
++        return true;
++    });
++    if (now >= next_summary) {
++        if (next_summary != Clock::time_point{}) {
++            LOG_INFO(Render_Vulkan, "CATONIX_PARTICLES draws right {} waited {} left out {}",
++                     num_right, num_waits, num_left_out);
++        }
++        next_summary = now + 15s;
++    }
++}
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/particle_guard.h b/src/video_core/renderer_vulkan/particle_guard.h
+new file mode 100644
+index 0000000..962b344
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/particle_guard.h
+@@ -0,0 +1,60 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <chrono>
++#include <optional>
++#include <unordered_map>
++#include <vector>
++
++#include "common/types.h"
++
++namespace AmdGpu {
++union Regs;
++} // namespace AmdGpu
++
++namespace Vulkan {
++
++class GraphicsPipeline;
++
++/// Several threads of the game write down where its flying pieces are. Now and then a draw comes
++/// while its part of the memory still holds something else, and pieces of any size then cover the
++/// picture in one colour. On a PS4 the draw runs a good while after it was handed over. Here it is
++/// looked at right away, so it waits a moment for its data. What stays wrong is left out.
++class ParticleGuard {
++public:
++    /// False if the draw is to be left out.
++    bool IsReady(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline, u64 hash);
++    void EndSubmit();
++
++private:
++    using Clock = std::chrono::steady_clock;
++
++    struct Kind {
++        bool can_be{}; ///< by what its vertex shader takes in
++        u32 right{};
++        u32 wrong{};
++    };
++    struct Late {
++        const void* memory;
++        u32 count;
++        Clock::time_point seen;
++    };
++    struct Pieces {
++        const void* memory;
++        u32 count;
++    };
++
++    static std::optional<Pieces> Find(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline);
++
++    std::unordered_map<u64, Kind> kinds;
++    std::vector<Late> late;
++    Clock::duration waited{}; ///< in this submit
++    u32 told{};
++    u32 num_waits{}, num_left_out{};
++    u64 num_right{};
++    Clock::time_point next_summary{};
++};
 +
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/pass_check.cpp b/src/video_core/renderer_vulkan/pass_check.cpp
@@ -17112,7 +17427,7 @@ index afcd3d8..eecbe9a 100644
      while (wait() != vk::Result::eSuccess) {
          if (result == vk::Result::eTimeout) {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 99db695..a4dc64f 100644
+index 99db695..f030d90 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -4,9 +4,19 @@
@@ -17168,7 +17483,7 @@ index 99db695..a4dc64f 100644
      // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
      const auto& key = pipeline->GetGraphicsKey();
      const auto& regs = liverpool->regs;
-@@ -200,6 +222,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+@@ -200,42 +222,139 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
      if (!FilterDraw()) {
          return;
      }
@@ -17181,7 +17496,14 @@ index 99db695..a4dc64f 100644
  
      const auto& regs = liverpool->regs;
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
-@@ -211,31 +239,119 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+     if (!pipeline) {
+         return;
+     }
++    if (!particle_guard.IsReady(regs, *pipeline, pipeline_cache.LastGraphicsHash())) {
++        return;
++    }
+ 
+     PrepareRenderState(pipeline);
      if (!BindResources(pipeline)) {
          return;
      }
@@ -17312,7 +17634,7 @@ index 99db695..a4dc64f 100644
  
      ResetBindings();
      RetireIsolatedReadConstSnapshots();
-@@ -250,6 +366,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -250,6 +369,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
      if (!FilterDraw()) {
          return;
      }
@@ -17325,7 +17647,7 @@ index 99db695..a4dc64f 100644
  
      const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
      if (!pipeline) {
-@@ -261,8 +383,20 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -261,8 +386,20 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
          return;
      }
      const auto state = BeginRendering(pipeline);
@@ -17348,7 +17670,7 @@ index 99db695..a4dc64f 100644
      if (is_indexed) {
          buffer_cache.BindIndexBuffer(0);
      }
-@@ -278,7 +412,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
+@@ -278,7 +415,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
  
      pipeline->BindResources(set_writes, buffer_barriers, push_data);
      UpdateDynamicState(pipeline, is_indexed);
@@ -17357,7 +17679,7 @@ index 99db695..a4dc64f 100644
  
      // We can safely ignore both SGPR UD indices and results of fetch shader parsing, as vertex and
      // instance offsets will be automatically applied by Vulkan from indirect args buffer.
-@@ -316,8 +450,14 @@ void Rasterizer::DispatchDirect() {
+@@ -316,8 +453,14 @@ void Rasterizer::DispatchDirect() {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -17372,7 +17694,7 @@ index 99db695..a4dc64f 100644
          return;
      }
  
-@@ -335,7 +475,12 @@ void Rasterizer::DispatchDirect() {
+@@ -335,7 +478,12 @@ void Rasterizer::DispatchDirect() {
  
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
@@ -17385,7 +17707,7 @@ index 99db695..a4dc64f 100644
  
      ResetBindings();
  }
-@@ -346,8 +491,14 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -346,8 +494,14 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      scheduler.PopPendingOperations();
  
      const auto& cs_program = liverpool->GetCsRegs();
@@ -17400,7 +17722,7 @@ index 99db695..a4dc64f 100644
          return;
      }
  
-@@ -363,6 +514,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -363,6 +517,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
      const auto cmdbuf = scheduler.CommandBuffer();
      cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
      cmdbuf.dispatchIndirect(buffer->Handle(), base);
@@ -17410,7 +17732,7 @@ index 99db695..a4dc64f 100644
  
      ResetBindings();
  }
-@@ -378,14 +532,234 @@ void Rasterizer::Finish() {
+@@ -378,14 +535,235 @@ void Rasterizer::Finish() {
      scheduler.Finish();
  }
  
@@ -17624,6 +17946,7 @@ index 99db695..a4dc64f 100644
 +    small_readback.HandBack();
 +    frame_record.EndFrame();
 +    haze_watch.EndSubmit();
++    particle_guard.EndSubmit();
      if (fault_process_pending) {
          fault_process_pending = false;
          buffer_cache.ProcessFaultBuffer();
@@ -17647,7 +17970,7 @@ index 99db695..a4dc64f 100644
  }
  
  bool Rasterizer::BindResources(const Pipeline* pipeline) {
-@@ -405,6 +779,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -405,6 +783,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
      // Bind resource buffers and textures.
      Shader::Backend::Bindings binding{};
      push_data = MakeUserData(liverpool->regs);
@@ -17655,7 +17978,7 @@ index 99db695..a4dc64f 100644
      for (const auto* stage : pipeline->GetStages()) {
          if (!stage) {
              continue;
-@@ -414,11 +789,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+@@ -414,11 +793,15 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
          stage->PushUd(binding, push_data);
          BindBuffers(*stage, binding, push_data);
          BindTextures(*stage, binding);
@@ -17671,7 +17994,7 @@ index 99db695..a4dc64f 100644
          Common::RecursiveSharedLock lock{mapped_ranges_mutex};
          for (auto& range : mapped_ranges) {
              buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
-@@ -594,7 +973,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -594,7 +977,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
  
      for (const auto& desc : stage.buffers) {
          const auto vsharp = desc.GetSharp(stage);
@@ -17681,7 +18004,7 @@ index 99db695..a4dc64f 100644
              const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
              const auto buffer_id = buffer_cache.FindBuffer(vsharp.base_address, size);
              buffer_bindings.emplace_back(buffer_id, vsharp, size);
-@@ -648,6 +1028,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -648,6 +1032,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                  const auto lds_size = cs_program.SharedMemSize() * cs_program.NumWorkgroups();
                  const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
                  std::memset(data, 0, lds_size);
@@ -17689,7 +18012,7 @@ index 99db695..a4dc64f 100644
                  buffer_infos.emplace_back(lds_buffer.Handle(), offset, lds_size);
              } else if (instance.IsNullDescriptorSupported()) {
                  buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
-@@ -656,8 +1037,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -656,8 +1041,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                  buffer_infos.emplace_back(null_buffer.Handle(), 0, VK_WHOLE_SIZE);
              }
          } else {
@@ -17704,7 +18027,7 @@ index 99db695..a4dc64f 100644
              const u32 offset_aligned = Common::AlignDown(offset, alignment);
              const u32 adjust = offset - offset_aligned;
              ASSERT(adjust % 4 == 0);
-@@ -688,18 +1074,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
+@@ -688,18 +1078,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
  
  std::unique_ptr<VideoCore::Buffer> Rasterizer::IsolateReadConstGuestBuffer(VAddr addr, u64 size) {
      const u64 alloc_size = std::max<u64>(size, instance.NonCoherentAtomSize());
@@ -17727,7 +18050,7 @@ index 99db695..a4dc64f 100644
          const VkResult flush_result =
              vmaFlushAllocation(instance.GetAllocator(), isolated->buffer.allocation, 0, flush_size);
          ASSERT_MSG(flush_result == VK_SUCCESS, "vmaFlushAllocation failed: {}",
-@@ -752,6 +1136,53 @@ void Rasterizer::RetireIsolatedReadConstSnapshots() {
+@@ -752,6 +1140,53 @@ void Rasterizer::RetireIsolatedReadConstSnapshots() {
      isolated_readconst_buffers.clear();
  }
  
@@ -17781,7 +18104,7 @@ index 99db695..a4dc64f 100644
  void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
      image_bindings.clear();
      const u32 first_image_idx = image_infos.size();
-@@ -835,8 +1266,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -835,8 +1270,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              // The image is either bound as storage in a separate descriptor or bound as render
              // target in feedback loop. Depth images are excluded because they can't be bound as
              // storage and feedback loop doesn't make sense for them
@@ -17796,7 +18119,7 @@ index 99db695..a4dc64f 100644
                  image.Transit(instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                                        image.binding.is_target
                                    ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-@@ -864,11 +1299,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -864,11 +1303,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
              image.usage.storage |= is_storage;
              image.usage.texture |= !is_storage;
  
@@ -17817,7 +18140,7 @@ index 99db695..a4dc64f 100644
      u32 image_info_idx = first_image_idx;
      u32 image_binding_idx = 0;
      for (u32 array_size : image_descriptor_array_sizes) {
-@@ -908,11 +1352,165 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
+@@ -908,11 +1356,165 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
      }
  }
  
@@ -17984,7 +18307,7 @@ index 99db695..a4dc64f 100644
      state.width = instance.GetMaxFramebufferWidth();
      state.height = instance.GetMaxFramebufferHeight();
      state.num_layers = std::numeric_limits<u16>::max();
-@@ -920,7 +1518,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -920,7 +1522,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
      for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
          auto& [image_id, desc] = cb_descs[cb];
          if (!image_id) {
@@ -17997,7 +18320,7 @@ index 99db695..a4dc64f 100644
              continue;
          }
          auto* image = &texture_cache.GetImage(image_id);
-@@ -953,8 +1555,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -953,8 +1559,9 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                             desc.view_info.range);
          }
  
@@ -18009,7 +18332,7 @@ index 99db695..a4dc64f 100644
          state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
  
          const auto clear_value =
-@@ -984,24 +1587,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -984,24 +1591,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          texture_cache.TouchMeta(htile_address, slice, false);
          ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
  
@@ -18040,7 +18363,7 @@ index 99db695..a4dc64f 100644
          state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
  
          auto& attachment = state.depth_stencil_attachment;
-@@ -1021,14 +1612,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+@@ -1021,14 +1616,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
          }
  
          image.usage.depth_target = true;
@@ -18076,7 +18399,7 @@ index 99db695..a4dc64f 100644
      return state;
  }
  
-@@ -1099,7 +1709,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
+@@ -1099,7 +1713,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
                  .layerCount = sub_range.extent.layers,
              },
          .dstOffset = {0, 0, 0},
@@ -18085,7 +18408,7 @@ index 99db695..a4dc64f 100644
      };
      scheduler.CommandBuffer().copyImage(read_image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
                                          write_image.GetImage(),
-@@ -1113,6 +1723,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
+@@ -1113,6 +1727,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
  }
  
  void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
@@ -18098,7 +18421,7 @@ index 99db695..a4dc64f 100644
      buffer_cache.CopyBuffer(dst, src, num_bytes, dst_gds, src_gds);
  }
  
-@@ -1294,6 +1910,26 @@ void Rasterizer::UpdateViewportScissorState() const {
+@@ -1294,6 +1914,26 @@ void Rasterizer::UpdateViewportScissorState() const {
          });
      }
  
@@ -18126,10 +18449,10 @@ index 99db695..a4dc64f 100644
          // Vulkan requires providing at least one viewport.
          constexpr vk::Viewport empty_viewport = {
 diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
-index a1dc5fd..da78cf9 100644
+index a1dc5fd..cb3207c 100644
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.h
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
-@@ -12,7 +12,16 @@
+@@ -12,7 +12,17 @@
  #include "common/shared_first_mutex.h"
  #include "video_core/buffer_cache/buffer_cache.h"
  #include "video_core/page_manager.h"
@@ -18139,6 +18462,7 @@ index a1dc5fd..da78cf9 100644
 +#include "video_core/renderer_vulkan/full_cover.h"
 +#include "video_core/renderer_vulkan/haze_watch.h"
 +#include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
++#include "video_core/renderer_vulkan/particle_guard.h"
 +#include "video_core/renderer_vulkan/pass_check.h"
 +#include "video_core/renderer_vulkan/small_readback.h"
  #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -18146,7 +18470,7 @@ index a1dc5fd..da78cf9 100644
  #include "video_core/texture_cache/texture_cache.h"
  
  namespace AmdGpu {
-@@ -29,6 +38,9 @@ class Scheduler;
+@@ -29,6 +39,9 @@ class Scheduler;
  class RenderState;
  class GraphicsPipeline;
  
@@ -18156,7 +18480,7 @@ index a1dc5fd..da78cf9 100644
  class Rasterizer {
  public:
      explicit Rasterizer(const Instance& instance, Scheduler& scheduler,
-@@ -72,8 +84,14 @@ public:
+@@ -72,8 +85,14 @@ public:
      void CpSync();
      u64 Flush();
      void Finish();
@@ -18171,7 +18495,7 @@ index a1dc5fd..da78cf9 100644
      PipelineCache& GetPipelineCache() {
          return pipeline_cache;
      }
-@@ -90,6 +108,22 @@ public:
+@@ -90,6 +109,22 @@ public:
  private:
      void PrepareRenderState(const GraphicsPipeline* pipeline);
      RenderState BeginRendering(const GraphicsPipeline* pipeline);
@@ -18194,7 +18518,7 @@ index a1dc5fd..da78cf9 100644
      void Resolve();
      void DepthStencilCopy(bool is_depth, bool is_stencil);
      void EliminateFastClear();
-@@ -117,6 +151,24 @@ private:
+@@ -117,6 +152,24 @@ private:
          bound_images.clear();
      }
  
@@ -18219,7 +18543,7 @@ index a1dc5fd..da78cf9 100644
      bool IsComputeMetaClear(const Pipeline* pipeline);
      bool IsComputeImageCopy(const Pipeline* pipeline);
      bool IsComputeImageClear(const Pipeline* pipeline);
-@@ -138,6 +190,9 @@ private:
+@@ -138,6 +191,9 @@ private:
      using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
      std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
@@ -18229,7 +18553,7 @@ index a1dc5fd..da78cf9 100644
      boost::container::small_vector<vk::DescriptorImageInfo,
                                     Shader::NUM_IMAGES + Shader::NUM_SAMPLERS>
          image_infos;
-@@ -155,8 +210,44 @@ private:
+@@ -155,8 +211,45 @@ private:
      u32 isolated_readconst_hits{};
      using ImageBindingInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
      boost::container::small_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
@@ -18266,6 +18590,7 @@ index a1dc5fd..da78cf9 100644
 +    } sharpened;
 +    FrameRecord frame_record;
 +    HazeWatch haze_watch;
++    ParticleGuard particle_guard;
 +    PassCheck pass_check;
 +    DepthProbe depth_probe;
 +    FullCover full_cover;

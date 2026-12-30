@@ -70,9 +70,9 @@ jobs:
       - name: Fiber test on a simulated phone CPU
         if: steps.apk.outputs.cache-hit != 'true'
         run: tests/fiber/run.sh "$RUNNER_TEMP/work/core" "$RUNNER_TEMP/work/fex-build" "$(ls "$ANDROID_HOME/ndk/$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++)" 2>&1 | grep -v VENEER
-      - name: Report server and closed network tests
+      - name: Report server, closed network and flying pieces tests
         if: steps.apk.outputs.cache-hit != 'true'
-        run: tests/reports/run.sh && tests/network/run.sh "$RUNNER_TEMP/work/core"
+        run: tests/reports/run.sh && tests/network/run.sh "$RUNNER_TEMP/work/core" && tests/particles/run.sh "$RUNNER_TEMP/work/core"
       - name: Crash report test on a simulated phone CPU
         if: steps.apk.outputs.cache-hit != 'true'
         run: |
