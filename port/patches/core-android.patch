@@ -5459,10 +5459,10 @@ index 13733ed..44b135f 100644
  
 diff --git a/src/platform/catonix/careful_drawing.h b/src/platform/catonix/careful_drawing.h
 new file mode 100644
-index 0000000..6a8c1f5
+index 0000000..eada27d
 --- /dev/null
 +++ b/src/platform/catonix/careful_drawing.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,68 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -5505,16 +5505,24 @@ index 0000000..6a8c1f5
 +    return TrafficSwitch().load(std::memory_order_relaxed);
 +}
 +
++/// The player chose the newest and least proven way to run the game's graphics programs. Besides
++/// what is said below, compute shaders that only make pictures then get the freedom in the last bit
++/// of their maths that pixel shaders have had all along. Fixed for a run: saved programs differ.
++inline bool HasQuickPrograms() {
++    static const bool is_on = [] {
++        const char* const value = std::getenv("CATONIX_QUICK_PROGRAMS");
++        return !IsDrawingCareful() && value != nullptr && std::strcmp(value, "1") == 0;
++    }();
++    return is_on;
++}
++
 +/// Whether pixels may be thrown away by their depth before their shader has run, where Vulkan gives
 +/// the same picture either way. Off, such shaders write the depth that they have anyway, which
 +/// makes the GPU run them for hidden pixels too. That was once needed to keep the haze behind
 +/// clothes, before the real reason was found, see DepthStore in drop_form.h. The player turns it
 +/// on, and TrafficTrial then measures it.
 +inline std::atomic<bool>& QuickDepthSwitch() {
-+    static std::atomic<bool> is_quick = [] {
-+        const char* const value = std::getenv("CATONIX_QUICK_DEPTH");
-+        return !IsDrawingCareful() && value != nullptr && std::strcmp(value, "1") == 0;
-+    }();
++    static std::atomic<bool> is_quick = HasQuickPrograms();
 +    return is_quick;
 +}
 +
@@ -8040,7 +8048,7 @@ index b0ddd58..b1e8d02 100644
          ids.push_back(result_i);
      }
 diff --git a/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
-index 2d088a4..64060ad 100644
+index 2d088a4..cc0005c 100644
 --- a/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
 +++ b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
 @@ -1,6 +1,7 @@
@@ -8051,14 +8059,14 @@ index 2d088a4..64060ad 100644
  #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
  #include "shader_recompiler/backend/spirv/fma_split_diag.h"
  #include "shader_recompiler/backend/spirv/recip_refine_fix.h"
-@@ -9,10 +10,34 @@
+@@ -9,10 +10,32 @@
  namespace Shader::Backend::SPIRV {
  
  Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
 -    ctx.Decorate(op, spv::Decoration::NoContraction);
 +    // A pixel's colour bears the last bit of a multiply-add. Positions don't: two shaders that
 +    // place the same triangle have to agree on its depth.
-+    if (ctx.l_stage != LogicalStage::Fragment || !Platform::Catonix::AreConstantsUniform()) {
++    if (!ctx.OnlyMakesColour() || !Platform::Catonix::AreConstantsUniform()) {
 +        ctx.Decorate(op, spv::Decoration::NoContraction);
 +    }
      return op;
@@ -8068,17 +8076,15 @@ index 2d088a4..64060ad 100644
 +/// none afterwards. Shaders count on that. The usual instructions leave it open, and a driver that
 +/// was told not to care about such values then lets them through.
 +static Id Lesser(EmitContext& ctx, Id a, Id b) {
-+    return ctx.l_stage == LogicalStage::Fragment ? ctx.OpNMin(ctx.F32[1], a, b)
-+                                                 : ctx.OpFMin(ctx.F32[1], a, b);
++    return ctx.OnlyMakesColour() ? ctx.OpNMin(ctx.F32[1], a, b) : ctx.OpFMin(ctx.F32[1], a, b);
 +}
 +
 +static Id Greater(EmitContext& ctx, Id a, Id b) {
-+    return ctx.l_stage == LogicalStage::Fragment ? ctx.OpNMax(ctx.F32[1], a, b)
-+                                                 : ctx.OpFMax(ctx.F32[1], a, b);
++    return ctx.OnlyMakesColour() ? ctx.OpNMax(ctx.F32[1], a, b) : ctx.OpFMax(ctx.F32[1], a, b);
 +}
 +
 +static Id Limited(EmitContext& ctx, Id value, Id low, Id high) {
-+    if (ctx.l_stage != LogicalStage::Fragment) {
++    if (!ctx.OnlyMakesColour()) {
 +        return ctx.OpFClamp(ctx.F32[1], value, low, high);
 +    }
 +    return ctx.OpNMin(ctx.F32[1], ctx.OpNMax(ctx.F32[1], value, low), high);
@@ -8087,7 +8093,7 @@ index 2d088a4..64060ad 100644
  Id EmitFPAbs32(EmitContext& ctx, Id value) {
      return ctx.OpFAbs(ctx.F32[1], value);
  }
-@@ -52,7 +77,7 @@ Id EmitFPFma64(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
+@@ -52,7 +75,7 @@ Id EmitFPFma64(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
  }
  
  Id EmitFPMax32(EmitContext& ctx, Id a, Id b) {
@@ -8096,7 +8102,7 @@ index 2d088a4..64060ad 100644
  }
  
  Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
-@@ -60,7 +85,7 @@ Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
+@@ -60,7 +83,7 @@ Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
  }
  
  Id EmitFPMin32(EmitContext& ctx, Id a, Id b) {
@@ -8105,7 +8111,7 @@ index 2d088a4..64060ad 100644
  }
  
  Id EmitFPMin64(EmitContext& ctx, Id a, Id b) {
-@@ -71,22 +96,22 @@ Id EmitFPMinTri32(EmitContext& ctx, Id a, Id b, Id c) {
+@@ -71,22 +94,22 @@ Id EmitFPMinTri32(EmitContext& ctx, Id a, Id b, Id c) {
      if (ctx.profile.supports_trinary_minmax) {
          return ctx.OpFMin3AMD(ctx.F32[1], a, b, c);
      }
@@ -8132,7 +8138,7 @@ index 2d088a4..64060ad 100644
  }
  
  Id EmitFPMul32(EmitContext& ctx, IR::Inst* inst, Id a, Id b) {
-@@ -174,7 +199,7 @@ Id EmitFPSqrt(EmitContext& ctx, Id value) {
+@@ -174,7 +197,7 @@ Id EmitFPSqrt(EmitContext& ctx, Id value) {
  Id EmitFPSaturate32(EmitContext& ctx, Id value) {
      const Id zero{ctx.ConstF32(f32{0.0})};
      const Id one{ctx.ConstF32(f32{1.0})};
@@ -8141,7 +8147,7 @@ index 2d088a4..64060ad 100644
  }
  
  Id EmitFPSaturate64(EmitContext& ctx, Id value) {
-@@ -184,7 +209,7 @@ Id EmitFPSaturate64(EmitContext& ctx, Id value) {
+@@ -184,7 +207,7 @@ Id EmitFPSaturate64(EmitContext& ctx, Id value) {
  }
  
  Id EmitFPClamp32(EmitContext& ctx, Id value, Id min_value, Id max_value) {
@@ -8652,18 +8658,19 @@ index dcb75bc..76c598c 100644
              .is_storage = is_storage,
              .mip_fallback_mode = mip_fallback_mode,
 diff --git a/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
-index b5a416a..ea2a538 100644
+index b5a416a..b399f32 100644
 --- a/src/shader_recompiler/backend/spirv/spirv_emit_context.h
 +++ b/src/shader_recompiler/backend/spirv/spirv_emit_context.h
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
  #include <unordered_map>
  #include <sirit/sirit.h>
  
++#include "platform/catonix/careful_drawing.h"
 +#include "platform/catonix/drop_form.h"
  #include "shader_recompiler/backend/bindings.h"
  #include "shader_recompiler/info.h"
  #include "shader_recompiler/ir/value.h"
-@@ -84,6 +85,27 @@ public:
+@@ -84,6 +86,36 @@ public:
                        : AddLocalVariable(pointer_type_id, storage_class, initializer);
      }
  
@@ -8672,6 +8679,15 @@ index b5a416a..ea2a538 100644
 +        return stage == Stage::Vertex && l_stage == LogicalStage::Vertex &&
 +               runtime_info.vs_info.layer_from_instance &&
 +               !info.stores.GetAny(IR::Attribute::RenderTargetIndex);
++    }
++
++    /// True when only a colour bears the last bit of the shader's maths.
++    [[nodiscard]] bool OnlyMakesColour() const {
++        if (l_stage == LogicalStage::Fragment) {
++            return true;
++        }
++        return l_stage == LogicalStage::Compute && Platform::Catonix::HasQuickPrograms() &&
++               info.OnlyWritesPictures();
 +    }
 +
 +    /// True when the pixel shader has to write the depth that the GPU found anyway.
@@ -8684,14 +8700,14 @@ index b5a416a..ea2a538 100644
 +               ((drops & Platform::Catonix::DropsWithOwnDepth) != 0 && info.has_discard);
 +    }
 +
-+    /// From a pixel of the picture that the shader knows to one of the smaller picture there is, see
-+    /// platform/catonix/scene_size.h.
++    /// From a pixel of the picture that the shader knows to one of the smaller picture there is,
++    /// see platform/catonix/scene_size.h.
 +    [[nodiscard]] Id ToHostTexel(u32 handle, Id coords);
 +
      [[nodiscard]] Id DefineVariable(Id type, std::optional<spv::BuiltIn> builtin,
                                      spv::StorageClass storage_class,
                                      std::optional<Id> initializer = std::nullopt) {
-@@ -183,11 +205,7 @@ public:
+@@ -183,11 +215,7 @@ public:
      Id EmitFlatbufferLoad(Id flatbuf_offset) {
          const auto& flatbuf_buffer{buffers[flatbuf_index]};
          ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
@@ -8704,7 +8720,7 @@ index b5a416a..ea2a538 100644
      }
  
      Info& info;
-@@ -256,11 +274,14 @@ public:
+@@ -256,11 +284,14 @@ public:
      Id instance_id{};
      Id push_data_block{};
      Id base_vertex{};
@@ -8719,7 +8735,7 @@ index b5a416a..ea2a538 100644
      Id sample_index{};
      Id clip_distances{};
      Id cull_distances{};
-@@ -303,6 +324,7 @@ public:
+@@ -303,6 +334,7 @@ public:
          Id image_type;
          AmdGpu::ImageType view_type;
          bool is_1d_hosted_as_2d = false;
@@ -8727,7 +8743,7 @@ index b5a416a..ea2a538 100644
          bool is_integer = false;
          bool is_storage = false;
          MipStorageFallbackMode mip_fallback_mode{};
-@@ -336,6 +358,8 @@ public:
+@@ -336,6 +368,8 @@ public:
          BufferType buffer_type;
          std::array<Id, u32(PointerSize::NumClass)> offsets;
          std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
@@ -8736,7 +8752,7 @@ index b5a416a..ea2a538 100644
  
          template <class Self>
          auto& Alias(this Self& self, PointerType alias) {
-@@ -348,6 +372,9 @@ public:
+@@ -348,6 +382,9 @@ public:
          }
      };
  
@@ -8948,12 +8964,14 @@ index d5d0585..cd7b902 100644
      }
  }
 diff --git a/src/shader_recompiler/info.h b/src/shader_recompiler/info.h
-index 87c9319..97c8c06 100644
+index 87c9319..5bc517c 100644
 --- a/src/shader_recompiler/info.h
 +++ b/src/shader_recompiler/info.h
-@@ -4,7 +4,9 @@
+@@ -3,8 +3,11 @@
+ 
  #pragma once
  
++#include <algorithm>
  #include <bit>
 +#include <bitset>
  #include <span>
@@ -8961,7 +8979,7 @@ index 87c9319..97c8c06 100644
  #include <vector>
  #include <boost/container/static_vector.hpp>
  #include "common/assert.h"
-@@ -131,6 +133,10 @@ struct Info : InfoPersistent {
+@@ -131,8 +134,18 @@ struct Info : InfoPersistent {
  
      ReadConstType readconst_types{};
      CopyShaderData gs_copy_data;
@@ -8971,8 +8989,16 @@ index 87c9319..97c8c06 100644
 +    std::string_view gs_blocker;
      u32 uses_patches{};
  
++    /// True when pictures are all that the shader leaves behind.
++    bool OnlyWritesPictures() const {
++        const auto is_written = [](const auto& resource) { return resource.is_written; };
++        return std::ranges::any_of(images, is_written) && std::ranges::none_of(buffers, is_written);
++    }
++
      VAddr pgm_base;
-@@ -155,6 +161,7 @@ struct Info : InfoPersistent {
+     bool has_storage_images{};
+     bool has_discard{};
+@@ -155,6 +168,7 @@ struct Info : InfoPersistent {
      bool translation_failed{};
  
      std::array<Interpolation, IR::NumParams> fs_interpolation{};
@@ -15397,7 +15423,7 @@ index d2faec8..8aabe8a 100644
      }
      Refresh();
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..5d3c240 100644
+index b0ce8a3..e18eb3c 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -14,17 +14,36 @@
@@ -16341,7 +16367,7 @@ index b0ce8a3..5d3c240 100644
          if (!bind_stage(Stage::Geometry, LogicalStage::Geometry)) {
              return false;
          }
-@@ -637,18 +1380,28 @@ bool PipelineCache::RefreshComputeKey() {
+@@ -637,18 +1380,31 @@ bool PipelineCache::RefreshComputeKey() {
  vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                                const std::span<const u32>& code, size_t perm_idx,
                                                Shader::Backend::Bindings& binding) {
@@ -16352,7 +16378,10 @@ index b0ce8a3..5d3c240 100644
  
      const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
      auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
-+    if (info.stage == Stage::Fragment &&
++    const bool is_picture_compute = info.stage == Stage::Compute &&
++                                    Platform::Catonix::HasQuickPrograms() &&
++                                    info.OnlyWritesPictures();
++    if ((info.stage == Stage::Fragment || is_picture_compute) &&
 +        instance.GetDriverID() == vk::DriverId::eQualcommProprietary) {
 +        // Under the PS4's exact float rules this driver gives every pixel the position of one spot,
 +        // so shadows, lights and whole passes come out as one flat colour. Without them it works.
@@ -16372,7 +16401,7 @@ index b0ce8a3..5d3c240 100644
          using namespace Common::FS;
          const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
          if (!std::filesystem::exists(dump_dir)) {
-@@ -675,6 +1428,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -675,6 +1431,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      } else {
          module = CompileSPV(spv, instance.GetDevice());
      }
@@ -16651,18 +16680,19 @@ index 11fd8bb..52bd2a2 100644
      [[nodiscard]] std::string GetDebugString() const;
  
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index ebfbe61..0a96cb3 100644
+index ebfbe61..2ce9aa1 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,8 @@
  
  #include "common/serdes.h"
  #include "core/emulator_settings.h"
++#include "platform/catonix/careful_drawing.h"
 +#include "platform/catonix/uniform_constants.h"
  #include "shader_recompiler/frontend/fetch_shader.h"
  #include "shader_recompiler/info.h"
  #include "video_core/cache_storage.h"
-@@ -14,9 +15,10 @@
+@@ -14,9 +16,11 @@
  
  namespace Serialization {
  /* You should increment versions below once corresponding serialization scheme is changed. */
@@ -16671,12 +16701,13 @@ index ebfbe61..0a96cb3 100644
 -static constexpr u32 PipelineKeyVersion = 2u;
 +/// A saved shader fits only the kind of buffer that it was translated for.
 +static u32 Version() {
-+    return Platform::Catonix::AreConstantsUniform() ? 11u : 10u;
++    const u32 looser = Platform::Catonix::HasQuickPrograms() ? 2 : 0;
++    return looser + (Platform::Catonix::AreConstantsUniform() ? 11u : 10u);
 +}
  } // namespace Serialization
  
  namespace Vulkan {
-@@ -30,7 +32,7 @@ void RegisterPipelineData(const ComputePipelineKey& key,
+@@ -30,7 +34,7 @@ void RegisterPipelineData(const ComputePipelineKey& key,
      Serialization::Archive ar{};
      Serialization::Writer pldata{ar};
  
@@ -16685,7 +16716,7 @@ index ebfbe61..0a96cb3 100644
      pldata.Write(u32{1}); // compute
  
      key.Serialize(ar);
-@@ -49,7 +51,7 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
+@@ -49,7 +53,7 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
      Serialization::Archive ar{};
      Serialization::Writer pldata{ar};
  
@@ -16694,7 +16725,7 @@ index ebfbe61..0a96cb3 100644
      pldata.Write(u32{0}); // graphics
  
      key.Serialize(ar);
-@@ -70,8 +72,8 @@ void RegisterShaderMeta(const Shader::Info& info,
+@@ -70,8 +74,8 @@ void RegisterShaderMeta(const Shader::Info& info,
      Serialization::Archive ar;
      Serialization::Writer meta{ar};
  
@@ -16705,7 +16736,7 @@ index ebfbe61..0a96cb3 100644
  
      meta.Write(perm_hash);
      meta.Write(perm_idx);
-@@ -100,13 +102,13 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
+@@ -100,13 +104,13 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
  
      u32 meta_version{};
      meta.Read(meta_version);
@@ -16721,7 +16752,7 @@ index ebfbe61..0a96cb3 100644
          return false;
      }
  
-@@ -164,9 +166,9 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+@@ -164,9 +168,9 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
      const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
      ASSERT(is_new);
  
@@ -16734,7 +16765,7 @@ index ebfbe61..0a96cb3 100644
  
      infos.fill(nullptr);
      modules.fill(nullptr);
-@@ -240,7 +242,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+@@ -240,7 +244,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
      ASSERT(is_new);
  
      it.value() = std::make_unique<GraphicsPipeline>(
@@ -16743,7 +16774,7 @@ index ebfbe61..0a96cb3 100644
          runtime_infos, fetch_shader, modules, sdata, true);
  
      infos.fill(nullptr);
-@@ -301,7 +303,7 @@ void PipelineCache::WarmUp() {
+@@ -301,7 +305,7 @@ void PipelineCache::WarmUp() {
          return;
      }
  
@@ -16752,7 +16783,7 @@ index ebfbe61..0a96cb3 100644
      // Cached Shader::Info / pipeline keys can embed guest pointers. Reloading
      // them under FEX SIGSEGVs the host (Driveclub CUSA00093: read 0x6fc40c3ee0
      // immediately after swapchain + ImGui init). Compile on demand instead.
-@@ -333,33 +335,33 @@ void PipelineCache::WarmUp() {
+@@ -333,33 +337,33 @@ void PipelineCache::WarmUp() {
      u32 num_pipelines{};
      u32 num_total_pipelines{};
  

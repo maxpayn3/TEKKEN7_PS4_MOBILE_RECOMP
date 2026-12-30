@@ -117,7 +117,7 @@ public final class MainActivity extends Activity {
         fill(size, java.util.Arrays.asList(Prefs.SIZES), prefs.size(), prefs::size);
         graphics.addView(size);
         graphics.addView(toggle("Fewer drawing breaks (same picture, faster)", prefs.saveTraffic(), prefs::saveTraffic));
-        graphics.addView(toggle("Skip hidden pixels sooner (new, to be tested)", prefs.quickDepth(), prefs::quickDepth));
+        graphics.addView(toggle("Faster graphics programs (new, to be tested)", prefs.quickPrograms(), prefs::quickPrograms));
         graphics.addView(toggle("Frame skip (draws every second frame, so the match runs faster)",
                 prefs.frameSkip(), prefs::frameSkip));
 
