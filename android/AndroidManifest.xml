@@ -53,6 +53,12 @@
             android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:preferMinimalPostProcessing="true" />
 
+        <activity
+            android:name=".PadEditActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode" />
+
         <!-- A process of its own again: whatever goes wrong while converting stays there. -->
         <activity
             android:name=".ConvertActivity"

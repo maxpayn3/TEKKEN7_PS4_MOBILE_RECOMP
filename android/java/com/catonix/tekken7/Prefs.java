@@ -79,6 +79,13 @@ final class Prefs {
     boolean touch() { return p.getBoolean("touch", true); }
     void touch(boolean v) { p.edit().putBoolean("touch", v).apply(); }
 
+    /** The run after which the player was asked for a report, by the time of its status file. */
+    long askedAbout() { return p.getLong("asked_about", 0); }
+    void askedAbout(long v) { p.edit().putLong("asked_about", v).apply(); }
+    /** Where the player put the buttons on the screen, see PadLayout. Empty for the standard. */
+    String padLayout() { return p.getString("pad_layout", ""); }
+    void padLayout(String v) { p.edit().putString("pad_layout", v).commit(); } // the game runs in a process of its own
+
     /** XDG_DATA_HOME of the core; it keeps its own files in shadPS4 below it. */
     static File dataHome(Context c) { return new File(c.getFilesDir(), "core"); }
     static File coreDir(Context c) { return new File(dataHome(c), "shadPS4"); }

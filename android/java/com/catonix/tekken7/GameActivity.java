@@ -119,7 +119,8 @@ public final class GameActivity extends SDLActivity {
         if (mBrokenLibraries) return;
         CatonixVirtualPad.install();
         if (prefs.touch()) {
-            addContentView(new TouchPadView(this), new ViewGroup.LayoutParams(
+            touchPad = new TouchPadView(this, prefs.padLayout(), false);
+            addContentView(touchPad, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
     }
@@ -127,6 +128,19 @@ public final class GameActivity extends SDLActivity {
     /** The manifest already fixes landscape. SDL would let its resizable window turn to portrait. */
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+    }
+
+    private TouchPadView touchPad;
+
+    private static boolean isFromController(android.view.InputEvent event) {
+        return event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD)
+                || event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if (touchPad != null && isFromController(event)) touchPad.hideForController();
+        return super.dispatchGenericMotionEvent(event);
     }
 
     private final Map<String, String> env = new HashMap<>();
@@ -148,6 +162,7 @@ public final class GameActivity extends SDLActivity {
             if (event.getAction() == KeyEvent.ACTION_UP) askQuit();
             return true;
         }
+        if (touchPad != null && isFromController(event)) touchPad.hideForController();
         return super.dispatchKeyEvent(event);
     }
 

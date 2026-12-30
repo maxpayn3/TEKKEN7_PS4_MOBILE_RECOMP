@@ -81,6 +81,10 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh();
+        // Android takes a moment to note how the game's process ended.
+        play.postDelayed(() -> {
+            if (!isDestroyed() && hasWindowFocus()) offerReport();
+        }, 1000);
     }
 
     private View build() {
@@ -91,6 +95,8 @@ public final class MainActivity extends Activity {
         head.setTypeface(null, android.graphics.Typeface.BOLD);
         page.addView(head);
         page.addView(text("Test build " + LogExport.version(this) + ". Uses your own PS4 files, on this phone only.", 13, SOFT));
+
+        page.addView(text("Free from CATONIX. Never pay for this app.", 14, LIME));
 
         LinearLayout folder = card(page, "Game folder");
         game = text("", 15, Color.WHITE);
@@ -114,9 +120,15 @@ public final class MainActivity extends Activity {
         graphics.addView(toggle("Frame skip (draws every second frame, so the match runs faster)",
                 prefs.frameSkip(), prefs::frameSkip));
 
+        LinearLayout controls = card(page, "Controls");
+        controls.addView(toggle("Touch buttons", prefs.touch(), prefs::touch));
+        controls.addView(button("Move and resize the touch buttons", false,
+                v -> startActivity(new Intent(this, PadEditActivity.class))));
+        controls.addView(text("A Bluetooth or USB controller works as player 1 as soon as it is connected. The touch "
+                + "buttons hide while you use it and come back when you touch the screen.", 13, SOFT));
+
         LinearLayout test = card(page, "Test settings");
         test.addView(toggle("Show FPS", prefs.fps(), prefs::fps));
-        test.addView(toggle("Touch controls", prefs.touch(), prefs::touch));
         test.addView(toggle("Careful drawing (slower, only if the picture looks wrong)",
                 prefs.carefulDrawing(), prefs::carefulDrawing));
         test.addView(toggle("Fast CPU mode (quicker, may crash)", prefs.fastCpu(), prefs::fastCpu));
@@ -141,6 +153,7 @@ public final class MainActivity extends Activity {
         lastRun = text("", 14, Color.WHITE);
         last.addView(lastRun);
         last.addView(button("Save logs to Download", false, v -> saveLogs()));
+        last.addView(button("Send a report", false, v -> sendReport()));
 
         page.addView(button("Credits and licences", false, v -> credits()));
 
@@ -349,10 +362,42 @@ public final class MainActivity extends Activity {
 
     private void saveLogs() {
         try {
-            toast("Saved to Download: " + LogExport.toDownloads(this));
+            toast("Saved to Download: " + LogExport.toDownloads(this).name);
         } catch (IOException e) {
             toast("Logs not saved: " + e.getMessage());
         }
+    }
+
+    /** Hands the logs to an app that the player picks. This app itself has no internet access. */
+    private void sendReport() {
+        try {
+            LogExport.Saved saved = LogExport.toDownloads(this);
+            Intent send = new Intent(Intent.ACTION_SEND).setType("application/zip")
+                    .putExtra(Intent.EXTRA_STREAM, saved.uri)
+                    .putExtra(Intent.EXTRA_SUBJECT, "Tekken 7 CATONIX " + LogExport.version(this) + " report")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(send, "Send the report with"));
+        } catch (IOException e) {
+            toast("No report was made: " + e.getMessage());
+        }
+    }
+
+    /** Asks once after a crash. Nothing leaves the phone unless the player picks where it goes. */
+    private void offerReport() {
+        File f = Prefs.statusFile(this);
+        String status = lastStatus();
+        if (status.isEmpty() || prefs.askedAbout() == f.lastModified()) return;
+        ApplicationExitInfo exit = LogExport.lastGameExit(this);
+        if (exit != null && exit.getTimestamp() < f.lastModified() - 1000) exit = null;
+        if (!RunReport.crashed(status, exit == null ? -1 : exit.getReason())) return;
+        prefs.askedAbout(f.lastModified());
+        new AlertDialog.Builder(this)
+                .setTitle("The game crashed")
+                .setMessage("Do you want to send a report? It holds the log of this run, your phone's model, the app's "
+                        + "version and your settings. It holds no game files and no personal files.")
+                .setPositiveButton("Send a report", (d, w) -> sendReport())
+                .setNegativeButton("Not now", null)
+                .show();
     }
 
     private void credits() {

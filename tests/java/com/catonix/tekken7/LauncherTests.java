@@ -35,6 +35,26 @@ public final class LauncherTests {
         Files.copy(new File(game, "eboot.bin").toPath(), empty.resolve("eboot.bin"), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         check("no param.sfo", GameCheck.Problem.NO_PARAM, GameCheck.inspect(empty.toFile()).problem);
 
+        check("a crash is worth a report", true, RunReport.crashed("stage=RUNNING\nerror=CRASH detail=x", -1));
+        check("a lost drive is not", false, RunReport.crashed("error=DRIVE_LOST\nerror=CORE_STOPPED", -1));
+        check("closing the game is not", false, RunReport.crashed("stage=RUNNING\nstage=FIRST_FRAME", RunReport.REASON_USER_REQUESTED));
+        check("running out of memory is", true, RunReport.crashed("stage=RUNNING", RunReport.REASON_LOW_MEMORY));
+
+        PadLayout pad = PadLayout.standard(2.2f);
+        check("the standard has every button", PadLayout.NAMES.length, pad.spots.size());
+        check("a finger on a button finds it", "circle", pad.at(pad.spots.get("circle").x, pad.spots.get("circle").y, 2.2f));
+        check("a finger in the middle finds none", null, pad.at(0.5f, 0.4f, 2.2f));
+        pad.move("l1", 0.4f, 0.5f);
+        pad.resize("l1", 1.1f);
+        pad.fade(-20);
+        check("a layout comes back as it was kept", pad.text(), PadLayout.parse(pad.text(), 2.2f).text());
+        pad.move("l1", 7f, -3f);
+        for (int i = 0; i < 40; i++) pad.resize("dpad", 1.1f);
+        check("buttons stay on the screen", true, pad.spots.get("l1").x <= 0.99f && pad.spots.get("l1").y >= 0.02f && pad.spots.get("dpad").r <= 0.32f);
+        String standard = PadLayout.standard(2.2f).text();
+        check("a layout that can't be read changes nothing", standard,
+                PadLayout.parse("cross=1,2;l1=a,b,c;r9=0.1,0.1,0.1;opacity=x;dpad=NaN,0.1,0.1;;=", 2.2f).text());
+
         byte[] elf = Files.readAllBytes(new File(game, "eboot.bin").toPath());
         check("container without protection", GameCheck.Problem.NONE, GameCheck.checkHeader(container(elf, 0x800)));
         check("protected container", GameCheck.Problem.PROTECTED, GameCheck.checkHeader(container(elf, 0x802)));

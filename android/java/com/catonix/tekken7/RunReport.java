@@ -9,6 +9,15 @@ final class RunReport {
 
     private RunReport() {}
 
+    /** True when the app itself failed, not the drive and not the player. */
+    static boolean crashed(String status, int reason) {
+        String s = "\n" + status;
+        if (s.contains("\nerror=DRIVE_LOST") || s.contains("\nerror=GAME_READ_FAILED")
+                || s.contains("\nerror=GAME_OPEN_FAILED") || s.contains("\nerror=CONTENT_INVALID")) return false;
+        return s.contains("\nerror=CRASH") || s.contains("\nerror=CORE_STOPPED") || reason == REASON_CRASH
+                || reason == REASON_CRASH_NATIVE || reason == REASON_ANR || reason == REASON_LOW_MEMORY;
+    }
+
     static String describe(String status, int reason) {
         String s = "\n" + status;
         if (s.contains("\nerror=DRIVER_LOAD_FAILED")) return "The chosen driver didn't load. Pick another one.";

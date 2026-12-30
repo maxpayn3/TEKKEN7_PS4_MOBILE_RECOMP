@@ -35,7 +35,17 @@ final class LogExport {
 
     private LogExport() {}
 
-    static String toDownloads(Context c) throws IOException {
+    static final class Saved {
+        final String name;
+        final Uri uri;
+
+        Saved(String name, Uri uri) {
+            this.name = name;
+            this.uri = uri;
+        }
+    }
+
+    static Saved toDownloads(Context c) throws IOException {
         String name = "Tekken7_CATONIX_logs_"
                 + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".zip";
         ContentResolver resolver = c.getContentResolver();
@@ -65,7 +75,7 @@ final class LogExport {
         v.clear();
         v.put(MediaStore.Downloads.IS_PENDING, 0);
         resolver.update(uri, v, null, null);
-        return name;
+        return new Saved(name, uri);
     }
 
     /** Removes the game folder's own path and any other shared-storage path from a text. */
@@ -131,7 +141,10 @@ final class LogExport {
                 + "\npicture size: " + Prefs.SIZES[p.size()]
                 + "\n3d picture: " + p.pictureNote()
                 + "\ngame folder: " + (p.sourceNote().isEmpty() ? "not picked" : p.sourceNote())
-                + "\nfast cpu: " + p.fastCpu() + "\n";
+                + "\nfast cpu: " + p.fastCpu() + "\nconverted code: " + p.convertedCode()
+                + "\nfewer breaks: " + p.saveTraffic() + "\nframe skip: " + p.frameSkip()
+                + "\ncareful drawing: " + p.carefulDrawing()
+                + "\ntouch buttons: " + (p.touch() ? p.padLayout().isEmpty() ? "standard" : "arranged" : "off") + "\n";
     }
 
     static String version(Context c) {

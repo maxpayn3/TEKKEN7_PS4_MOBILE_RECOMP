@@ -14,7 +14,8 @@ import org.libsdl.app.CatonixVirtualPad;
 
 /**
  * A plain PS4 pad for testing: d-pad, four face buttons, L1 L2 R1 R2, Touchpad and Options.
- * The d-pad gives diagonals, which Tekken needs, and a finger can slide between buttons.
+ * The d-pad gives diagonals, which Tekken needs, and a finger can slide between buttons. The player can
+ * arrange them, see PadEditActivity.
  */
 @SuppressLint("ViewConstructor")
 final class TouchPadView extends View {
@@ -47,7 +48,7 @@ final class TouchPadView extends View {
     private final Button r2 = new Button("R2", 0, AXIS_R2);
     private final Button touch = new Button("PAD", KeyEvent.KEYCODE_BUTTON_SELECT, -1);
     private final Button options = new Button("OPT", KeyEvent.KEYCODE_BUTTON_START, -1);
-    private final Button[] buttons = {cross, circle, square, triangle, l1, r1, l2, r2, touch, options};
+    private final Button[] buttons = {cross, circle, square, triangle, l1, r1, l2, r2, touch, options}; // as in PadLayout.NAMES
 
     private final SparseArray<float[]> fingers = new SparseArray<>();
     private int dpadFinger = -1;
@@ -57,32 +58,79 @@ final class TouchPadView extends View {
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-    TouchPadView(Context context) {
+    private PadLayout layout;
+    private final String kept;
+    /** The button that is being moved, when the player arranges them. */
+    private final boolean editing;
+    private String chosen = "cross";
+    private boolean dragging;
+    private boolean hidden;
+
+    TouchPadView(Context context, String kept, boolean editing) {
         super(context);
+        this.kept = kept;
+        this.editing = editing;
         line.setStyle(Paint.Style.STROKE);
-        line.setColor(0x99FFFFFF);
-        text.setColor(0xCCFFFFFF);
         text.setTextAlign(Paint.Align.CENTER);
     }
 
     @Override
     protected void onSizeChanged(int w, int h, int oldW, int oldH) {
-        float u = h / 100f; // one percent of the height
-        line.setStrokeWidth(u * 0.35f);
-        dr = u * 21;
-        dx = u * 30;
-        dy = h - u * 31;
-        float fx = w - u * 30, fy = h - u * 31, step = u * 13.5f, r = u * 8.2f;
-        place(cross, fx, fy + step, r);
-        place(circle, fx + step, fy, r);
-        place(square, fx - step, fy, r);
-        place(triangle, fx, fy - step, r);
-        place(l1, u * 19, u * 37, u * 7);
-        place(l2, u * 19, u * 21, u * 7);
-        place(r1, w - u * 19, u * 37, u * 7);
-        place(r2, w - u * 19, u * 21, u * 7);
-        place(touch, w / 2f - u * 13, h - u * 8, u * 5);
-        place(options, w / 2f + u * 13, h - u * 8, u * 5);
+        if (w <= 0 || h <= 0) return;
+        line.setStrokeWidth(h * 0.0035f);
+        layout = PadLayout.parse(layout == null ? kept : layout.text(), (float) w / h);
+        place();
+    }
+
+    /** Puts everything where the layout says. */
+    private void place() {
+        int w = getWidth(), h = getHeight();
+        PadLayout.Spot d = layout.spots.get("dpad");
+        dx = d.x * w;
+        dy = d.y * h;
+        dr = d.r * h;
+        for (int i = 0; i < buttons.length; i++) {
+            PadLayout.Spot s = layout.spots.get(PadLayout.NAMES[i + 1]);
+            place(buttons[i], s.x * w, s.y * h, s.r * h);
+        }
+        invalidate();
+    }
+
+    /** What the player has arranged, to be kept. */
+    String layoutText() {
+        return layout == null ? kept : layout.text();
+    }
+
+    void resetLayout() {
+        layout = PadLayout.standard((float) getWidth() / getHeight());
+        place();
+    }
+
+    void resizeChosen(float factor) {
+        layout.resize(chosen, factor);
+        place();
+    }
+
+    void fade(int by) {
+        layout.fade(by);
+        invalidate();
+    }
+
+    /** A real controller is in use, so the buttons leave the picture until the screen is touched. */
+    void hideForController() {
+        if (!hidden) {
+            hidden = true;
+            invalidate();
+        }
+    }
+
+    private int faded(int color) {
+        return Color.argb(Math.min(255, Color.alpha(color) * layout.opacity / PadLayout.DEFAULT_OPACITY),
+                Color.red(color), Color.green(color), Color.blue(color));
+    }
+
+    private int ring(String name) {
+        return editing && name.equals(chosen) ? 0xFF97D700 : faded(0x99FFFFFF);
     }
 
     private static void place(Button b, float x, float y, float r) {
@@ -93,21 +141,25 @@ final class TouchPadView extends View {
 
     @Override
     protected void onDraw(Canvas c) {
-        fill.setColor(0x33000000);
+        if (hidden || layout == null) return;
+        fill.setColor(faded(0x33000000));
+        line.setColor(ring("dpad"));
         c.drawCircle(dx, dy, dr, fill);
         c.drawCircle(dx, dy, dr, line);
         String[] arrows = {"▲", "▼", "◀", "▶"};
         float[][] at = {{0, -0.66f}, {0, 0.66f}, {-0.66f, 0}, {0.66f, 0}};
         text.setTextSize(dr * 0.42f);
         for (int i = 0; i < 4; i++) {
-            text.setColor((dpad & (1 << i)) != 0 ? 0xFF97D700 : 0xCCFFFFFF);
+            text.setColor((dpad & (1 << i)) != 0 ? 0xFF97D700 : faded(0xCCFFFFFF));
             label(c, arrows[i], dx + at[i][0] * dr, dy + at[i][1] * dr);
         }
-        for (Button b : buttons) {
-            fill.setColor(b.down ? 0x8897D700 : 0x33000000);
+        for (int i = 0; i < buttons.length; i++) {
+            Button b = buttons[i];
+            fill.setColor(b.down ? 0x8897D700 : faded(0x33000000));
+            line.setColor(ring(PadLayout.NAMES[i + 1]));
             c.drawCircle(b.x, b.y, b.r, fill);
             c.drawCircle(b.x, b.y, b.r, line);
-            text.setColor(Color.WHITE);
+            text.setColor(faded(0xCCFFFFFF));
             text.setTextSize(b.r * (b.label.length() > 1 ? 0.7f : 1.1f));
             label(c, b.label, b.x, b.y);
         }
@@ -121,6 +173,18 @@ final class TouchPadView extends View {
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (editing) {
+            arrange(e);
+            return true;
+        }
+        if (hidden) {
+            // The touch that brings them back is no button.
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                hidden = false;
+                invalidate();
+            }
+            return true;
+        }
         int index = e.getActionIndex();
         int id = e.getPointerId(index);
         switch (e.getActionMasked()) {
@@ -153,6 +217,20 @@ final class TouchPadView extends View {
         }
         update();
         return true;
+    }
+
+    private void arrange(MotionEvent e) {
+        float w = getWidth(), h = getHeight();
+        if (layout == null) return;
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            String name = layout.at(e.getX() / w, e.getY() / h, w / h);
+            dragging = name != null;
+            if (dragging) chosen = name;
+            invalidate();
+        } else if (e.getActionMasked() == MotionEvent.ACTION_MOVE && dragging) {
+            layout.move(chosen, e.getX() / w, e.getY() / h);
+            place();
+        }
     }
 
     private void update() {

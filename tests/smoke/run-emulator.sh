@@ -115,6 +115,12 @@ grep -ah "CATONIX_GUEST_START" -r out/run | head -5
 if [ -n "${SHORT:-}" ]; then echo "SHORT CHECK: the drives and the crash report were not tried"; exit ${FAILED:-0}; fi
 source tests/smoke/drives.sh
 
+echo "== touch buttons"
+adb shell am start -W -n $P/.PadEditActivity > /dev/null; sleep 3; dump; shot 14-pad-editor
+if grep -q 'text="Save"' out/ui.xml && grep -q 'text="Bigger"' out/ui.xml; then echo "CHECK PASS button editor"; else echo "CHECK FAIL button editor"; FAILED=1; fi
+tap Bigger; sleep 1; tap Save; sleep 2
+if adb shell "cat $D/shared_prefs/launcher.xml" | grep -q "pad_layout.*cross="; then echo "CHECK PASS buttons are kept"; else echo "CHECK FAIL buttons are kept"; FAILED=1; fi
+
 echo "== converter"
 fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; tap_like "Convert PS4 code.*"; sleep 15; dump; shot 15-converter
 adb shell "cat $D/files/native/report.txt" | tr -d '\r' | tee out/native.txt | head -20
@@ -130,7 +136,9 @@ if grep -q "stage=FIRST_FRAME" out/run-converted/status.txt && grep -aqE "CATONI
 V=$(adb shell pidof $P:game | tr -d '\r'); adb shell kill -11 "$V"; sleep 6
 adb pull $D/files/run out/run-crash > /dev/null; cat out/run-crash/status.txt
 grep -ah "CATONIX_CRASH" -r out/run-crash | grep -v " x[0-9]" | head -12
-fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; sleep 1; shot 16-after-crash; dump
+fresh; sleep 3; dump; shot 16-after-crash
+if grep -q 'text="The game crashed"' out/ui.xml; then echo "CHECK PASS asks about a report"; tap "Not now"; else echo "CHECK FAIL asks about a report"; FAILED=1; fi
+for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; sleep 1; shot 17-last-run; dump
 # The translator hands over no registers here; tests/crash checks the list of calls.
 if grep -q "error=CRASH detail=SIGSEGV in .*, thread " out/run-crash/status.txt && grep -q "the emulator crashed" out/ui.xml; then echo "CHECK PASS crash report"; else echo "CHECK FAIL crash report"; FAILED=1; fi
 seen
