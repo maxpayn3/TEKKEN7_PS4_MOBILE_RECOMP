@@ -1487,7 +1487,7 @@ index 0000000..18be9ff
 +
 +} // namespace Core::Fex::Converted
 diff --git a/src/core/fex/fex_guest_engine.cpp b/src/core/fex/fex_guest_engine.cpp
-index 2271f97..e9483c8 100644
+index 2271f97..d13cea4 100644
 --- a/src/core/fex/fex_guest_engine.cpp
 +++ b/src/core/fex/fex_guest_engine.cpp
 @@ -1,6 +1,8 @@
@@ -1732,7 +1732,7 @@ index 2271f97..e9483c8 100644
    const auto pc = static_cast<std::uintptr_t>(context->uc_mcontext.pc);
    if (!ActiveFexExecution.Context->IsAddressInCodeBuffer(ActiveFexExecution.Thread, pc)) {
      return false;
-@@ -1334,6 +1361,15 @@ EngineResult<std::unique_ptr<GuestEngine>> GuestEngine::Create(GuestBridge& brid
+@@ -1334,6 +1361,20 @@ EngineResult<std::unique_ptr<GuestEngine>> GuestEngine::Create(GuestBridge& brid
    if (!impl->Context->InitCore()) {
      return fail(Failure(EngineStage::Context, EIO));
    }
@@ -1741,14 +1741,19 @@ index 2271f97..e9483c8 100644
 +  // its own the live translator keeps vectors another way.
 +  if (!impl->HostFeatures.SupportsSVE256 && Converted::IsOn()) {
 +    impl->Context->SetHostCode(Converted::Has, [](void* rip) {
-+      Converted::Run(*ActiveFexExecution.Thread->CurrentFrame, reinterpret_cast<uint64_t>(rip));
++      auto* thread = ActiveFexExecution.Thread;
++      Converted::Run(*thread->CurrentFrame, reinterpret_cast<uint64_t>(rip));
++      // Converted code neither fills nor empties the live translator's stack of return addresses. Left
++      // alone, that would run off its end after some hundred thousand calls between the two.
++      thread->CurrentFrame->State.callret_sp = reinterpret_cast<uint64_t>(thread->CallRetStackBase) +
++                                               FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4;
 +    });
 +  }
 +#endif
  
    return std::unique_ptr<GuestEngine> {new GuestEngine {std::move(impl)}};
  }
-@@ -1487,8 +1523,11 @@ EngineResult<GuestExecutionState> GuestEngine::CallGuest(
+@@ -1487,8 +1528,11 @@ EngineResult<GuestExecutionState> GuestEngine::CallGuest(
                                           ImplState->Syscalls.get()};
      ImplState->Context->HandleCallback(thread, rip);
    }
