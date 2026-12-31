@@ -120,6 +120,8 @@ public final class MainActivity extends Activity {
         graphics.addView(toggle("Faster graphics programs (new, to be tested)", prefs.quickPrograms(), prefs::quickPrograms));
         graphics.addView(toggle("Frame skip (draws every second frame, so the match runs faster)",
                 prefs.frameSkip(), prefs::frameSkip));
+        graphics.addView(toggle("Keep the game on the fast cores (steadier when the phone is hot)",
+                prefs.bigCores(), prefs::bigCores));
 
         LinearLayout controls = card(page, "Controls");
         controls.addView(toggle("Touch buttons", prefs.touch(), prefs::touch));

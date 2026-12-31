@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e56c54a..97ecd8b 100644
+index e56c54a..e408056 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -40,6 +40,8 @@ option(ENABLE_DISCORD_RPC "Enable the Discord RPC integration" ON)
@@ -100,7 +100,7 @@ index e56c54a..97ecd8b 100644
                 src/video_core/renderer_vulkan/vk_scheduler.cpp
                 src/video_core/renderer_vulkan/vk_scheduler.h
                 src/video_core/renderer_vulkan/vk_shader_hle.cpp
-@@ -1253,7 +1299,26 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
+@@ -1253,7 +1299,27 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CMakeRC.cmake")
  
  if(NOT ENABLE_TESTS)
  
@@ -111,6 +111,7 @@ index e56c54a..97ecd8b 100644
 +        src/platform/catonix/close_network.cpp
 +        src/platform/catonix/crash_report.cpp
 +        src/platform/catonix/memory_watch.cpp
++        src/platform/catonix/core_choice.cpp
 +        src/platform/catonix/speed_watch.cpp
 +        src/platform/catonix/traffic_trial.cpp
 +        src/platform/catonix/work_profile.cpp
@@ -128,7 +129,7 @@ index e56c54a..97ecd8b 100644
      ${AUDIO_CORE}
      ${IMGUI}
      ${INPUT}
-@@ -1269,6 +1334,13 @@ add_executable(shadps4
+@@ -1269,6 +1335,13 @@ add_executable(shadps4
      src/sdl_window.cpp
  )
  
@@ -142,7 +143,7 @@ index e56c54a..97ecd8b 100644
  if (ENABLE_BACHATA_RUNTIME)
      target_compile_definitions(shadps4 PRIVATE ENABLE_BACHATA_RUNTIME)
      target_sources(shadps4 PRIVATE
-@@ -1326,7 +1398,11 @@ if (ENABLE_FEX_GUEST_CPU)
+@@ -1326,7 +1399,11 @@ if (ENABLE_FEX_GUEST_CPU)
          "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
          "-DFEX_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
      )
@@ -5701,10 +5702,10 @@ index 0000000..eada27d
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/catonix_android.cpp b/src/platform/catonix/catonix_android.cpp
 new file mode 100644
-index 0000000..22445cb
+index 0000000..0b48071
 --- /dev/null
 +++ b/src/platform/catonix/catonix_android.cpp
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,437 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -5738,6 +5739,7 @@ index 0000000..22445cb
 +#include "core/guest_cpu/hle_call_adapter.h"
 +#include "core/linker.h"
 +#include "platform/catonix/catonix_android.h"
++#include "platform/catonix/core_choice.h"
 +#include "platform/catonix/memory_watch.h"
 +#include "platform/catonix/speed_watch.h"
 +#include "platform/catonix/traffic_trial.h"
@@ -6052,8 +6054,10 @@ index 0000000..22445cb
 +        return;
 +    }
 +    ++frames;
-+    TryTraffic(TakeGpuTimeOfFrame());
++    const u64 gpu_ns = TakeGpuTimeOfFrame();
++    TryTraffic(gpu_ns);
 +    const double frame_ms = std::chrono::duration<double, std::milli>(now - last_frame).count();
++    ChooseCores(frame_ms, static_cast<double>(gpu_ns) / 1e6);
 +    worst_ms = std::max(worst_ms, frame_ms);
 +    static u32 drops = 0;
 +    if (const auto drop = DescribeDrop(frame_ms); !drop.empty() && ++drops <= MaxDropsToLog) {
@@ -6085,6 +6089,7 @@ index 0000000..22445cb
 +             FreePhoneMemoryMb(), gpu.textures >> 20, gpu.kept_textures >> 20, gpu.buffers >> 20,
 +             TakeSceneSize());
 +    LOG_INFO(Render_Vulkan, "CATONIX_SPEED {}", DescribeSpeed(seconds, frames));
++    LOG_INFO(Render_Vulkan, "CATONIX_CORES {}", DescribeCores());
 +    if (const auto converted = Core::Fex::Converted::Describe(NameOfCall); !converted.empty()) {
 +        LOG_INFO(Render_Vulkan, "CATONIX_CONVERTED {}", converted);
 +        Core::Fex::Converted::SaveNotes();
@@ -6285,6 +6290,342 @@ index 0000000..bf8cc91
 +/// any thread. The app may use the internet only for a report that the player chose to send, and
 +/// that runs in another process. Returns false when the phone refused.
 +bool CloseNetwork();
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/core_choice.cpp b/src/platform/catonix/core_choice.cpp
+new file mode 100644
+index 0000000..cfec375
+--- /dev/null
++++ b/src/platform/catonix/core_choice.cpp
+@@ -0,0 +1,272 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <bit>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <vector>
++
++#include <dirent.h>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <sched.h>
++#include <unistd.h>
++
++#include <fmt/format.h>
++
++#include "platform/catonix/core_choice.h"
++
++namespace Platform::Catonix {
++namespace {
++
++/// Reads a small file of the system. Empty when the phone doesn't let an app have it.
++std::string ReadAll(const char* path) {
++    const int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return {};
++    }
++    std::array<char, 512> text;
++    const ssize_t size = read(fd, text.data(), text.size());
++    close(fd);
++    return size > 0 ? std::string(text.data(), size) : std::string{};
++}
++
++u32 ReadSpeed(u32 core, const char* what) {
++    const auto path = fmt::format("/sys/devices/system/cpu/cpu{}/cpufreq/{}", core, what);
++    return static_cast<u32>(std::strtoul(ReadAll(path.c_str()).c_str(), nullptr, 10));
++}
++
++/// Android's own way to say that a group of threads needs more. Only newer versions have it, so it
++/// is looked up. A phone may have it and do nothing.
++class Hint {
++public:
++    Hint() {
++        void* const library = dlopen("libandroid.so", RTLD_NOW);
++        if (!library) {
++            return;
++        }
++        const auto find = [&](auto& function, const char* name) {
++            function = reinterpret_cast<std::decay_t<decltype(function)>>(dlsym(library, name));
++        };
++        find(get_manager, "APerformanceHint_getManager");
++        find(create, "APerformanceHint_createSession");
++        find(get_rate, "APerformanceHint_getPreferredUpdateRateNanos");
++        find(report, "APerformanceHint_reportActualWorkDuration");
++        find(close_session, "APerformanceHint_closeSession");
++        if (get_manager && create && get_rate && report && close_session) {
++            manager = get_manager();
++        }
++        is_there = manager && get_rate(manager) > 0;
++    }
++
++    void SetThreads(const std::vector<s32>& threads) {
++        if (!is_there) {
++            return;
++        }
++        if (session) {
++            close_session(session);
++        }
++        session =
++            threads.empty() ? nullptr : create(manager, threads.data(), threads.size(), TargetNs);
++    }
++
++    void Report(double ms) {
++        if (session && ms > 0.0) {
++            report(session, static_cast<s64>(ms * 1e6));
++        }
++    }
++
++    /// For a picture, which may be two frames of the game.
++    static constexpr s64 TargetNs = 40'000'000;
++
++    [[nodiscard]] const char* State() const {
++        return session ? "on" : is_there ? "refused" : "not there";
++    }
++
++private:
++    void* (*get_manager)(){};
++    void* (*create)(void*, const s32*, size_t, s64){};
++    s64 (*get_rate)(void*){};
++    int (*report)(void*, s64){};
++    void (*close_session)(void*){};
++    void* manager{};
++    void* session{};
++    bool is_there{};
++};
++
++struct Watched {
++    std::string name;
++    u32 seen{};
++    u32 seen_on_big{};
++    u64 queued_before{}; ///< waited for a core so far, at the last line in the log
++};
++
++struct State {
++    const bool may_choose = [] {
++        const char* const value = std::getenv("CATONIX_BIG_CORES");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    u32 num_cores = static_cast<u32>(std::clamp(sysconf(_SC_NPROCESSORS_CONF), 1L, 32L));
++    u32 big = [this] {
++        std::vector<u32> speeds(num_cores);
++        for (u32 i = 0; i < num_cores; ++i) {
++            speeds[i] = ReadSpeed(i, "cpuinfo_max_freq");
++        }
++        return BigCores(speeds);
++    }();
++    Hint hint;
++    std::map<s32, Watched> threads;
++    std::chrono::steady_clock::time_point last_look{};
++    double gpu_share{1.0};
++    u64 big_speeds{}, small_speeds{};
++    u32 num_speeds{};
++    u64 faults_before{};
++};
++
++State& Get() {
++    static State state;
++    return state;
++}
++
++cpu_set_t SetOf(u32 cores) {
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    for (u32 i = 0; i < 32; ++i) {
++        if (cores >> i & 1) {
++            CPU_SET(i, &set);
++        }
++    }
++    return set;
++}
++
++/// Finds the threads again, since the game makes new ones between its levels.
++void Look(State& state) {
++    DIR* const dir = opendir("/proc/self/task");
++    if (!dir) {
++        return;
++    }
++    const bool may_move = state.may_choose && state.big != 0;
++    const cpu_set_t big = SetOf(state.big);
++    const cpu_set_t all = SetOf(state.num_cores == 32 ? ~0u : (1u << state.num_cores) - 1);
++    std::map<s32, Watched> found;
++    bool is_same = true;
++    while (const dirent* const entry = readdir(dir)) {
++        const s32 id = std::atoi(entry->d_name);
++        if (id <= 0) {
++            continue;
++        }
++        auto name = ReadAll(fmt::format("/proc/self/task/{}/comm", id).c_str());
++        name.resize(std::min(name.find('\n'), name.size()));
++        cpu_set_t own;
++        const bool is_on_big_only =
++            may_move && sched_getaffinity(id, sizeof(own), &own) == 0 && CPU_EQUAL(&own, &big);
++        if (!IsPictureThread(name)) {
++            // A thread gets the cores of the one that made it. Sound and files may go anywhere.
++            if (is_on_big_only) {
++                sched_setaffinity(id, sizeof(all), &all);
++            }
++            continue;
++        }
++        if (may_move && !is_on_big_only) {
++            sched_setaffinity(id, sizeof(big), &big);
++        }
++        const auto before = state.threads.find(id);
++        is_same &= before != state.threads.end();
++        found[id] = before != state.threads.end() ? before->second : Watched{.name = name};
++    }
++    closedir(dir);
++    is_same &= found.size() == state.threads.size();
++    state.threads = std::move(found);
++    if (!is_same && state.may_choose) {
++        std::vector<s32> ids;
++        for (const auto& [id, thread] : state.threads) {
++            ids.push_back(id);
++        }
++        state.hint.SetThreads(ids);
++    }
++}
++
++void Measure(State& state) {
++    for (auto& [id, thread] : state.threads) {
++        const auto stat = ReadAll(fmt::format("/proc/self/task/{}/stat", id).c_str());
++        const size_t end = stat.rfind(')');
++        if (end == std::string::npos) {
++            continue;
++        }
++        // The core that it ran on last is the 39th field, and the 37th after the name.
++        const char* at = stat.c_str() + end + 1;
++        for (u32 field = 0; field < 37 && at; ++field) {
++            at = std::strchr(at + (field != 0), ' ');
++        }
++        if (at) {
++            const u32 core = static_cast<u32>(std::atoi(at + 1));
++            ++thread.seen;
++            thread.seen_on_big += core < 32 && (state.big >> core & 1);
++        }
++    }
++    if (state.big != 0) {
++        u32 small_core = 0;
++        while (state.big >> small_core & 1) {
++            ++small_core;
++        }
++        state.big_speeds += ReadSpeed(std::countr_zero(state.big), "scaling_cur_freq") / 1000;
++        state.small_speeds += ReadSpeed(small_core, "scaling_cur_freq") / 1000;
++        ++state.num_speeds;
++    }
++}
++
++} // Anonymous namespace
++
++void ChooseCores(double picture_ms, double gpu_ms) {
++    auto& state = Get();
++    const auto now = std::chrono::steady_clock::now();
++    if (now - state.last_look > std::chrono::seconds{2}) {
++        state.last_look = now;
++        Look(state);
++    }
++    Measure(state);
++    if (picture_ms <= 0.0 || picture_ms > 1000.0) {
++        return;
++    }
++    // Where the GPU is what takes long, faster cores would only heat the phone.
++    state.gpu_share += (std::min(gpu_ms / picture_ms, 1.0) - state.gpu_share) / 8.0;
++    constexpr double Enough = Hint::TargetNs * 0.9e-6;
++    state.hint.Report(state.gpu_share > 0.9 ? std::min(picture_ms, Enough) : picture_ms);
++}
++
++std::string DescribeCores() {
++    auto& state = Get();
++    const u32 speeds = std::max(state.num_speeds, 1u);
++    auto out =
++        fmt::format("kept={} big={:#x} of {} hint={} big_mhz={} small_mhz={}",
++                    state.may_choose && state.big != 0, state.big, state.num_cores,
++                    state.hint.State(), state.big_speeds / speeds, state.small_speeds / speeds);
++    state.big_speeds = state.small_speeds = state.num_speeds = 0;
++
++    // Pages that had to come back from the drive or from packed memory, the 12th field.
++    const auto stat = ReadAll("/proc/self/stat");
++    if (const size_t end = stat.rfind(')'); end != std::string::npos) {
++        unsigned long long faults = 0;
++        std::sscanf(stat.c_str() + end + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %llu", &faults);
++        out += fmt::format(" pages_back={}", faults - std::min<u64>(state.faults_before, faults));
++        state.faults_before = faults;
++    }
++    for (auto& [id, thread] : state.threads) {
++        // Time that it ran and time that it waited for a core.
++        const auto times = ReadAll(fmt::format("/proc/self/task/{}/schedstat", id).c_str());
++        unsigned long long ran = 0;
++        unsigned long long queued = 0;
++        std::sscanf(times.c_str(), "%llu %llu", &ran, &queued);
++        const u64 waited = thread.queued_before != 0 ? queued - thread.queued_before : 0;
++        thread.queued_before = queued;
++        out += fmt::format(" [{}] big={}% waited={}ms", thread.name,
++                           100 * thread.seen_on_big / std::max(thread.seen, 1u), waited / 1000000);
++        thread.seen = thread.seen_on_big = 0;
++    }
++    return out;
++}
++
++} // namespace Platform::Catonix
+diff --git a/src/platform/catonix/core_choice.h b/src/platform/catonix/core_choice.h
+new file mode 100644
+index 0000000..831b66e
+--- /dev/null
++++ b/src/platform/catonix/core_choice.h
+@@ -0,0 +1,52 @@
++// SPDX-FileCopyrightText: Copyright 2026 CATONIX
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <span>
++#include <string>
++#include <string_view>
++
++#include "common/types.h"
++
++namespace Platform::Catonix {
++
++/// The threads that a picture has to go through one after the other, by the name that the system
++/// keeps of them (15 letters).
++inline bool IsPictureThread(std::string_view name) {
++    constexpr std::array<std::string_view, 6> Names{"Game:Main",       "RenderThread 1",
++                                                    "RHIThread",       "TaskGraphThread",
++                                                    "shadPS4:GpuComm", "shadPS4:DrawWri"};
++    return std::ranges::find(Names, name) != Names.end();
++}
++
++/// The cores that are faster than the slowest kind, one bit each. Nothing when there are fewer than
++/// four of them, or when all are alike: then the system knows better.
++inline u32 BigCores(std::span<const u32> top_speeds) {
++    if (top_speeds.empty() || top_speeds.size() > 32) {
++        return 0;
++    }
++    const u32 slowest = std::ranges::min(top_speeds);
++    u32 cores = 0;
++    u32 count = 0;
++    for (size_t i = 0; i < top_speeds.size(); ++i) {
++        if (top_speeds[i] > slowest) {
++            cores |= 1u << i;
++            ++count;
++        }
++    }
++    return slowest == 0 || count < 4 ? 0 : cores;
++}
++
++/// Keeps the threads that make the picture on the big cores, and tells the system when they are
++/// too slow. A phone that got hot likes to move them to the small ones, which takes the time of a
++/// picture up while the GPU waits. The presenting thread calls this for every picture.
++/// CATONIX_BIG_CORES=0 leaves the choice to the system, and only measures.
++void ChooseCores(double picture_ms, double gpu_ms);
++
++/// Where those threads ran since the last call, and how fast the cores were.
++std::string DescribeCores();
 +
 +} // namespace Platform::Catonix
 diff --git a/src/platform/catonix/crash_report.cpp b/src/platform/catonix/crash_report.cpp
@@ -9311,16 +9652,17 @@ index 87c9319..34c2ef8 100644
      Info() = default;
      Info(Stage stage_, LogicalStage l_stage_, ShaderParams params)
 diff --git a/src/shader_recompiler/ir/passes/ir_passes.h b/src/shader_recompiler/ir/passes/ir_passes.h
-index 1b14a1c..ca14f40 100644
+index 1b14a1c..5beda97 100644
 --- a/src/shader_recompiler/ir/passes/ir_passes.h
 +++ b/src/shader_recompiler/ir/passes/ir_passes.h
-@@ -21,6 +21,10 @@ void FlattenExtendedUserdataPass(IR::Program& program);
+@@ -21,6 +21,11 @@ void FlattenExtendedUserdataPass(IR::Program& program);
  void ReadLaneEliminationPass(IR::Program& program);
  void ResourceTrackingPass(IR::Program& program, const Profile& profile);
  void CollectShaderInfoPass(IR::Program& program, const Profile& profile);
 +/// The game draws skin in two halves, one in every second pixel of the picture and one in the
 +/// others, and puts them together again. Where the picture is smaller than it thinks, that has to
-+/// go by the pixels that are drawn. Returns how often it did, see platform/catonix/scene_size.h.
++/// go by the pixels that are drawn. Returns how often it did, plus
++/// 100 for every look at another pixel, see platform/catonix/scene_size.h.
 +u32 SceneEverySecondPixelPass(IR::Program& program, const RuntimeInfo& runtime_info);
  void LowerBufferFormatToRaw(IR::Program& program);
  void LowerFp64ToFp32(IR::Program& program);
@@ -9604,14 +9946,15 @@ index a75d36b..539aec9 100644
      default:
 diff --git a/src/shader_recompiler/ir/passes/scene_every_second_pixel_pass.cpp b/src/shader_recompiler/ir/passes/scene_every_second_pixel_pass.cpp
 new file mode 100644
-index 0000000..952b9cd
+index 0000000..231aecc
 --- /dev/null
 +++ b/src/shader_recompiler/ir/passes/scene_every_second_pixel_pass.cpp
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,369 @@
 +// SPDX-FileCopyrightText: Copyright 2026 CATONIX
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <algorithm>
++#include <array>
 +#include <optional>
 +#include <vector>
 +#include "platform/catonix/scene_size.h"
@@ -9798,6 +10141,127 @@ index 0000000..952b9cd
 +    }
 +}
 +
++/// A number of a pixel on the scene plus a step that the shader takes from there.
++struct Step {
++    IR::Value from;
++    s32 pixels;
++};
++
++std::optional<Step> FindStep(const IR::Value& value) {
++    const IR::Inst* const inst = InstOf(value);
++    if (!inst) {
++        return std::nullopt;
++    }
++    const auto opcode = inst->GetOpcode();
++    if (opcode != IR::Opcode::IAdd32 && opcode != IR::Opcode::ISub32) {
++        return std::nullopt;
++    }
++    for (const u32 i : {1u, 0u}) {
++        const auto number = inst->Arg(i).Resolve();
++        if (!number.IsImmediate() || (i == 0 && opcode == IR::Opcode::ISub32)) {
++            continue;
++        }
++        const s32 pixels = opcode == IR::Opcode::ISub32 ? -static_cast<s32>(number.U32())
++                                                        : static_cast<s32>(number.U32());
++        if (pixels >= -2 && pixels <= 2 && FindPlace(inst->Arg(1 - i)).Axis()) {
++            return Step{inst->Arg(1 - i), pixels};
++        }
++    }
++    return std::nullopt;
++}
++
++/// The number that the game would give a pixel that is drawn. ToHostTexel turns it back into that
++/// pixel, whatever the size is.
++IR::U32 NumberOfDrawn(IR::IREmitter& ir, const IR::F32& drawn, float scale) {
++    return IR::U32{ir.ConvertFToS(
++        32, IR::F32{ir.FPMul(IR::F32{ir.FPAdd(drawn, ir.Imm32(0.5f))}, ir.Imm32(1.0f / scale))})};
++}
++
++/// How many drawn pixels a place on the scene is away from the one that is being drawn, both in
++/// pixels of the game's size. A place that came from the number of a pixel is up to half a pixel
++/// off, and that is still the same pixel.
++IR::F32 StepsAway(IR::IREmitter& ir, const IR::F32& place, const IR::F32& own) {
++    const IR::F32 away{ir.FPSub(place, own)};
++    const IR::F32 whole{ir.FPFloor(IR::F32{ir.FPAdd(IR::F32{ir.FPAbs(away)}, ir.Imm32(0.4999f))})};
++    return IR::F32{
++        ir.Select(IR::U1{ir.FPLessThan(away, ir.Imm32(0.0f))}, IR::F32{ir.FPNeg(whole)}, whole)};
++}
++
++/// Looks at the pixel next to it, where the game does so to find the other half of the skin. In a
++/// smaller picture the next number can be the same pixel again. Returns how many looks changed.
++u32 LookAtDrawnNeighbours(IR::Program& program, bool draws_scene) {
++    auto& info = program.info;
++    std::vector<std::pair<IR::Block*, IR::Inst*>> looks;
++    for (IR::Block* const block : program.post_order_blocks) {
++        for (IR::Inst& inst : block->Instructions()) {
++            const auto opcode = inst.GetOpcode();
++            if (opcode != IR::Opcode::ImageRead && opcode != IR::Opcode::ImageSampleExplicitLod &&
++                opcode != IR::Opcode::ImageSampleImplicitLod) {
++                continue;
++            }
++            const auto handle = inst.Arg(0).Resolve();
++            if (handle.IsImmediate() && (handle.U32() & 0xFFFF) < info.images.size() &&
++                IsScenePicture(info.images[handle.U32() & 0xFFFF].GetSharp(info))) {
++                looks.emplace_back(block, &inst);
++            }
++        }
++    }
++    u32 changed = 0;
++    for (const auto& [block, inst] : looks) {
++        const bool is_read = inst->GetOpcode() == IR::Opcode::ImageRead;
++        const IR::Inst* const place = InstOf(inst->Arg(1));
++        if (!place || place->GetOpcode() != (is_read ? IR::Opcode::CompositeConstructU32x2
++                                                     : IR::Opcode::CompositeConstructF32x2)) {
++            continue;
++        }
++        IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(*inst)};
++        const auto& scene = Platform::Catonix::Scene();
++        std::array<IR::Value, 2> parts{place->Arg(0), place->Arg(1)};
++        bool is_new = false;
++        for (u32 axis = 0; axis < 2; ++axis) {
++            const float scale = ScaleOf(axis);
++            if (const auto step = is_read ? FindStep(parts[axis]) : std::nullopt) {
++                const IR::F32 full{ir.ConvertUToF(32, 32, IR::U32{step->from})};
++                const IR::F32 drawn{ir.FPFloor(
++                    IR::F32{ir.FPMul(IR::F32{ir.FPAdd(full, ir.Imm32(0.5f))}, ir.Imm32(scale))})};
++                const IR::F32 next{ir.FPAdd(drawn, ir.Imm32(static_cast<float>(step->pixels)))};
++                parts[axis] = NumberOfDrawn(ir, next, scale);
++                is_new = true;
++                continue;
++            }
++            if (!draws_scene || info.stage != Stage::Fragment ||
++                FindPlace(parts[axis]).Axis() != axis) {
++                continue;
++            }
++            info.loads.Set(IR::Attribute::FragCoord, axis);
++            const IR::F32 own{ir.GetAttribute(IR::Attribute::FragCoord, axis)};
++            const IR::F32 drawn{ir.FPFloor(IR::F32{ir.FPMul(own, ir.Imm32(scale))})};
++            const float size = static_cast<float>(axis == 0 ? scene.width : scene.height);
++            const IR::F32 full{
++                is_read ? IR::Value{ir.FPAdd(IR::F32{ir.ConvertUToF(32, 32, IR::U32{parts[axis]})},
++                                             ir.Imm32(0.5f))}
++                        : IR::Value{ir.FPMul(IR::F32{parts[axis]}, ir.Imm32(size))}};
++            const IR::F32 steps = StepsAway(ir, full, own);
++            const IR::F32 next{ir.FPAdd(drawn, steps)};
++            const IR::U1 is_near{ir.FPLessThan(IR::F32{ir.FPAbs(steps)}, ir.Imm32(2.5f))};
++            const IR::Value near_place =
++                is_read ? IR::Value{NumberOfDrawn(ir, next, scale)}
++                        : IR::Value{ir.FPMul(IR::F32{ir.FPAdd(next, ir.Imm32(0.5f))},
++                                             ir.Imm32(1.0f / (size * scale)))};
++            parts[axis] =
++                is_read ? IR::Value{ir.Select(is_near, IR::U32{near_place}, IR::U32{parts[axis]})}
++                        : IR::Value{ir.Select(is_near, IR::F32{near_place}, IR::F32{parts[axis]})};
++            is_new = true;
++        }
++        if (is_new) {
++            inst->SetArg(1, is_read ? ir.CompositeConstruct(IR::U32{parts[0]}, IR::U32{parts[1]})
++                                    : ir.CompositeConstruct(IR::F32{parts[0]}, IR::F32{parts[1]}));
++            ++changed;
++        }
++    }
++    return changed;
++}
++
 +/// Which argument an instruction takes the lowest bit of, and nothing else.
 +std::optional<u32> TakesLowestBit(const IR::Inst& inst) {
 +    const auto is = [&](u32 arg, u32 number) {
@@ -9851,7 +10315,7 @@ index 0000000..952b9cd
 +            ++changed;
 +        }
 +    }
-+    return changed;
++    return changed == 0 ? 0 : changed + 100 * LookAtDrawnNeighbours(program, draws_scene);
 +}
 +
 +} // namespace Shader::Optimization
@@ -17617,7 +18081,7 @@ index d2faec8..8aabe8a 100644
      }
      Refresh();
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
-index b0ce8a3..6d50730 100644
+index b0ce8a3..b90efb9 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
 @@ -12,19 +12,39 @@
@@ -18574,7 +19038,7 @@ index b0ce8a3..6d50730 100644
          if (!bind_stage(Stage::Geometry, LogicalStage::Geometry)) {
              return false;
          }
-@@ -637,18 +1391,39 @@ bool PipelineCache::RefreshComputeKey() {
+@@ -637,18 +1391,41 @@ bool PipelineCache::RefreshComputeKey() {
  vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                                const std::span<const u32>& code, size_t perm_idx,
                                                Shader::Backend::Bindings& binding) {
@@ -18587,8 +19051,10 @@ index b0ce8a3..6d50730 100644
 +    auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
 +    if (const u32 places =
 +            Shader::Optimization::SceneEverySecondPixelPass(ir_program, runtime_info)) {
-+        LOG_INFO(Render_Vulkan, "CATONIX_SECOND_PIXEL {} {:#x} goes by the drawn pixels in {}",
-+                 info.stage, info.pgm_hash, places);
++        LOG_INFO(Render_Vulkan,
++                 "CATONIX_SECOND_PIXEL {} {:#x} goes by the drawn pixels in {}, "
++                 "looks at them {} times",
++                 info.stage, info.pgm_hash, places % 100, places / 100);
 +    }
      auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
 +    const bool is_picture_compute = info.stage == Stage::Compute &&
@@ -18617,7 +19083,7 @@ index b0ce8a3..6d50730 100644
          using namespace Common::FS;
          const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
          if (!std::filesystem::exists(dump_dir)) {
-@@ -675,6 +1450,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
+@@ -675,6 +1452,12 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
      } else {
          module = CompileSPV(spv, instance.GetDevice());
      }
@@ -18896,7 +19362,7 @@ index 11fd8bb..52bd2a2 100644
      [[nodiscard]] std::string GetDebugString() const;
  
 diff --git a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
-index ebfbe61..7fd798d 100644
+index ebfbe61..dd050b7 100644
 --- a/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 @@ -5,6 +5,9 @@
@@ -18921,8 +19387,8 @@ index ebfbe61..7fd798d 100644
 +    const u32 looser = Platform::Catonix::HasQuickPrograms() ? 2 : 0;
 +    // The sizes of the scene are numbers in the shaders.
 +    const u32 scene = Platform::Catonix::Scene().host_height;
-+    // 4 since skin goes by the pixels that are drawn, see SceneEverySecondPixelPass.
-+    const u32 smaller = Platform::Catonix::Scene().IsReduced() ? 4 : 0;
++    // 8 since skin goes by the pixels that are drawn, see SceneEverySecondPixelPass.
++    const u32 smaller = Platform::Catonix::Scene().IsReduced() ? 8 : 0;
 +    return scene * 100 + looser + smaller + (Platform::Catonix::AreConstantsUniform() ? 25u : 24u);
 +}
  } // namespace Serialization

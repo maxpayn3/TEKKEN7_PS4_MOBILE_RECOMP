@@ -91,6 +91,7 @@ public final class GameActivity extends SDLActivity {
         env("CATONIX_SAVE_TRAFFIC", prefs.saveTraffic() ? "1" : "0");
         env("CATONIX_QUICK_PROGRAMS", prefs.quickPrograms() ? "1" : "0");
         env("CATONIX_FRAME_SKIP", prefs.frameSkip() ? "1" : "0");
+        env("CATONIX_BIG_CORES", prefs.bigCores() ? "1" : "0");
         env("CATONIX_SCENE_LINES", prefs.sceneLines());
         env("CATONIX_GAME_SETTINGS", Prefs.settingsDir(this).getPath());
         File converted = NativeConverter.folder(this);

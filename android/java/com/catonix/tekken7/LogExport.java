@@ -159,6 +159,7 @@ final class LogExport {
                 + "\ngame folder: " + (p.sourceNote().isEmpty() ? "not picked" : p.sourceNote())
                 + "\nfast cpu: " + p.fastCpu() + "\nconverted code: " + p.convertedCode()
                 + "\nfewer breaks: " + p.saveTraffic() + "\nfaster programs: " + p.quickPrograms() + "\nframe skip: " + p.frameSkip()
+                + "\nfast cores: " + p.bigCores()
                 + "\ncareful drawing: " + p.carefulDrawing()
                 + "\ntouch buttons: " + (p.touch() ? p.padLayout().isEmpty() ? "standard" : "arranged" : "off") + "\n";
     }

@@ -57,6 +57,9 @@ final class Prefs {
     /** Draws only every second frame of a match, while the game computes all of them. */
     boolean frameSkip() { return p.getBoolean("frame_skip", false); }
     void frameSkip(boolean v) { p.edit().putBoolean("frame_skip", v).apply(); }
+    /** Keeps the game's busiest threads on the fast cores, also when the phone is hot. */
+    boolean bigCores() { return p.getBoolean("big_cores", true); }
+    void bigCores(boolean v) { p.edit().putBoolean("big_cores", v).apply(); }
     /** Which of GameSettings.LEVELS the player wants. Older versions kept a faster one under "picture". */
     int picture() { return Math.min(p.getInt("picture_level", GameSettings.DEFAULT_LEVEL), GameSettings.LEVELS.length - 1); }
     void picture(int v) { p.edit().putInt("picture_level", v).apply(); }
