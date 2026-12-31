@@ -67,7 +67,7 @@ final class PadLayout {
             l.right("r2", 0.125f, 0.40f, 0.062f, aspect);
             l.right("throw", 0.72f, 0.88f, 0.068f, aspect);
         }
-        l.put("pad", 0.11f / aspect, 0.105f, 0.05f);
+        l.right("pad", 0.25f, 0.105f, 0.05f, aspect); // the other corner holds the FPS and the time
         l.right("pause", 0.11f, 0.105f, 0.05f, aspect);
         return l;
     }

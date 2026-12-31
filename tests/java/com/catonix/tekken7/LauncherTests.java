@@ -96,6 +96,14 @@ public final class LauncherTests {
         check("closing the game is not", false, RunReport.crashed("stage=RUNNING\nstage=FIRST_FRAME", RunReport.REASON_USER_REQUESTED));
         check("running out of memory is", true, RunReport.crashed("stage=RUNNING", RunReport.REASON_LOW_MEMORY));
 
+        Pace pace = new Pace(null);
+        for (int i = 0; i < 40; i++) pace.took(9);
+        check("a quick phone keeps the pace", 33L, pace.next(33));
+        for (int i = 0; i < 40; i++) pace.took(150);
+        check("a busy phone draws a quarter of the time at most", true, pace.next(33) >= 450 && pace.next(33) <= 1000);
+        for (int i = 0; i < 40; i++) pace.took(9);
+        check("and comes back to the pace", 33L, pace.next(33));
+
         for (PadLayout.Kind kind : PadLayout.Kind.values()) {
             PadLayout pad = PadLayout.standard(kind, 2.2f);
             check(kind + ": the standard has every button", kind.names.length, pad.spots.size());

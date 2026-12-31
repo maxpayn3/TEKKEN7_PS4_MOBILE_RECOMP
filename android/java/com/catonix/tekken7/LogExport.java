@@ -85,6 +85,7 @@ final class LogExport {
             add(zip, "device.txt", device(c));
             add(zip, "how_it_ended.txt", exits(c));
             addFile(zip, scrub, "status.txt", Prefs.statusFile(c));
+            addFile(zip, scrub, "loading.txt", new File(Prefs.runDir(c), "loading.txt"));
             addFile(zip, scrub, "stdio.txt", Prefs.stdioFile(c));
             // Counts only. The converted code next to it stays on the phone.
             addFile(zip, scrub, "native.txt", new File(c.getFilesDir(), "native/report.txt"));

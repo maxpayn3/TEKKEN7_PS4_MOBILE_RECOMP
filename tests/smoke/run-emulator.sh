@@ -133,7 +133,7 @@ adb shell input keyevent BACK; sleep 2
 
 echo "== crash report, with the converted code"
 fresh; tap_like "Support"; tap_like "Play with the converted code.*"; adb shell input keyevent BACK; sleep 2
-play; sleep 30
+play; for i in $(seq 1 24); do sleep 5; adb shell cat $D/files/run/status.txt | grep -q FIRST_FRAME && break; done; echo "  first picture after about $((i * 5)) s"; sleep 6
 adb pull $D/files/run out/run-converted > /dev/null; adb pull $D/files/core/shadPS4/log out/log-converted > /dev/null
 grep -ah "CATONIX_CONVERTED" -r out/run-converted out/log-converted | sort -u | head -5 | cut -c1-300
 if grep -q "stage=FIRST_FRAME" out/run-converted/status.txt && grep -aqE "CATONIX_CONVERTED (this processor lacks|.*runs converted code)" -r out/run-converted out/log-converted; then echo "CHECK PASS converted code"; else echo "CHECK FAIL converted code"; cat out/run-converted/status.txt; FAILED=1; fi
@@ -145,6 +145,7 @@ if grep -q 'text="The game crashed"' out/ui.xml; then echo "CHECK PASS asks abou
 sleep 1; tap_like "Support"; shot 17-last-run; dump
 # The translator hands over no registers here; tests/crash checks the list of calls.
 if grep -q "error=CRASH detail=SIGSEGV in .*, thread " out/run-crash/status.txt && grep -q "the emulator crashed" out/ui.xml; then echo "CHECK PASS crash report"; else echo "CHECK FAIL crash report"; FAILED=1; fi
+cat out/run*/loading.txt 2>/dev/null
 seen
 grep -E "FATAL EXCEPTION|UnsatisfiedLink|Fatal signal" out/logcat.txt | head
 exit $FAILED

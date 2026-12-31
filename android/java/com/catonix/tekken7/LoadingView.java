@@ -48,6 +48,7 @@ final class LoadingView extends View {
     private final Paint shade = new Paint(), text = new Paint(Paint.ANTI_ALIAS_FLAG), ring = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Matrix matrix = new Matrix();
     private final Bitmap logo;
+    private final Pace pace;
     private final boolean moves = Ui.moves();
     private final long start = SystemClock.uptimeMillis();
     private Pictures now, next;
@@ -61,6 +62,7 @@ final class LoadingView extends View {
         super(c);
         this.status = status;
         this.game = game;
+        pace = new Pace(c);
         logo = android.graphics.BitmapFactory.decodeResource(getResources(),
                 getResources().getIdentifier("logo", "drawable", c.getPackageName()));
         text.setColor(Ui.WHITE);
@@ -99,13 +101,13 @@ final class LoadingView extends View {
         if (firstPictureAt == 0 && hasFirstPicture()) firstPictureAt = SystemClock.uptimeMillis();
         if (firstPictureAt != 0) {
             if (SystemClock.uptimeMillis() - firstPictureAt > LONGEST_DARK_MS) {
-                post(this::leave);
+                leave("the game stayed dark");
                 return;
             }
             Bitmap small = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888);
             try {
                 PixelCopy.request(game, small, result -> {
-                    if (result == PixelCopy.SUCCESS && isLit(small)) post(this::leave);
+                    if (result == PixelCopy.SUCCESS && isLit(small)) leave("the game's picture is there");
                 }, worker);
             } catch (IllegalArgumentException e) {
                 // The surface is away just now. The next look comes.
@@ -136,7 +138,22 @@ final class LoadingView extends View {
         return lit * 50 > all;
     }
 
-    private void leave() {
+    /** From any thread. The reason goes in the log that the player can export. */
+    private void leave(String why) {
+        long now = SystemClock.uptimeMillis();
+        worker.post(() -> {
+            String line = "loading screen: " + (now - start) / 1000 + " s, " + why + (firstPictureAt == 0 ? ""
+                    : ", first picture after " + (firstPictureAt - start) / 1000 + " s") + "\n";
+            try {
+                Files.write(new File(status.getParentFile(), "loading.txt").toPath(), line.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                // Only a note for the log.
+            }
+        });
+        post(this::goAway);
+    }
+
+    private void goAway() {
         if (leaving) return;
         leaving = true;
         animate().alpha(0).setDuration(moves ? LEAVE_MS : 0).withEndAction(this::end).start();
@@ -151,8 +168,15 @@ final class LoadingView extends View {
     }
 
     @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        pace.start();
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        pace.stop();
         leaving = true;
         thread.quitSafely();
     }
@@ -161,7 +185,7 @@ final class LoadingView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         boolean late = SystemClock.uptimeMillis() - start > TOUCH_AFTER_MS;
-        if (e.getActionMasked() == MotionEvent.ACTION_UP && (late || firstPictureAt != 0)) leave();
+        if (e.getActionMasked() == MotionEvent.ACTION_UP && (late || firstPictureAt != 0)) leave("a touch");
         return true;
     }
 
@@ -199,7 +223,7 @@ final class LoadingView extends View {
         }
         c.drawRect(0, getHeight() * 0.58f, getWidth(), getHeight(), shade);
         words(c, t);
-        if (!leaving || getAlpha() > 0) postInvalidateDelayed(moves ? STEP_MS : 250);
+        if (!leaving || getAlpha() > 0) postInvalidateDelayed(pace.next(moves ? STEP_MS : 250));
     }
 
     private boolean fading;

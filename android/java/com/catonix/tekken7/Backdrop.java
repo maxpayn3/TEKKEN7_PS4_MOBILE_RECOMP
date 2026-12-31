@@ -69,9 +69,26 @@ final class Backdrop extends View {
         loader.shutdownNow();
     }
 
+    /** The movement is too slow for more pictures a second than this to be seen. */
+    private static final long STEP_MS = 16;
+    private final Pace pace = new Pace(getContext());
+    private final Runnable step = this::changed;
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        pace.start();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        pace.stop();
+    }
+
     private void changed() {
         invalidate();
-        for (View v : glass) v.invalidate();
+        for (View v : glass) if (v.isShown()) v.invalidate();
     }
 
     private float ease(long since, long t) {
@@ -101,8 +118,8 @@ final class Backdrop extends View {
         c.drawRect(0, 0, getWidth(), getHeight(), shade);
         c.drawColor(Math.round(0x82 * soft) << 24);
         if (moves && hasWindowFocus()) {
-            postInvalidateOnAnimation();
-            for (View v : glass) if (v.isShown()) v.postInvalidateOnAnimation();
+            removeCallbacks(step);
+            postDelayed(step, pace.next(STEP_MS));
         }
     }
 

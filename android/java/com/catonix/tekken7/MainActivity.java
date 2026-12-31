@@ -91,16 +91,17 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh();
-        // Android takes a moment to note how the game's process ended.
-        play.postDelayed(() -> {
-            if (!isDestroyed() && hasWindowFocus()) offerReport();
-        }, 1000);
     }
 
     @Override
     public void onWindowFocusChanged(boolean has) {
         super.onWindowFocusChanged(has);
-        if (has) Ui.immersive(this);
+        if (!has) return;
+        Ui.immersive(this);
+        // Android takes a moment to note how the game's process ended.
+        play.postDelayed(() -> {
+            if (!isDestroyed() && hasWindowFocus()) offerReport();
+        }, 1000);
     }
 
     // --- the pages -------------------------------------------------------------------------------
