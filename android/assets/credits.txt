@@ -1,7 +1,7 @@
 TEKKEN 7 CATONIX TEST BUILD
 Android port and launcher: CATONIX
 
-No game files, game code or keys are in this app. You need your own copy of the game. Tekken 7 belongs to Bandai Namco Entertainment. This app is not made, approved or supported by them or by Sony.
+No game files, game code or keys are in this app. You need your own copy of the game. Tekken 7 and its characters, which the launcher's pictures show, belong to Bandai Namco Entertainment. This app is not made, approved or supported by them or by Sony.
 
 WHAT IT RUNS ON
 The PS4 game code is translated while you play. These open source projects do the work:
@@ -12,6 +12,7 @@ The PS4 game code is translated while you play. These open source projects do th
 - FidelityFX Super Resolution 1, by AMD (MIT): makes the smaller picture sizes sharp
 - KytyPS5-Android, by tarek369 and the KytyPS5 contributors (GPL-2.0): the pattern for hosting the core, the touch pad and the driver import on Android
 - libadrenotools and linkernsbypass, by Billy Laws (BSD-2-Clause): loads your own graphics driver
+- Inter Display, by The Inter Project Authors (SIL Open Font License 1.1): the letters of the launcher. Its licence is in this app as Inter-OFL.txt
 - SDL 3 (zlib), FFmpeg (LGPL-2.1-or-later), Fraunhofer FDK AAC Codec Library for Android (its own licence), OpenAL Soft (LGPL-2.0-or-later), Dear ImGui (MIT), Vulkan Memory Allocator (MIT), sirit (BSD-3-Clause), glslang (BSD and others), LibreSSL, Boost (BSL-1.0), fmt (MIT), spdlog (MIT), FreeType, libpng, zlib-ng, Zydis (MIT), xxHash (BSD-2-Clause), Tracy (BSD-3-Clause), LibAtrac9 and more. Every licence text comes with the source code.
 
 A PROGRAM OF ITS OWN

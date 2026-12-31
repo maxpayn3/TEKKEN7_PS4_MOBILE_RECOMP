@@ -13,6 +13,23 @@ public final class LauncherTests {
     private static int failed;
 
     /** The sender against a small server on this machine. */
+    /** Names the buttons that touch each other or the edge. */
+    private static String crowded(PadLayout.Kind kind, float aspect) {
+        PadLayout l = PadLayout.standard(kind, aspect);
+        StringBuilder s = new StringBuilder();
+        for (String a : kind.names) {
+            PadLayout.Spot p = l.spots.get(a);
+            if (p.x * aspect < p.r || (1 - p.x) * aspect < p.r || p.y < p.r || 1 - p.y < p.r) s.append(a).append(" edge; ");
+            for (String b : kind.names) {
+                PadLayout.Spot q = l.spots.get(b);
+                if (a.compareTo(b) < 0 && Math.hypot((p.x - q.x) * aspect, p.y - q.y) < p.r + q.r) {
+                    s.append(a).append(' ').append(b).append("; ");
+                }
+            }
+        }
+        return s.toString();
+    }
+
     private static void reports() throws Exception {
         java.util.List<String> got = new java.util.ArrayList<>();
         int[] answer = {201};
@@ -79,20 +96,27 @@ public final class LauncherTests {
         check("closing the game is not", false, RunReport.crashed("stage=RUNNING\nstage=FIRST_FRAME", RunReport.REASON_USER_REQUESTED));
         check("running out of memory is", true, RunReport.crashed("stage=RUNNING", RunReport.REASON_LOW_MEMORY));
 
-        PadLayout pad = PadLayout.standard(2.2f);
-        check("the standard has every button", PadLayout.NAMES.length, pad.spots.size());
-        check("a finger on a button finds it", "circle", pad.at(pad.spots.get("circle").x, pad.spots.get("circle").y, 2.2f));
-        check("a finger in the middle finds none", null, pad.at(0.5f, 0.4f, 2.2f));
-        pad.move("l1", 0.4f, 0.5f);
-        pad.resize("l1", 1.1f);
-        pad.fade(-20);
-        check("a layout comes back as it was kept", pad.text(), PadLayout.parse(pad.text(), 2.2f).text());
-        pad.move("l1", 7f, -3f);
-        for (int i = 0; i < 40; i++) pad.resize("dpad", 1.1f);
-        check("buttons stay on the screen", true, pad.spots.get("l1").x <= 0.99f && pad.spots.get("l1").y >= 0.02f && pad.spots.get("dpad").r <= 0.32f);
-        String standard = PadLayout.standard(2.2f).text();
-        check("a layout that can't be read changes nothing", standard,
-                PadLayout.parse("cross=1,2;l1=a,b,c;r9=0.1,0.1,0.1;opacity=x;dpad=NaN,0.1,0.1;;=", 2.2f).text());
+        for (PadLayout.Kind kind : PadLayout.Kind.values()) {
+            PadLayout pad = PadLayout.standard(kind, 2.2f);
+            check(kind + ": the standard has every button", kind.names.length, pad.spots.size());
+            check(kind + ": and no other", true, pad.spots.keySet().containsAll(java.util.Arrays.asList(kind.names)));
+            check(kind + ": a finger on a button finds it", "circle",
+                    pad.at(pad.spots.get("circle").x, pad.spots.get("circle").y, 2.2f));
+            check(kind + ": a finger in the middle finds none", null, pad.at(0.5f, 0.4f, 2.2f));
+            for (float aspect : new float[] {4 / 3f, 16 / 9f, 20 / 9f, 2.4f}) {
+                check(kind + ": nothing touches or leaves the screen at " + aspect, "", crowded(kind, aspect));
+            }
+            pad.move("l1", 0.4f, 0.5f);
+            pad.resize("l1", 1.1f);
+            pad.fade(-20);
+            check(kind + ": a layout comes back as it was kept", pad.text(), PadLayout.parse(kind, pad.text(), 2.2f).text());
+            pad.move("l1", 7f, -3f);
+            for (int i = 0; i < 40; i++) pad.resize("dpad", 1.1f);
+            check(kind + ": buttons stay on the screen", true, pad.spots.get("l1").x <= 0.99f && pad.spots.get("l1").y >= 0.02f
+                    && pad.spots.get("dpad").r <= 0.32f);
+            check(kind + ": a layout that can't be read changes nothing", PadLayout.standard(kind, 2.2f).text(), PadLayout.parse(
+                    kind, "cross=1,2;l1=a,b,c;r9=0.1,0.1,0.1;opacity=x;dpad=NaN,0.1,0.1;;=", 2.2f).text());
+        }
 
         byte[] elf = Files.readAllBytes(new File(game, "eboot.bin").toPath());
         check("container without protection", GameCheck.Problem.NONE, GameCheck.checkHeader(container(elf, 0x800)));

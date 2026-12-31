@@ -53,7 +53,7 @@ CARD=${VOLUME##* }
 put "/mnt/media_rw/$CARD/PS4"
 {
     adb shell "am force-stop $P; input keyevent HOME"; sleep 2; adb shell am start -W -n $P/.MainActivity > /dev/null; sleep 5
-    tap_like "Pick folder"; seen
+    tap_like "Game found"; tap_like "Pick folder"; seen
     tap_like "Show roots"; seen; shot 7-picker-roots
     tap_like ".*(sd ?card|virtual|usb).*"; seen
     tap_like "PS4"; tap_like "testcard"; shot 8-picker-folder
@@ -63,8 +63,7 @@ put "/mnt/media_rw/$CARD/PS4"
 shot 9-picked
 play; sleep 50; shot 10-game-card; verdict card SD_CARD
 
-fresh; for i in 1 2 3; do tap_like "Test: read the drive.*" && break; adb shell input swipe 540 1700 540 900 300; done
-sleep 5; play; sleep 60; shot 11-game-picker; verdict picker USB_PICKER
+fresh; tap_like "Support"; tap_like "Test: read the drive.*"; adb shell input keyevent BACK; sleep 5; play; sleep 60; shot 11-game-picker; verdict picker USB_PICKER
 echo "stand-ins: $(adb shell "du -s $D/files/drive/game | cut -f1") KB used"
 
 # Pull the card out while the game runs.

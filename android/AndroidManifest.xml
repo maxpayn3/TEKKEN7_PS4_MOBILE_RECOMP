@@ -29,11 +29,12 @@
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"
         android:largeHeap="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/Launcher">
 
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
             android:launchMode="singleTask">
             <intent-filter>
@@ -66,6 +67,7 @@
             android:name=".ConvertActivity"
             android:process=":convert"
             android:exported="false"
+            android:screenOrientation="sensorLandscape"
             android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode" />
     </application>

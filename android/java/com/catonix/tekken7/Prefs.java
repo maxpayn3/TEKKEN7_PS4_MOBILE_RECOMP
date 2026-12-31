@@ -88,9 +88,15 @@ final class Prefs {
     /** The run after which the player was asked for a report, by the time of its status file. */
     long askedAbout() { return p.getLong("asked_about", 0); }
     void askedAbout(long v) { p.edit().putLong("asked_about", v).apply(); }
-    /** Where the player put the buttons on the screen, see PadLayout. Empty for the standard. */
-    String padLayout() { return p.getString("pad_layout", ""); }
-    void padLayout(String v) { p.edit().putString("pad_layout", v).commit(); } // the game runs in a process of its own
+    /** Which touch layout is in use. */
+    PadLayout.Kind padKind() { return PadLayout.Kind.values()[Math.min(p.getInt("pad_kind", PadLayout.Kind.FIGHTER.ordinal()), 1)]; }
+    void padKind(PadLayout.Kind v) { p.edit().putInt("pad_kind", v.ordinal()).commit(); } // the game runs in a process of its own
+    /** Where the player put the buttons of a layout, see PadLayout. Empty for the standard. */
+    String padLayout(PadLayout.Kind kind) { return p.getString(layoutKey(kind), ""); }
+    void padLayout(PadLayout.Kind kind, String v) { p.edit().putString(layoutKey(kind), v).commit(); }
+    private static String layoutKey(PadLayout.Kind kind) { return "pad_layout_" + kind.name().toLowerCase(java.util.Locale.ROOT); }
+    boolean haptics() { return p.getBoolean("haptics", true); }
+    void haptics(boolean v) { p.edit().putBoolean("haptics", v).commit(); }
 
     /** XDG_DATA_HOME of the core; it keeps its own files in shadPS4 below it. */
     static File dataHome(Context c) { return new File(c.getFilesDir(), "core"); }

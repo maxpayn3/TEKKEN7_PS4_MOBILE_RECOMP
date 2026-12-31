@@ -14,3 +14,5 @@
 
 Open point before any public release: the FDK AAC licence is generally seen as not compatible with the
 GPL. The core uses it for one AAC library. Replace it with FFmpeg's own AAC decoder first.
+
+The pictures `android/assets/art_*.webp` show characters of Tekken 7, which belongs to Bandai Namco Entertainment. They are not under this repository's licence. The font files `android/assets/InterDisplay-*.otf` are Inter Display, by The Inter Project Authors, cut down to the letters the launcher needs, under the SIL Open Font License 1.1 (`android/assets/Inter-OFL.txt`).

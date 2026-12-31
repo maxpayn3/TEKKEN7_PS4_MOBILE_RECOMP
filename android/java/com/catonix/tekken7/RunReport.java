@@ -26,7 +26,7 @@ final class RunReport {
         if (s.contains("\nerror=RESTART_REQUESTED")) return "The game asked to restart itself. This build can't do that yet.";
         if (s.lastIndexOf("\nerror=DRIVE_LOST") > s.lastIndexOf("\nstage=DRIVE_BACK")) {
             return "The pendrive disconnected while the game was running."
-                    + "\nPlug it in firmly, then press PLAY again.";
+                    + "\nPlug it in firmly, then press Play again.";
         }
         if (s.contains("\nerror=GAME_READ_FAILED") || s.contains("\nerror=GAME_OPEN_FAILED")) {
             return "A game file couldn't be read. If the game is on a pendrive, it may have come loose."

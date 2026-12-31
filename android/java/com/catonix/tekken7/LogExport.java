@@ -161,7 +161,7 @@ final class LogExport {
                 + "\nfewer breaks: " + p.saveTraffic() + "\nfaster programs: " + p.quickPrograms() + "\nframe skip: " + p.frameSkip()
                 + "\nfast cores: " + p.bigCores()
                 + "\ncareful drawing: " + p.carefulDrawing()
-                + "\ntouch buttons: " + (p.touch() ? p.padLayout().isEmpty() ? "standard" : "arranged" : "off") + "\n";
+                + "\ntouch buttons: " + (p.touch() ? p.padKind() + (p.padLayout(p.padKind()).isEmpty() ? " standard" : " arranged") : "off") + "\n";
     }
 
     static String version(Context c) {

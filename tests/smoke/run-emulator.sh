@@ -59,21 +59,21 @@ print((int(m[1])+int(m[3]))//2,(int(m[2])+int(m[4]))//2) if m else print("")
 PY
 ); [ -n "$b" ] && adb shell input tap $b || echo "no button $1"; }
 dump() { rm -f out/ui.xml; adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1; adb pull /sdcard/ui.xml out/ > /dev/null 2>&1; touch out/ui.xml; }
-# Presses PLAY until the game's process is there. The busy emulator may put its own "System UI isn't
+# Presses Play until the game's process is there. The busy emulator may put its own "System UI isn't
 # responding" box on top: choose Wait and go on.
 play() {
     local i
     for i in 1 2 3 4 5 6 7 8; do
         dump
         if grep -q 'text="Wait"' out/ui.xml; then tap Wait
-        elif grep -q 'text="PLAY"' out/ui.xml; then tap PLAY
-        else adb shell input swipe 540 1700 540 700 300
+        elif grep -q 'text="Play"' out/ui.xml; then tap Play
+        else adb shell input keyevent BACK
         fi
         sleep 5; adb shell "ps -A | grep -q $P:game" && return 0
     done
     echo "the game's process never came"; return 1
 }
-play
+play; for i in 1 2 3; do sleep 2; shot "3-loading-$i"; done
 for i in 1 2 3 4 5 6; do sleep 10; kill -0 $EMU 2>/dev/null || break; shot "3-game-$i"; done
 adb shell "cat /data/data/$P/files/run/status.txt" | tee out/status.txt
 adb pull /data/data/$P/files/run out/ > /dev/null; adb pull /data/data/$P/files/core/shadPS4/log out/ > /dev/null
@@ -119,16 +119,20 @@ echo "== touch buttons"
 adb shell am start -W -n $P/.PadEditActivity > /dev/null; sleep 3; dump; shot 14-pad-editor
 if grep -q 'text="Save"' out/ui.xml && grep -q 'text="Bigger"' out/ui.xml; then echo "CHECK PASS button editor"; else echo "CHECK FAIL button editor"; FAILED=1; fi
 tap Bigger; sleep 1; tap Save; sleep 2
-if adb shell "cat $D/shared_prefs/launcher.xml" | grep -q "pad_layout.*cross="; then echo "CHECK PASS buttons are kept"; else echo "CHECK FAIL buttons are kept"; FAILED=1; fi
+fresh; tap_like "Graphics"; shot 14-graphics; adb shell input keyevent BACK; sleep 1; tap_like "Controls"; dump; shot 14-controls
+if grep -q 'text="Classic"' out/ui.xml && grep -q 'text="Fighter"' out/ui.xml; then echo "CHECK PASS launcher pages"; else echo "CHECK FAIL launcher pages"; FAILED=1; fi
+tap Classic; sleep 1
+if adb shell "cat $D/shared_prefs/launcher.xml" | grep -q 'pad_kind" value="0"'; then echo "CHECK PASS touch layout is kept"; else echo "CHECK FAIL touch layout is kept"; FAILED=1; fi
+if adb shell "cat $D/shared_prefs/launcher.xml" | grep -q "pad_layout_fighter.*cross="; then echo "CHECK PASS buttons are kept"; else echo "CHECK FAIL buttons are kept"; FAILED=1; fi
 
 echo "== converter"
-fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; tap_like "Convert PS4 code.*"; sleep 15; dump; shot 15-converter
+fresh; tap_like "Support"; shot 15-support; tap_like "Convert PS4 code.*"; sleep 15; dump; shot 15-converter
 adb shell "cat $D/files/native/report.txt" | tr -d '\r' | tee out/native.txt | head -20
 if grep -q "^functions .* whole" out/native.txt && grep -q 'text="Close"' out/ui.xml; then echo "CHECK PASS converter"; else echo "CHECK FAIL converter"; FAILED=1; fi
 adb shell input keyevent BACK; sleep 2
 
 echo "== crash report, with the converted code"
-fresh; for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; dump; tap_like "Play with the converted code.*"; sleep 1
+fresh; tap_like "Support"; tap_like "Play with the converted code.*"; adb shell input keyevent BACK; sleep 2
 play; sleep 30
 adb pull $D/files/run out/run-converted > /dev/null; adb pull $D/files/core/shadPS4/log out/log-converted > /dev/null
 grep -ah "CATONIX_CONVERTED" -r out/run-converted out/log-converted | sort -u | head -5 | cut -c1-300
@@ -138,7 +142,7 @@ adb pull $D/files/run out/run-crash > /dev/null; cat out/run-crash/status.txt
 grep -ah "CATONIX_CRASH" -r out/run-crash | grep -v " x[0-9]" | head -12
 fresh; sleep 3; dump; shot 16-after-crash
 if grep -q 'text="The game crashed"' out/ui.xml; then echo "CHECK PASS asks about a report"; tap "Not now"; else echo "CHECK FAIL asks about a report"; FAILED=1; fi
-for i in 1 2 3; do adb shell input swipe 540 1900 540 500 300; done; sleep 1; shot 17-last-run; dump
+sleep 1; tap_like "Support"; shot 17-last-run; dump
 # The translator hands over no registers here; tests/crash checks the list of calls.
 if grep -q "error=CRASH detail=SIGSEGV in .*, thread " out/run-crash/status.txt && grep -q "the emulator crashed" out/ui.xml; then echo "CHECK PASS crash report"; else echo "CHECK FAIL crash report"; FAILED=1; fi
 seen

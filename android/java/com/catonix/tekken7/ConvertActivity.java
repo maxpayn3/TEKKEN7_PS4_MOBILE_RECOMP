@@ -2,11 +2,9 @@
 package com.catonix.tekken7;
 
 import android.app.Activity;
-import android.graphics.Color;
 import android.os.Bundle;
-import android.view.Gravity;
+import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -26,7 +24,7 @@ import java.util.function.IntConsumer;
 public final class ConvertActivity extends Activity {
     private TextView state, details;
     private ProgressBar bar;
-    private Button close;
+    private TextView close;
     private volatile boolean running;
     private NativeConverter converter;
 
@@ -37,29 +35,32 @@ public final class ConvertActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        int pad = Math.round(24 * getResources().getDisplayMetrics().density);
-        page.setPadding(pad, pad * 2, pad, pad * 2);
-        page.addView(text("PS4 code to phone code", 22, 0xFF97D700));
-        state = text("Looking at the game folder…", 17, Color.WHITE);
+        int side = Ui.dp(this, 64);
+        page.setPadding(side, Ui.dp(this, 32), side, Ui.dp(this, 32));
+        page.addView(Ui.text(this, "PS4 code to phone code", 32, Ui.BOLD, Ui.WHITE));
+        state = Ui.text(this, "Looking at the game folder…", 17, Ui.MEDIUM, Ui.SOFT);
+        state.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 18));
         page.addView(state);
         bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(1000);
+        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.LIME));
         page.addView(bar);
-        close = new Button(this);
-        close.setAllCaps(false);
-        close.setText("Stop");
-        close.setOnClickListener(v -> {
+        close = Ui.pill(this, "Stop", true, v -> {
             if (running) converter.stop();
             else finish();
         });
-        page.addView(close);
-        details = text("", 13, 0xFFB9C2B4);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.setMargins(0, Ui.dp(this, 18), 0, Ui.dp(this, 18));
+        page.addView(close, p);
+        details = Ui.text(this, "", 13, Ui.MEDIUM, Ui.SOFT);
         details.setTextIsSelectable(true);
         page.addView(details);
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xFF101310);
+        scroll.setBackgroundColor(Ui.NIGHT);
         scroll.addView(page);
         setContentView(scroll);
+        Ui.immersive(this);
         running = true;
         new Thread(this::work, "convert").start();
     }
@@ -68,16 +69,6 @@ public final class ConvertActivity extends Activity {
     protected void onDestroy() {
         if (isFinishing() && running) converter.stop();
         super.onDestroy();
-    }
-
-    private TextView text(String s, int size, int color) {
-        TextView t = new TextView(this);
-        t.setText(s);
-        t.setTextSize(size);
-        t.setTextColor(color);
-        t.setGravity(Gravity.START);
-        t.setPadding(0, 16, 0, 16);
-        return t;
     }
 
     private void work() {
@@ -106,7 +97,7 @@ public final class ConvertActivity extends Activity {
             say("Converting your game's code…");
             report += convert(done -> runOnUiThread(() -> bar.setProgress(done)));
             result = "Done. The converted code is saved in this app. To use it, switch on "
-                    + "\"Play with the converted code\" on the main page.";
+                    + "\"Play with the converted code\" in Support.";
         } catch (NativeConverter.Stopped e) {
             result = "Stopped. Nothing was saved.";
             report += "stopped\n";

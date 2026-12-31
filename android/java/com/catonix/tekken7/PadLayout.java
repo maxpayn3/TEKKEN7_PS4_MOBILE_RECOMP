@@ -7,9 +7,21 @@ import java.util.Map;
 
 /** Where the buttons on the screen are and how large. Plain numbers, so it can be tested without a phone. */
 final class PadLayout {
-    /** The d-pad and the buttons, by the names under which they are kept. */
-    static final String[] NAMES = {"dpad", "cross", "circle", "square", "triangle", "l1", "r1", "l2", "r2",
-            "pad", "options"};
+    /** The two layouts that the player can choose from. */
+    enum Kind {
+        /** As on a controller. */
+        CLASSIC("dpad", "cross", "circle", "square", "triangle", "l1", "r1", "l2", "r2", "pad", "pause"),
+        /** Punches over kicks, as on an arcade machine, with a throw of its own. */
+        FIGHTER("dpad", "cross", "circle", "square", "triangle", "l1", "r1", "l2", "r2", "throw", "pad", "pause");
+
+        /** The d-pad and the buttons, by the names under which they are kept. */
+        final String[] names;
+
+        Kind(String... names) {
+            this.names = names;
+        }
+    }
+
     static final int MIN_OPACITY = 20, MAX_OPACITY = 100, DEFAULT_OPACITY = 70;
 
     /** Middle as parts of the screen's width and height, radius as a part of its height. */
@@ -24,27 +36,45 @@ final class PadLayout {
     }
 
     final Map<String, Spot> spots = new LinkedHashMap<>();
+    final Kind kind;
     int opacity = DEFAULT_OPACITY;
 
-    private PadLayout() {}
+    private PadLayout(Kind kind) {
+        this.kind = kind;
+    }
 
     /** The way it is until the player changes it. Aspect is width by height. */
-    static PadLayout standard(float aspect) {
-        PadLayout l = new PadLayout();
-        float side = 0.30f / aspect, step = 0.135f, stepX = step / aspect, shoulder = 0.19f / aspect,
-                middle = 0.13f / aspect;
-        l.put("dpad", side, 0.69f, 0.21f);
-        l.put("cross", 1 - side, 0.69f + step, 0.082f);
-        l.put("circle", 1 - side + stepX, 0.69f, 0.082f);
-        l.put("square", 1 - side - stepX, 0.69f, 0.082f);
-        l.put("triangle", 1 - side, 0.69f - step, 0.082f);
-        l.put("l1", shoulder, 0.37f, 0.07f);
-        l.put("r1", 1 - shoulder, 0.37f, 0.07f);
-        l.put("l2", shoulder, 0.21f, 0.07f);
-        l.put("r2", 1 - shoulder, 0.21f, 0.07f);
-        l.put("pad", 0.5f - middle, 0.92f, 0.05f);
-        l.put("options", 0.5f + middle, 0.92f, 0.05f);
+    static PadLayout standard(Kind kind, float aspect) {
+        PadLayout l = new PadLayout(kind);
+        l.put("dpad", 0.30f / aspect, 0.69f, 0.20f);
+        if (kind == Kind.CLASSIC) {
+            l.right("cross", 0.30f, 0.835f, 0.082f, aspect);
+            l.right("circle", 0.155f, 0.69f, 0.082f, aspect);
+            l.right("square", 0.445f, 0.69f, 0.082f, aspect);
+            l.right("triangle", 0.30f, 0.545f, 0.082f, aspect);
+            l.put("l1", 0.19f / aspect, 0.40f, 0.066f);
+            l.right("r1", 0.19f, 0.36f, 0.066f, aspect);
+            l.put("l2", 0.19f / aspect, 0.25f, 0.066f);
+            l.right("r2", 0.35f, 0.36f, 0.066f, aspect);
+        } else {
+            l.right("cross", 0.505f, 0.845f, 0.09f, aspect);
+            l.right("circle", 0.29f, 0.78f, 0.09f, aspect);
+            l.right("square", 0.56f, 0.625f, 0.09f, aspect);
+            l.right("triangle", 0.345f, 0.56f, 0.09f, aspect);
+            l.put("l1", 0.19f / aspect, 0.40f, 0.062f);
+            l.right("r1", 0.125f, 0.60f, 0.08f, aspect); // the Rage Art, on the game's standard controls
+            l.put("l2", 0.19f / aspect, 0.255f, 0.062f);
+            l.right("r2", 0.125f, 0.40f, 0.062f, aspect);
+            l.right("throw", 0.72f, 0.88f, 0.068f, aspect);
+        }
+        l.put("pad", 0.11f / aspect, 0.105f, 0.05f);
+        l.right("pause", 0.11f, 0.105f, 0.05f, aspect);
         return l;
+    }
+
+    /** Measured from the right edge, in screen heights like everything here. */
+    private void right(String name, float x, float y, float r, float aspect) {
+        put(name, 1 - x / aspect, y, r);
     }
 
     private void put(String name, float x, float y, float r) {
@@ -52,8 +82,8 @@ final class PadLayout {
     }
 
     /** What was kept, on top of the standard. Anything that can't be read stays as it is there. */
-    static PadLayout parse(String kept, float aspect) {
-        PadLayout l = standard(aspect);
+    static PadLayout parse(Kind kind, String kept, float aspect) {
+        PadLayout l = standard(kind, aspect);
         for (String part : kept.split(";")) {
             String[] pair = part.split("=", 2);
             if (pair.length != 2) continue;

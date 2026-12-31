@@ -6,79 +6,108 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.drawable.Drawable;
+import android.os.SystemClock;
 import android.util.SparseArray;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import java.util.ArrayList;
+import java.util.List;
 import org.libsdl.app.CatonixVirtualPad;
 
 /**
- * A plain PS4 pad for testing: d-pad, four face buttons, L1 L2 R1 R2, Touchpad and Options.
- * The d-pad gives diagonals, which Tekken needs, and a finger can slide between buttons. The player can
+ * The buttons on the screen, thin and see-through, in one of two layouts, see PadLayout.Kind. The stick
+ * gives eight directions, which Tekken needs, and a finger can slide between buttons. The player can
  * arrange them, see PadEditActivity.
  */
 @SuppressLint("ViewConstructor")
 final class TouchPadView extends View {
     private static final int[] DPAD_KEYS = {KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT};
+    /** What a button can press: four keys of the face, four of the shoulders, and two more. */
+    private static final int CROSS = 1, CIRCLE = 2, SQUARE = 4, TRIANGLE = 8, L1 = 16, R1 = 32, L2 = 64, R2 = 128,
+            PANEL = 256, PAUSE = 512, PARTS = 10;
+    private static final int[] KEYS = {KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_X,
+            KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1, 0, 0,
+            KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BUTTON_START};
     /** SDL axis numbers of the two triggers. */
     private static final int AXIS_L2 = 4, AXIS_R2 = 5;
+    private static final int GLOW_MS = 150, RED = 0xFFFF7A6E;
 
     private static final class Button {
-        final String label;
-        final int key;
-        final int axis;
+        final String name, label;
+        final Drawable icon;
+        final boolean mirrored;
+        final int parts, color;
         float x, y, r;
         boolean down;
+        long upAt;
 
-        Button(String label, int key, int axis) {
+        Button(String name, String label, Drawable icon, boolean mirrored, int parts, int color) {
+            this.name = name;
             this.label = label;
-            this.key = key;
-            this.axis = axis;
+            this.icon = icon;
+            this.mirrored = mirrored;
+            this.parts = parts;
+            this.color = color;
         }
     }
 
-    private final Button cross = new Button("✕", KeyEvent.KEYCODE_BUTTON_A, -1);
-    private final Button circle = new Button("○", KeyEvent.KEYCODE_BUTTON_B, -1);
-    private final Button square = new Button("□", KeyEvent.KEYCODE_BUTTON_X, -1);
-    private final Button triangle = new Button("△", KeyEvent.KEYCODE_BUTTON_Y, -1);
-    private final Button l1 = new Button("L1", KeyEvent.KEYCODE_BUTTON_L1, -1);
-    private final Button r1 = new Button("R1", KeyEvent.KEYCODE_BUTTON_R1, -1);
-    private final Button l2 = new Button("L2", 0, AXIS_L2);
-    private final Button r2 = new Button("R2", 0, AXIS_R2);
-    private final Button touch = new Button("PAD", KeyEvent.KEYCODE_BUTTON_SELECT, -1);
-    private final Button options = new Button("OPT", KeyEvent.KEYCODE_BUTTON_START, -1);
-    private final Button[] buttons = {cross, circle, square, triangle, l1, r1, l2, r2, touch, options}; // as in PadLayout.NAMES
-
+    private final List<Button> buttons = new ArrayList<>();
     private final SparseArray<float[]> fingers = new SparseArray<>();
     private int dpadFinger = -1;
-    private int dpad;
+    private int dpad, pressed;
     private float dx, dy, dr;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
 
+    private final PadLayout.Kind kind;
     private PadLayout layout;
     private final String kept;
     /** The button that is being moved, when the player arranges them. */
     private final boolean editing;
     private String chosen = "cross";
-    private boolean dragging;
-    private boolean hidden;
+    private boolean dragging, hidden, haptics;
 
-    TouchPadView(Context context, String kept, boolean editing) {
+    TouchPadView(Context context, PadLayout.Kind kind, String kept, boolean editing) {
         super(context);
+        this.kind = kind;
         this.kept = kept;
         this.editing = editing;
         line.setStyle(Paint.Style.STROKE);
         text.setTextAlign(Paint.Align.CENTER);
+        text.setTypeface(Ui.font(context, Ui.SEMIBOLD));
+        boolean fighter = kind == PadLayout.Kind.FIGHTER;
+        // The game's standard controls: square and triangle punch, cross and circle kick, R1 is the Rage Art.
+        add("cross", "A", fighter ? "kick" : null, true, CROSS, Ui.WHITE);
+        add("circle", "B", fighter ? "kick" : null, false, CIRCLE, Ui.WHITE);
+        add("square", "X", fighter ? "punch" : null, true, SQUARE, Ui.WHITE);
+        add("triangle", "Y", fighter ? "punch" : null, false, TRIANGLE, Ui.WHITE);
+        add("l1", fighter ? "L1" : "LB", null, false, L1, Ui.WHITE);
+        add("r1", "RB", fighter ? "rage" : null, false, R1, fighter ? RED : Ui.WHITE);
+        add("l2", fighter ? "L2" : "LT", null, false, L2, Ui.WHITE);
+        add("r2", fighter ? "R2" : "RT", null, false, R2, Ui.WHITE);
+        // Left punch and left kick together are the left throw of every fighter.
+        if (fighter) add("throw", "", "throw", false, SQUARE | CROSS, Ui.WHITE);
+        add("pad", "", "panel", false, PANEL, Ui.WHITE);
+        add("pause", "", "pause", false, PAUSE, Ui.WHITE);
+    }
+
+    private void add(String name, String label, String icon, boolean mirrored, int parts, int color) {
+        buttons.add(new Button(name, label, icon == null ? null : Ui.icon(getContext(), icon, color), mirrored, parts, color));
+    }
+
+    void haptics(boolean on) {
+        haptics = on;
     }
 
     @Override
     protected void onSizeChanged(int w, int h, int oldW, int oldH) {
         if (w <= 0 || h <= 0) return;
-        line.setStrokeWidth(h * 0.0035f);
-        layout = PadLayout.parse(layout == null ? kept : layout.text(), (float) w / h);
+        layout = PadLayout.parse(kind, layout == null ? kept : layout.text(), (float) w / h);
         place();
     }
 
@@ -89,9 +118,11 @@ final class TouchPadView extends View {
         dx = d.x * w;
         dy = d.y * h;
         dr = d.r * h;
-        for (int i = 0; i < buttons.length; i++) {
-            PadLayout.Spot s = layout.spots.get(PadLayout.NAMES[i + 1]);
-            place(buttons[i], s.x * w, s.y * h, s.r * h);
+        for (Button b : buttons) {
+            PadLayout.Spot s = layout.spots.get(b.name);
+            b.x = s.x * w;
+            b.y = s.y * h;
+            b.r = s.r * h;
         }
         invalidate();
     }
@@ -102,7 +133,7 @@ final class TouchPadView extends View {
     }
 
     void resetLayout() {
-        layout = PadLayout.standard((float) getWidth() / getHeight());
+        layout = PadLayout.standard(kind, (float) getWidth() / getHeight());
         place();
     }
 
@@ -124,50 +155,77 @@ final class TouchPadView extends View {
         }
     }
 
-    private int faded(int color) {
-        return Color.argb(Math.min(255, Color.alpha(color) * layout.opacity / PadLayout.DEFAULT_OPACITY),
-                Color.red(color), Color.green(color), Color.blue(color));
+    private int faded(int color, float alpha) {
+        float a = Math.min(1, alpha * layout.opacity / PadLayout.DEFAULT_OPACITY);
+        return Color.argb(Math.round(255 * a), Color.red(color), Color.green(color), Color.blue(color));
     }
 
-    private int ring(String name) {
-        return editing && name.equals(chosen) ? 0xFF97D700 : faded(0x99FFFFFF);
-    }
-
-    private static void place(Button b, float x, float y, float r) {
-        b.x = x;
-        b.y = y;
-        b.r = r;
-    }
+    // --- drawing ---------------------------------------------------------------------------------
 
     @Override
     protected void onDraw(Canvas c) {
         if (hidden || layout == null) return;
-        fill.setColor(faded(0x33000000));
-        line.setColor(ring("dpad"));
-        c.drawCircle(dx, dy, dr, fill);
-        c.drawCircle(dx, dy, dr, line);
-        String[] arrows = {"▲", "▼", "◀", "▶"};
-        float[][] at = {{0, -0.66f}, {0, 0.66f}, {-0.66f, 0}, {0.66f, 0}};
-        text.setTextSize(dr * 0.42f);
-        for (int i = 0; i < 4; i++) {
-            text.setColor((dpad & (1 << i)) != 0 ? 0xFF97D700 : faded(0xCCFFFFFF));
-            label(c, arrows[i], dx + at[i][0] * dr, dy + at[i][1] * dr);
+        long t = SystemClock.uptimeMillis();
+        boolean glowing = false;
+        stick(c);
+        for (Button b : buttons) {
+            float glow = b.down ? 1 : Math.max(0, 1 - (t - b.upAt) / (float) GLOW_MS);
+            if (glow > 0 && !b.down) glowing = true;
+            disc(c, b.x, b.y, b.r * (1 + 0.06f * glow), b.color, glow, b.name);
+            if (b.icon != null) {
+                float half = b.r * (b.name.equals("throw") || b.name.equals("pad") || b.name.equals("pause") ? 0.5f : 0.52f);
+                b.icon.setBounds(Math.round(-half), Math.round(-half), Math.round(half), Math.round(half));
+                b.icon.setAlpha(Color.alpha(faded(b.color, 0.86f + 0.14f * glow)));
+                c.save();
+                c.translate(b.x, b.y);
+                if (b.mirrored) c.scale(-1, 1);
+                b.icon.draw(c);
+                c.restore();
+            } else {
+                text.setColor(faded(b.color, 0.9f));
+                text.setTextSize(b.r * (b.label.length() > 1 ? 0.62f : 0.86f));
+                c.drawText(b.label, b.x, b.y - (text.ascent() + text.descent()) / 2, text);
+            }
         }
-        for (int i = 0; i < buttons.length; i++) {
-            Button b = buttons[i];
-            fill.setColor(b.down ? 0x8897D700 : faded(0x33000000));
-            line.setColor(ring(PadLayout.NAMES[i + 1]));
-            c.drawCircle(b.x, b.y, b.r, fill);
-            c.drawCircle(b.x, b.y, b.r, line);
-            text.setColor(faded(0xCCFFFFFF));
-            text.setTextSize(b.r * (b.label.length() > 1 ? 0.7f : 1.1f));
-            label(c, b.label, b.x, b.y);
-        }
+        if (glowing) postInvalidateOnAnimation();
     }
 
-    private void label(Canvas c, String s, float x, float y) {
-        c.drawText(s, x, y - (text.ascent() + text.descent()) / 2, text);
+    /** A thin ring over a breath of dark, so that it is seen on a bright stage as well. */
+    private void disc(Canvas c, float x, float y, float r, int color, float glow, String name) {
+        boolean picked = editing && name.equals(chosen);
+        fill.setColor(faded(0xFF000000, 0.16f));
+        c.drawCircle(x, y, r, fill);
+        if (glow > 0) {
+            fill.setColor(faded(color, 0.34f * glow));
+            c.drawCircle(x, y, r, fill);
+        }
+        line.setStrokeWidth(getHeight() * (picked ? 0.0075f : 0.0042f));
+        line.setColor(picked ? Ui.LIME : faded(color, 0.52f + 0.48f * glow));
+        c.drawCircle(x, y, r, line);
     }
+
+    private void stick(Canvas c) {
+        disc(c, dx, dy, dr, Ui.WHITE, 0, "dpad");
+        for (int i = 0; i < 4; i++) {
+            boolean on = (dpad & (1 << i)) != 0;
+            line.setStrokeWidth(getHeight() * 0.006f);
+            line.setStrokeCap(Paint.Cap.ROUND);
+            line.setStrokeJoin(Paint.Join.ROUND);
+            line.setColor(faded(Ui.WHITE, on ? 1 : 0.5f));
+            c.save();
+            c.translate(dx, dy);
+            c.rotate(new int[] {0, 180, 270, 90}[i]);
+            float tip = -dr * 0.8f, s = dr * 0.1f;
+            c.drawLines(new float[] {-s, tip + s, 0, tip, 0, tip, s, tip + s}, line);
+            c.restore();
+        }
+        float sx = ((dpad & 8) != 0 ? 1 : 0) - ((dpad & 4) != 0 ? 1 : 0), sy = ((dpad & 2) != 0 ? 1 : 0) - ((dpad & 1) != 0 ? 1 : 0);
+        float far = sx != 0 && sy != 0 ? 0.24f : 0.32f;
+        fill.setColor(faded(Ui.WHITE, dpad != 0 ? 0.8f : 0.42f));
+        c.drawCircle(dx + sx * far * dr, dy + sy * far * dr, dr * 0.34f, fill);
+    }
+
+    // --- touch -----------------------------------------------------------------------------------
 
     /** Every touch is taken, so SDL never turns one into a mouse click. */
     @SuppressLint("ClickableViewAccessibility")
@@ -240,7 +298,9 @@ final class TouchPadView extends View {
         for (int i = 0; i < 4; i++) {
             if ((changed & (1 << i)) != 0) CatonixVirtualPad.button(DPAD_KEYS[i], (next & (1 << i)) != 0);
         }
+        boolean redraw = changed != 0, tick = false;
         dpad = next;
+        int parts = 0;
         for (Button b : buttons) {
             boolean down = false;
             for (int i = 0; i < fingers.size() && !down; i++) {
@@ -248,11 +308,29 @@ final class TouchPadView extends View {
                 float[] f = fingers.valueAt(i);
                 down = Math.hypot(f[0] - b.x, f[1] - b.y) <= b.r * 1.15;
             }
-            if (down == b.down) continue;
-            b.down = down;
-            if (b.axis >= 0) CatonixVirtualPad.axis(b.axis, down ? 1f : -1f);
-            else CatonixVirtualPad.button(b.key, down);
+            if (down != b.down) {
+                b.down = down;
+                b.upAt = SystemClock.uptimeMillis();
+                redraw = true;
+                tick |= down;
+            }
+            if (down) parts |= b.parts;
         }
-        invalidate();
+        press(parts);
+        if (tick && haptics) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        if (redraw) invalidate();
+    }
+
+    /** Two buttons can press the same key, so only what they press together counts. */
+    private void press(int parts) {
+        int changed = parts ^ pressed;
+        pressed = parts;
+        for (int i = 0; i < PARTS; i++) {
+            if ((changed & (1 << i)) == 0) continue;
+            boolean down = (parts & (1 << i)) != 0;
+            if (1 << i == L2) CatonixVirtualPad.axis(AXIS_L2, down ? 1f : -1f);
+            else if (1 << i == R2) CatonixVirtualPad.axis(AXIS_R2, down ? 1f : -1f);
+            else CatonixVirtualPad.button(KEYS[i], down);
+        }
     }
 }

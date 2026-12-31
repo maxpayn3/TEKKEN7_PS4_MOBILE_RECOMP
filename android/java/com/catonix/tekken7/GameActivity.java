@@ -2,7 +2,6 @@
 // The hosting pattern (own process, SDLActivity, kill on finish) follows KytyPS5-Android (GPL-2.0).
 package com.catonix.tekken7;
 
-import android.app.AlertDialog;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -120,11 +119,15 @@ public final class GameActivity extends SDLActivity {
         immersive();
         if (mBrokenLibraries) return;
         CatonixVirtualPad.install();
+        ViewGroup.LayoutParams whole = new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         if (prefs.touch()) {
-            touchPad = new TouchPadView(this, prefs.padLayout(), false);
-            addContentView(touchPad, new ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            touchPad = new TouchPadView(this, prefs.padKind(), prefs.padLayout(prefs.padKind()), false);
+            touchPad.haptics(prefs.haptics());
+            addContentView(touchPad, whole);
         }
+        loading = new LoadingView(this, Prefs.statusFile(this), mSurface);
+        addContentView(loading, whole);
     }
 
     /** The manifest already fixes landscape. SDL would let its resizable window turn to portrait. */
@@ -133,6 +136,7 @@ public final class GameActivity extends SDLActivity {
     }
 
     private TouchPadView touchPad;
+    private LoadingView loading;
 
     private static boolean isFromController(android.view.InputEvent event) {
         return event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD)
@@ -174,10 +178,10 @@ public final class GameActivity extends SDLActivity {
     }
 
     private void askQuit() {
-        new AlertDialog.Builder(this)
-                .setTitle("Close the game?")
-                .setPositiveButton("Close", (d, w) -> finish())
-                .setNegativeButton("Keep playing", (d, w) -> immersive())
+        new Popup(this, "Close the game?")
+                .button("Close", false, this::finish)
+                .button("Keep playing", true, null)
+                .onClosed(this::immersive)
                 .show();
     }
 
