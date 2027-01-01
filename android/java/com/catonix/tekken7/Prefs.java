@@ -63,6 +63,9 @@ final class Prefs {
     /** Which of GameSettings.LEVELS the player wants. Older versions kept a faster one under "picture". */
     int picture() { return Math.min(p.getInt("picture_level", GameSettings.DEFAULT_LEVEL), GameSettings.LEVELS.length - 1); }
     void picture(int v) { p.edit().putInt("picture_level", v).apply(); }
+    /** Background quality: Low. The fighters and their effects stay as they are. */
+    boolean lightStage() { return p.getBoolean("light_stage", false); }
+    void lightStage(boolean v) { p.edit().putBoolean("light_stage", v).apply(); }
     /** What the last start really used, for the log. */
     String pictureNote() { return p.getString("picture_note", ""); }
 
@@ -72,11 +75,12 @@ final class Prefs {
      */
     void writeGameSettings(String lastStatus) throws IOException {
         boolean leaveOut = GameSettings.stoppedLastRun(lastStatus);
-        String text = leaveOut ? "" : GameSettings.text(picture());
+        String text = leaveOut ? "" : GameSettings.text(picture(), lightStage());
         File file = new File(settingsDir(context), "engine.ini");
         Files.createDirectories(settingsDir(context).toPath());
         Files.write(file.toPath(), text.getBytes(StandardCharsets.UTF_8));
         p.edit().putString("picture_note", GameSettings.LEVELS[picture()]
+                + (lightStage() ? ", background low" : ", background high")
                 + (leaveOut ? ", left out: the run before showed no picture" : "")).commit(); // the game runs in a process of its own
     }
 

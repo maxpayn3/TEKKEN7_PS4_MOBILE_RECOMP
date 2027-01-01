@@ -183,15 +183,24 @@ public final class LauncherTests {
         check("no false success", true, RunReport.describe("stage=STARTING\n", 5).startsWith("The core stopped before"));
         check("driver failure", true, RunReport.describe("stage=STARTING\nerror=DRIVER_LOAD_FAILED detail=x.so\n", 5).contains("driver didn't load"));
 
-        check("the game keeps its own settings", "", GameSettings.text(0));
+        check("the game keeps its own settings", "", GameSettings.text(0, false));
         for (int level = 1; level < GameSettings.LEVELS.length; level++) {
-            String text = GameSettings.text(level);
+            String text = GameSettings.text(level, false);
             check("settings " + level + " are for both sections", true, text.startsWith("[SystemSettings]\nr.MotionBlurQuality=")
                     && text.contains("\n\n[ConsoleVariables]\nr.MotionBlurQuality="));
             check("settings " + level + " have only plain lines", true,
                     text.lines().allMatch(l -> l.matches("|\\[[A-Za-z]+\\]|r(\\.[A-Za-z]+)+=\\d+")));
         }
-        check("the original picture is the default", "", GameSettings.text(GameSettings.DEFAULT_LEVEL));
+        check("the original picture is the default", "", GameSettings.text(GameSettings.DEFAULT_LEVEL, false));
+        String stage = GameSettings.text(0, true);
+        check("a light stage has its settings", true, stage.contains("r.StaticMeshLODDistanceScale=2\n") && stage.contains("r.SSR.Quality=0\n"));
+        for (String fighter : new String[] {"Skeletal", "SSS", "Bloom", "AmbientOcclusion", "Emitter", "Particle", "Refraction",
+                "MotionBlur", "Tonemapper", "PostProcessAA", "Anisotropy", "Streaming", "DetailMode", "MaterialQuality"}) {
+            check("a light stage leaves " + fighter + " alone", false, stage.contains(fighter));
+        }
+        String both = GameSettings.text(2, true);
+        check("a lower level wins over the light stage", true, both.contains("r.ShadowQuality=1\n") && !both.contains("r.ShadowQuality=2\n"));
+        check("every setting stands once in each section", 2, both.split("r\\.ShadowQuality=", -1).length - 1);
         check("settings are left out after a run without a picture", true,
                 GameSettings.stoppedLastRun("stage=STARTING\nstage=RUNNING\nstage=SETTINGS_READ\n"));
         check("settings stay after a run with a picture", false,

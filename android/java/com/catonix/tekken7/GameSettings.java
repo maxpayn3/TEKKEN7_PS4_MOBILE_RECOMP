@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 package com.catonix.tekken7;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * How much of the 3D picture's detail the player gives up for speed. Part of it goes through the
  * settings file that the game looks for in its own Saved folder and never finds on a PS4 disc:
@@ -13,26 +16,57 @@ final class GameSettings {
 
     private GameSettings() {}
 
+    /**
+     * What the stage gives up with "Background quality: Low". The engine has no switch of its own for
+     * the stage, so this holds only what acts on stage models, stage light and the far picture, and
+     * nothing that changes a fighter's model, skin, hair or shine, or the sparks and smoke of a hit.
+     * Shadows are the exception: the fighters' own shadows get harder edges too.
+     */
+    private static final String[] LIGHT_STAGE = {
+            "r.StaticMeshLODDistanceScale=2", // simpler models further away; fighters are no static models
+            "r.ShadowQuality=2",
+            "r.Shadow.MaxResolution=1024",
+            "r.Shadow.MaxCSMResolution=1024",
+            "r.Shadow.RadiusThreshold=0.06", // small things on the stage throw no shadow
+            "r.SSR.Quality=0", // what wet and shiny floors mirror from the picture
+            "r.LightShaftQuality=0", // rays of the sun and the lava
+            "r.LightFunctionQuality=0", // patterns and flicker in stage lights
+            "r.LensFlareQuality=0",
+            "r.DepthOfFieldQuality=0", // the far picture stays sharp instead of blurred
+            "r.TranslucencyVolumeBlur=0"};
+
     /** The file's text, or an empty one when the game keeps its own settings. */
-    static String text(int level) {
-        if (level <= 0) return "";
-        boolean fast = level >= 2;
-        // At this frame rate these only smear the picture.
-        String lines = "r.MotionBlurQuality=0\n"
-                + "r.DepthOfFieldQuality=0\n"
-                + "r.SSR.Quality=0\n"
-                + "r.LightShaftQuality=0\n"
-                + "r.TranslucencyVolumeBlur=0\n"
-                + "r.ShadowQuality=" + (fast ? 1 : 2) + "\n"
-                + "r.Shadow.MaxResolution=" + (fast ? 512 : 1024) + "\n";
-        if (fast) {
-            lines += "r.AmbientOcclusionLevels=0\n"
-                    + "r.BloomQuality=2\n"
-                    + "r.Shadow.MaxCSMResolution=512\n"
-                    + "r.StaticMeshLODDistanceScale=2\n";
+    static String text(int level, boolean lightStage) {
+        if (level <= 0 && !lightStage) return "";
+        Map<String, String> lines = new LinkedHashMap<>();
+        if (lightStage) for (String line : LIGHT_STAGE) put(lines, line);
+        // The lower of both wins, and that is the level: it only ever gives up more.
+        if (level > 0) {
+            boolean fast = level >= 2;
+            // At this frame rate these only smear the picture.
+            put(lines, "r.MotionBlurQuality=0");
+            put(lines, "r.DepthOfFieldQuality=0");
+            put(lines, "r.SSR.Quality=0");
+            put(lines, "r.LightShaftQuality=0");
+            put(lines, "r.TranslucencyVolumeBlur=0");
+            put(lines, "r.ShadowQuality=" + (fast ? 1 : 2));
+            put(lines, "r.Shadow.MaxResolution=" + (fast ? 512 : 1024));
+            if (fast) {
+                put(lines, "r.AmbientOcclusionLevels=0");
+                put(lines, "r.BloomQuality=2");
+                put(lines, "r.Shadow.MaxCSMResolution=512");
+                put(lines, "r.StaticMeshLODDistanceScale=2");
+            }
         }
+        StringBuilder b = new StringBuilder();
+        lines.forEach((name, value) -> b.append(name).append('=').append(value).append('\n'));
         // The engine applies both sections. The second one outranks what a game sets for a console.
-        return "[SystemSettings]\n" + lines + "\n[ConsoleVariables]\n" + lines;
+        return "[SystemSettings]\n" + b + "\n[ConsoleVariables]\n" + b;
+    }
+
+    private static void put(Map<String, String> lines, String line) {
+        int at = line.indexOf('=');
+        lines.put(line.substring(0, at), line.substring(at + 1));
     }
 
     /** True where the last run read the file and never came to a picture: it may be to blame. */

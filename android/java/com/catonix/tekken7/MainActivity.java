@@ -259,7 +259,15 @@ public final class MainActivity extends Activity {
                     prefs.picture(i);
                     detail[0].setText(shortLevel());
                 }).show());
-        more.toggle("Show FPS and time", "", prefs.fps(), prefs::fps);
+        String[] stage = {"High (as on the PS4)", "Low (faster)"};
+        TextView[] stageNow = new TextView[1];
+        stageNow[0] = more.choice("Background quality", "Fighters stay the same", prefs.lightStage() ? "Low" : "High", () ->
+                new Popup(this, "Background quality").message("Low makes shadows, light rays, floor mirrors and far stage "
+                        + "models simpler. Fighters and hit effects keep their quality.")
+                        .choices(Arrays.asList(stage), prefs.lightStage() ? 1 : 0, i -> {
+                            prefs.lightStage(i == 1);
+                            stageNow[0].setText(i == 1 ? "Low" : "High");
+                        }).show());
         left.addView(more, below(20));
 
         right.addView(label("Speed"));
@@ -268,6 +276,7 @@ public final class MainActivity extends Activity {
         speed.toggle("Keep on the fast cores", "Steadier when the phone is hot", prefs.bigCores(), prefs::bigCores);
         speed.toggle("Faster graphics programs", "New, still being tested", prefs.quickPrograms(), prefs::quickPrograms);
         speed.toggle("Fewer drawing breaks", "Same picture, less work", prefs.saveTraffic(), prefs::saveTraffic);
+        speed.toggle("Show FPS and time", "", prefs.fps(), prefs::fps);
         right.addView(speed);
         return page(GRAPHICS, "Graphics", left, right);
     }
