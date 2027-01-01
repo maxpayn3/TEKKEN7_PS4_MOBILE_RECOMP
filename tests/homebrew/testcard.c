@@ -70,7 +70,7 @@ static int file_is_right(unsigned char* room) {
 // The launcher's settings for the game stand where the game looks for them, and can't be changed.
 static u64 settings_work(unsigned char* room) {
     static const char name[] = "/app0/tekkengame/saved/config/ps4/engine.ini";
-    static const char start[] = "[SystemSettings]\nr.MotionBlurQuality=";
+    static const char start[] = "[SystemSettings]\nr.StaticMeshLODDistanceScale=2\nr.ShadowQuality=2\n"; // Background quality: Low
     const int file = imports.open(name, 0, 0);
     if (file < 0) return 1;
     if (imports.read(file, room, sizeof(start) - 1) != sizeof(start) - 1) return 2;
