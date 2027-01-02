@@ -1,0 +1,5 @@
+Tekken7_CATONIX_0.1_b111.apk
+Tekken7_CATONIX_0.1_b111.apk.idsig
+functions.txt.gz
+1c10cb2436373515cefd22d7ee481c589f644678
+7dfa80746b9c6b9b4485c2f7d650ad49d65e393db31c0a684f8e2e70865f3a81  Tekken7_CATONIX_test.apk
