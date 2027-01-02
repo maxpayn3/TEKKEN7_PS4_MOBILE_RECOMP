@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Usage: ANDROID_JAR=... tests/run-java-tests.sh
 set -euo pipefail
+# The oldest Android this app runs on lacks these, and the compiler here doesn't know.
+if grep -rnE "Files\.(readString|writeString|mismatch)\(|\.toList\(\)" "$(dirname "$0")/../android/java"; then echo "FAIL not on Android 12"; exit 1; fi
 cd "$(dirname "$0")/.."
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 python3 tests/homebrew/make_game.py "$W/games/card" >/dev/null

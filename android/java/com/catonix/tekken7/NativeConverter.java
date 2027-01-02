@@ -112,7 +112,7 @@ final class NativeConverter {
         Kept kept = Kept.in(folder);
         boolean isThere = formatOf(fresh) == FORMAT || kept != null && !kept.isBehind();
         try {
-            return isThere && nameOf(source).equals(Files.readString(origin(folder).toPath()));
+            return isThere && nameOf(source).equals(new String(Files.readAllBytes(origin(folder).toPath()), StandardCharsets.UTF_8));
         } catch (IOException e) {
             return false;
         }

@@ -77,7 +77,7 @@ public final class ConvertActivity extends Activity {
             GameSource source = GameSource.find(this, new Prefs(this));
             if (source.check.canStart() && NativeConverter.isReady(folder, source)) {
                 File old = NativeConverter.report(this);
-                String counts = old.isFile() ? Files.readString(old.toPath()) : "";
+                String counts = old.isFile() ? new String(Files.readAllBytes(old.toPath()), java.nio.charset.StandardCharsets.UTF_8) : "";
                 running = false;
                 runOnUiThread(() -> {
                     bar.setProgress(1000);
