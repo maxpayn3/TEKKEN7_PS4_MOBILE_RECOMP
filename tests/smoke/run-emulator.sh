@@ -129,6 +129,8 @@ echo "== converter"
 fresh; tap_like "Support"; shot 15-support; tap_like "Convert PS4 code.*"; sleep 15; dump; shot 15-converter
 adb shell "cat $D/files/native/report.txt" | tr -d '\r' | tee out/native.txt | head -20
 if grep -q "^functions .* whole" out/native.txt && grep -q 'text="Close"' out/ui.xml; then echo "CHECK PASS converter"; else echo "CHECK FAIL converter"; FAILED=1; fi
+adb shell input keyevent BACK; sleep 2; tap_like "Convert PS4 code.*"; sleep 4; dump
+if grep -q "Already converted" out/ui.xml; then echo "CHECK PASS nothing is converted twice"; else echo "CHECK FAIL nothing is converted twice"; FAILED=1; fi
 adb shell input keyevent BACK; sleep 2
 
 echo "== crash report, with the converted code"

@@ -98,6 +98,7 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(has);
         if (!has) return;
         Ui.immersive(this);
+        play.postDelayed(this::learnQuietly, 4000);
         // Android takes a moment to note how the game's process ended.
         play.postDelayed(() -> {
             if (!isDestroyed() && hasWindowFocus()) offerReport();
@@ -259,20 +260,20 @@ public final class MainActivity extends Activity {
                     prefs.picture(i);
                     detail[0].setText(shortLevel());
                 }).show());
-        String[] stage = {"High (as on the PS4)", "Low (faster)"};
         TextView[] stageNow = new TextView[1];
-        stageNow[0] = more.choice("Background quality", "Fighters stay the same", prefs.lightStage() ? "Low" : "High", () ->
+        stageNow[0] = more.choice("Background quality", "Fighters stay the same", GameSettings.shortStage(prefs.stage()), () ->
                 new Popup(this, "Background quality").message("Low makes shadows, light rays, floor mirrors and far stage "
-                        + "models simpler. Fighters and hit effects keep their quality.")
-                        .choices(Arrays.asList(stage), prefs.lightStage() ? 1 : 0, i -> {
-                            prefs.lightStage(i == 1);
-                            stageNow[0].setText(i == 1 ? "Low" : "High");
+                        + "models simpler. Potato also makes the whole stage softer. Fighters and hit effects keep their quality.")
+                        .choices(Arrays.asList(GameSettings.STAGES), prefs.stage(), i -> {
+                            prefs.stage(i);
+                            stageNow[0].setText(GameSettings.shortStage(i));
                         }).show());
         left.addView(more, below(20));
 
         right.addView(label("Speed"));
         Cells speed = new Cells(this, backdrop);
         speed.toggle("Frame skip", "Draws every second frame, runs faster", prefs.frameSkip(), prefs::frameSkip);
+        speed.toggle("30 FPS lock", "Holds a match at 30, so the phone heats up less", prefs.lock30(), prefs::lock30);
         speed.toggle("Keep on the fast cores", "Steadier when the phone is hot", prefs.bigCores(), prefs::bigCores);
         speed.toggle("Faster graphics programs", "New, still being tested", prefs.quickPrograms(), prefs::quickPrograms);
         speed.toggle("Fewer drawing breaks", "Same picture, less work", prefs.saveTraffic(), prefs::saveTraffic);
@@ -565,6 +566,7 @@ public final class MainActivity extends Activity {
             if (from != null) refresh();
             return;
         }
+        if (quiet != null) quiet.stop();
         String before = lastStatus();
         File run = Prefs.runDir(this);
         DriverStore.delete(run);
@@ -610,8 +612,41 @@ public final class MainActivity extends Activity {
         }, "read drive").start();
     }
 
+    private NativeConverter quiet;
+
+    /**
+     * Adds the few places that the last run met to the converted code, while nobody waits for it. The
+     * next start then finds it ready. Play stops this, and the code stays as it was.
+     */
+    private void learnQuietly() {
+        GameSource from = source;
+        if (quiet != null || starting || isDestroyed() || !hasWindowFocus() || !prefs.convertedCode() || from == null
+                || !from.check.canStart()) return;
+        NativeConverter.Kept kept = NativeConverter.Kept.in(NativeConverter.folder(this));
+        if (kept == null || !kept.isBehind()) return;
+        NativeConverter work = quiet = NativeConverter.of(this);
+        new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            File made = new File(NativeConverter.folder(this), "quiet.part");
+            try {
+                work.convertGame(this, from, kept, made, n -> {});
+                // The core checks the file and puts it in place at the next start.
+                if (!made.renameTo(NativeConverter.code(this))) Log.w("CATONIX", "the new code could not be kept");
+                else if (!kept.code.setLastModified(System.currentTimeMillis())) Log.w("CATONIX", "no new time");
+                NativeConverter.remember(NativeConverter.folder(this), from);
+                Log.i("CATONIX", "converted code: learned what the last run met");
+            } catch (IOException | RuntimeException e) {
+                Log.i("CATONIX", "converted code stays as it was: " + e.getMessage());
+            } finally {
+                made.delete();
+                runOnUiThread(() -> quiet = null);
+            }
+        }, "learn").start();
+    }
+
     private void convert() {
         if (starting) return;
+        if (quiet != null) quiet.stop();
         if (source == null || !source.check.canStart()) {
             toast(source == null ? "Pick your game folder first." : source.check.describe());
             return;

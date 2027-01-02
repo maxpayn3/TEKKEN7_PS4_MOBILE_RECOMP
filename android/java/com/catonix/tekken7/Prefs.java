@@ -57,15 +57,21 @@ final class Prefs {
     /** Draws only every second frame of a match, while the game computes all of them. */
     boolean frameSkip() { return p.getBoolean("frame_skip", false); }
     void frameSkip(boolean v) { p.edit().putBoolean("frame_skip", v).apply(); }
+    /** Holds a match at 30 frames a second, so that the phone heats up less. */
+    boolean lock30() { return p.getBoolean("lock_30", false); }
+    void lock30(boolean v) { p.edit().putBoolean("lock_30", v).apply(); }
     /** Keeps the game's busiest threads on the fast cores, also when the phone is hot. */
     boolean bigCores() { return p.getBoolean("big_cores", true); }
     void bigCores(boolean v) { p.edit().putBoolean("big_cores", v).apply(); }
     /** Which of GameSettings.LEVELS the player wants. Older versions kept a faster one under "picture". */
     int picture() { return Math.min(p.getInt("picture_level", GameSettings.DEFAULT_LEVEL), GameSettings.LEVELS.length - 1); }
     void picture(int v) { p.edit().putInt("picture_level", v).apply(); }
-    /** Background quality: Low. The fighters and their effects stay as they are. */
-    boolean lightStage() { return p.getBoolean("light_stage", false); }
-    void lightStage(boolean v) { p.edit().putBoolean("light_stage", v).apply(); }
+    /** Background quality, one of GameSettings.STAGES. 0.1.108 had only the first two and a switch. */
+    int stage() {
+        int old = p.getBoolean("light_stage", false) ? 1 : 0;
+        return Math.max(0, Math.min(p.getInt("stage_level", old), GameSettings.STAGES.length - 1));
+    }
+    void stage(int v) { p.edit().putInt("stage_level", v).apply(); }
     /** What the last start really used, for the log. */
     String pictureNote() { return p.getString("picture_note", ""); }
 
@@ -75,12 +81,12 @@ final class Prefs {
      */
     void writeGameSettings(String lastStatus) throws IOException {
         boolean leaveOut = GameSettings.stoppedLastRun(lastStatus);
-        String text = leaveOut ? "" : GameSettings.text(picture(), lightStage());
+        String text = leaveOut ? "" : GameSettings.text(picture(), stage());
         File file = new File(settingsDir(context), "engine.ini");
         Files.createDirectories(settingsDir(context).toPath());
         Files.write(file.toPath(), text.getBytes(StandardCharsets.UTF_8));
         p.edit().putString("picture_note", GameSettings.LEVELS[picture()]
-                + (lightStage() ? ", background low" : ", background high")
+                + ", background " + GameSettings.shortStage(stage()).toLowerCase(java.util.Locale.ROOT)
                 + (leaveOut ? ", left out: the run before showed no picture" : "")).commit(); // the game runs in a process of its own
     }
 

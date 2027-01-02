@@ -18,6 +18,7 @@
 #include "video_core/renderer_vulkan/layer_check.h"
 #include "video_core/renderer_vulkan/pass_clock.h"
 #include "video_core/renderer_vulkan/pipeline_store.h"
+#include "video_core/renderer_vulkan/seen_watch.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -101,6 +102,80 @@ static bool TimesPasses(const Vulkan::Instance& instance, vk::CommandPool pool, 
     return right && reports == 8;
 }
 
+/// Draws triangles that are in view, behind those, and beside the view, and lets them be counted.
+static bool CountsWhatIsSeen(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler) {
+    using enum vk::DynamicState;
+    const vk::Device device = instance.device;
+    const VmaAllocationCreateInfo memory{.usage = VMA_MEMORY_USAGE_AUTO};
+    const VkImageCreateInfo info = vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D, .format = vk::Format::eD32Sfloat, .extent = {64, 64, 1},
+        .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+        .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment};
+    VkImage image{};
+    VmaAllocation allocation{};
+    if (vmaCreateImage(instance.allocator, &info, &memory, &image, &allocation, nullptr) != VK_SUCCESS) return false;
+    const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
+    const auto view = device.createImageViewUnique({.image = image, .viewType = vk::ImageViewType::e2D,
+                                                    .format = vk::Format::eD32Sfloat, .subresourceRange = all}).value;
+    const vk::UniqueShaderModule vertex{Vulkan::Compile(R"(#version 450
+void main() {
+    vec2 at = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1) * 4.0 - 1.0;
+    float beside = gl_InstanceIndex == 2 ? 9.0 : 0.0;
+    gl_Position = vec4(at.x + beside, at.y, gl_InstanceIndex == 1 ? 0.9 : 0.1, 1.0);
+})", vk::ShaderStageFlagBits::eVertex, device), device};
+    const vk::PipelineShaderStageCreateInfo stage{.stage = vk::ShaderStageFlagBits::eVertex, .module = *vertex, .pName = "main"};
+    const auto layout = device.createPipelineLayoutUnique({}).value;
+    const vk::PipelineRenderingCreateInfo targets{.depthAttachmentFormat = vk::Format::eD32Sfloat};
+    const vk::PipelineVertexInputStateCreateInfo input{};
+    const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
+    const vk::Viewport viewport{0, 0, 64, 64, 0, 1};
+    const vk::Rect2D area{{0, 0}, {64, 64}};
+    const vk::PipelineViewportStateCreateInfo viewports{.viewportCount = 1, .pViewports = &viewport, .scissorCount = 1, .pScissors = &area};
+    const vk::PipelineRasterizationStateCreateInfo raster{.lineWidth = 1.0f};
+    const vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
+    const vk::PipelineDepthStencilStateCreateInfo depth{.depthTestEnable = true, .depthWriteEnable = true, .depthCompareOp = vk::CompareOp::eLessOrEqual};
+    const auto pipeline = device.createGraphicsPipelineUnique({}, {.pNext = &targets, .stageCount = 1, .pStages = &stage,
+        .pVertexInputState = &input, .pInputAssemblyState = &assembly, .pViewportState = &viewports, .pRasterizationState = &raster,
+        .pMultisampleState = &samples, .pDepthStencilState = &depth, .layout = *layout}).value;
+    bool right = true;
+    {
+        Vulkan::SeenWatch watch{instance, scheduler, std::chrono::milliseconds{0}};
+        // A picture is looked at after the first call.
+        for (int picture = 0; picture < 4; ++picture) {
+            const auto cmdbuf = scheduler.CommandBuffer();
+            const vk::ImageMemoryBarrier barrier{.dstAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eDepthAttachmentOptimal, .image = image, .subresourceRange = all};
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllGraphics, {}, {}, {}, barrier);
+            const vk::RenderingAttachmentInfo target{.imageView = *view, .imageLayout = vk::ImageLayout::eDepthAttachmentOptimal,
+                .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore, .clearValue = {.depthStencil = {1.0f, 0}}};
+            cmdbuf.beginRendering({.renderArea = area, .layerCount = 1, .pDepthAttachment = &target});
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+            for (int i = 0; i < 60; ++i) {
+                const u32 which = i % 3;
+                const auto draw = [&] { cmdbuf.draw(3, 1, 0, which); };
+                const int num_targets = i < 30 ? 6 : 0;
+                // Every tenth has no depth test and is not looked at.
+                if (watch.WantsToLookAt({num_targets, i % 10 != 9, 1136, 640, 3})) {
+                    watch.Look(cmdbuf, draw);
+                } else {
+                    draw();
+                }
+            }
+            cmdbuf.endRendering();
+            watch.NextPicture();
+            scheduler.Finish();
+            if (picture == 0) right &= watch.LastReport().empty();
+        }
+        // Of each thirty, three are left out, one of each sort.
+        right &= watch.LastReport() == " surfaces: draws=27 no_pixel=18 off_camera=9 corners=81 no_pixel_corners=54"
+                                       " depth: draws=27 no_pixel=18 off_camera=9 corners=81 no_pixel_corners=54"
+                                       " shadows: draws=0 no_pixel=0 off_camera=0 corners=0 no_pixel_corners=0"
+                                       " others: draws=0 no_pixel=0 off_camera=0 corners=0 no_pixel_corners=0";
+    }
+    vmaDestroyImage(instance.allocator, image, allocation);
+    return right;
+}
+
 int main(int, char** argv) {
     VULKAN_HPP_DEFAULT_DISPATCHER.init();
     const vk::ApplicationInfo app{.apiVersion = VK_API_VERSION_1_3};
@@ -118,8 +193,8 @@ int main(int, char** argv) {
     const float priority = 1.0f;
     const vk::DeviceQueueCreateInfo queue{.queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority};
     vk::PhysicalDeviceVulkan13Features v13{.shaderDemoteToHelperInvocation = true, .synchronization2 = true, .dynamicRendering = true};
-    vk::PhysicalDeviceVulkan12Features v12{.pNext = &v13, .shaderOutputLayer = true};
-    const vk::PhysicalDeviceFeatures2 features{.pNext = &v12, .features = {.independentBlend = true, .geometryShader = true}};
+    vk::PhysicalDeviceVulkan12Features v12{.pNext = &v13, .hostQueryReset = true, .shaderOutputLayer = true};
+    const vk::PhysicalDeviceFeatures2 features{.pNext = &v12, .features = {.independentBlend = true, .geometryShader = true, .pipelineStatisticsQuery = true}};
     instance.device = instance.physical.createDevice({.pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue}).value;
     VULKAN_HPP_DEFAULT_DISPATCHER.init(instance.device);
     const VmaVulkanFunctions functions{.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
@@ -169,8 +244,9 @@ int main(int, char** argv) {
     std::filesystem::resize_file(file, size / 2);
     keeps &= start(false); // cut short, so not used and not removed either
     const bool times = TimesPasses(instance, pool, scheduler.queue);
-    const bool ok = works && drops && keeps && times && validation_errors == 0;
-    std::printf("%s: layers %s, dropped pixels %s, pipeline file %s, pass clock %s, %d validation errors\n", ok ? "PASS" : "FAIL", works ? "right" : "wrong", drops ? "right" : "wrong",
-                keeps ? "right" : "wrong", times ? "right" : "wrong", validation_errors);
+    const bool sees = CountsWhatIsSeen(instance, scheduler);
+    const bool ok = works && drops && keeps && times && sees && validation_errors == 0;
+    std::printf("%s: layers %s, dropped pixels %s, pipeline file %s, pass clock %s, what is seen %s, %d validation errors\n", ok ? "PASS" : "FAIL", works ? "right" : "wrong", drops ? "right" : "wrong",
+                keeps ? "right" : "wrong", times ? "right" : "wrong", sees ? "right" : "wrong", validation_errors);
     return ok ? 0 : 1;
 }

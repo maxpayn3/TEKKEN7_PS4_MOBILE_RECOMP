@@ -35,11 +35,30 @@ final class GameSettings {
             "r.DepthOfFieldQuality=0", // the far picture stays sharp instead of blurred
             "r.TranslucencyVolumeBlur=0"};
 
+    /** What the player can choose for the stage. The fighters keep their quality in all of them. */
+    static final String[] STAGES = {"High (as on the PS4)", "Low (faster)", "Potato (fastest)"};
+
+    /**
+     * What "Potato" gives up on top of that. The core draws the surfaces of the stage with one
+     * colour for two by two pixels as well, see stage_quality.h. Not here, because a fighter would
+     * lose it too: sharper or softer shadows, corner shading, shine, and the detail of particles,
+     * which hits are made of.
+     */
+    private static final String[] PLAIN_STAGE = {
+            "r.StaticMeshLODDistanceScale=4",
+            "r.ViewDistanceScale=0.4", // small things of the stage leave the picture earlier
+            "r.Shadow.RadiusThreshold=0.1",
+            "r.Shadow.DistanceScale=0.6", // the sun's shadows only near the fighters, and sharper there
+            "r.VolumetricFog=0",
+            "foliage.DensityScale=0", // grass and leaves
+            "grass.DensityScale=0"};
+
     /** The file's text, or an empty one when the game keeps its own settings. */
-    static String text(int level, boolean lightStage) {
-        if (level <= 0 && !lightStage) return "";
+    static String text(int level, int stage) {
+        if (level <= 0 && stage <= 0) return "";
         Map<String, String> lines = new LinkedHashMap<>();
-        if (lightStage) for (String line : LIGHT_STAGE) put(lines, line);
+        if (stage >= 1) for (String line : LIGHT_STAGE) put(lines, line);
+        if (stage >= 2) for (String line : PLAIN_STAGE) put(lines, line);
         // The lower of both wins, and that is the level: it only ever gives up more.
         if (level > 0) {
             boolean fast = level >= 2;
@@ -55,13 +74,17 @@ final class GameSettings {
                 put(lines, "r.AmbientOcclusionLevels=0");
                 put(lines, "r.BloomQuality=2");
                 put(lines, "r.Shadow.MaxCSMResolution=512");
-                put(lines, "r.StaticMeshLODDistanceScale=2");
+                if (stage < 2) put(lines, "r.StaticMeshLODDistanceScale=2");
             }
         }
         StringBuilder b = new StringBuilder();
         lines.forEach((name, value) -> b.append(name).append('=').append(value).append('\n'));
         // The engine applies both sections. The second one outranks what a game sets for a console.
         return "[SystemSettings]\n" + b + "\n[ConsoleVariables]\n" + b;
+    }
+
+    static String shortStage(int stage) {
+        return STAGES[stage].substring(0, STAGES[stage].indexOf(" ("));
     }
 
     private static void put(Map<String, String> lines, String line) {

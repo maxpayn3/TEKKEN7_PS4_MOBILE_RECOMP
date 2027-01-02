@@ -9,7 +9,6 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.net.Uri;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -75,6 +74,19 @@ public final class ConvertActivity extends Activity {
         String result, report = "";
         try {
             File folder = NativeConverter.folder(this);
+            GameSource source = GameSource.find(this, new Prefs(this));
+            if (source.check.canStart() && NativeConverter.isReady(folder, source)) {
+                File old = NativeConverter.report(this);
+                String counts = old.isFile() ? Files.readString(old.toPath()) : "";
+                running = false;
+                runOnUiThread(() -> {
+                    bar.setProgress(1000);
+                    state.setText("Already converted. There's nothing to do again.");
+                    details.setText(counts);
+                    close.setText("Close");
+                });
+                return;
+            }
             clear(folder);
             if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("the app's storage is full");
             // Written first, so that a log says where it stopped if this process dies.
@@ -119,7 +131,7 @@ public final class ConvertActivity extends Activity {
     /** Removes what a stopped run left half done. */
     private static void clear(File folder) {
         File[] files = folder.listFiles((d, name) -> !name.endsWith(".native") && !name.endsWith(".notes")
-                && !name.endsWith(".stops") && !name.equals("report.txt"));
+                && !name.endsWith(".stops") && !name.endsWith(".holds") && !name.equals("report.txt"));
         if (files != null) for (File f : files) DriverStore.delete(f);
     }
 
@@ -131,14 +143,11 @@ public final class ConvertActivity extends Activity {
         Prefs prefs = new Prefs(this);
         GameSource source = GameSource.find(this, prefs);
         if (!source.check.canStart()) throw new IOException(source.check.describe());
-        File out = NativeConverter.code(this);
-        if (source.way != GameSource.Way.USB_PICKER) {
-            return converter.convert(new File(source.check.root, "eboot.bin"), out, progress);
-        }
-        String inside = source.check.inside;
-        try (InputStream in = new PickedTree(this, Uri.parse(prefs.gameTree()))
-                .open(inside.isEmpty() ? "eboot.bin" : inside + "/eboot.bin")) {
-            return converter.convert(in, out, progress);
-        }
+        // With the places that earlier runs noted, so that nothing they taught is lost.
+        File folder = NativeConverter.folder(this);
+        String counts = converter.convertGame(this, source, NativeConverter.Kept.in(folder),
+                NativeConverter.code(this), progress);
+        NativeConverter.remember(folder, source);
+        return counts;
     }
 }

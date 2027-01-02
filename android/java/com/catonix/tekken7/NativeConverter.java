@@ -53,6 +53,71 @@ final class NativeConverter {
         return run(in, progress, "convert", "-", out.getPath());
     }
 
+    /** The same with the places that earlier runs noted, and the address that the game gave its program. */
+    String convert(File in, InputStream stream, File out, Kept kept, IntConsumer progress) throws IOException {
+        return run(stream, progress, "convert", stream == null ? in.getPath() : "-", out.getPath(),
+                kept.base, kept.notes.getPath(), kept.notes.getPath() + ".stops");
+    }
+
+    /** The converted code of the game itself, which the core keeps under its print and its address. */
+    static final class Kept {
+        final File code, notes;
+        final String base;
+
+        private Kept(File code) {
+            String name = code.getName(), id = name.substring(0, name.length() - ".native".length());
+            this.code = code;
+            base = id.substring(id.indexOf('-') + 1);
+            notes = new File(code.getParentFile(), id + ".notes");
+        }
+
+        /** The biggest one: the others are small libraries of the same game. Null when there is none. */
+        static Kept in(File folder) {
+            File[] all = folder.listFiles((d, name) -> name.matches("[0-9a-f]{16}-[0-9a-f]+\\.native"));
+            if (all == null || all.length == 0) return null;
+            return new Kept(java.util.Collections.max(Arrays.asList(all), java.util.Comparator.comparingLong(File::length)));
+        }
+
+        /** True when a run met places since that the code lacks, or when this app writes another format. */
+        boolean isBehind() { return notes.lastModified() > code.lastModified() || formatOf(code) != FORMAT; }
+    }
+
+    /** The form of the files that this app's converter writes and its core reads. */
+    static final int FORMAT = 6;
+
+    /** 0 when it is no converted code. */
+    static int formatOf(File code) {
+        byte[] start = new byte[12];
+        try (java.io.DataInputStream in = new java.io.DataInputStream(Files.newInputStream(code.toPath()))) {
+            in.readFully(start);
+        } catch (IOException e) {
+            return 0;
+        }
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(start).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        return new String(start, 0, 8, StandardCharsets.US_ASCII).equals("P4RNAT01") ? b.getInt(8) : 0;
+    }
+
+    /** Which game the kept code is from: its title and version, as its own files name them. */
+    private static File origin(File folder) { return new File(folder, "game.holds"); }
+
+    private static String nameOf(GameSource source) { return source.check.titleId + " " + source.check.version; }
+
+    static void remember(File folder, GameSource source) throws IOException {
+        Files.write(origin(folder).toPath(), nameOf(source).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** True when this game's code is there already and nothing has to be made again. */
+    static boolean isReady(File folder, GameSource source) {
+        File fresh = new File(folder, "eboot.native");
+        Kept kept = Kept.in(folder);
+        boolean isThere = formatOf(fresh) == FORMAT || kept != null && !kept.isBehind();
+        try {
+            return isThere && nameOf(source).equals(Files.readString(origin(folder).toPath()));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     synchronized void stop() {
         stopped = true;
         if (process != null) process.destroy();
@@ -102,6 +167,19 @@ final class NativeConverter {
             synchronized (this) {
                 process = null;
             }
+        }
+    }
+
+    /** Converts the game's eboot.bin from wherever it is. */
+    String convertGame(Context c, GameSource source, Kept kept, File out, IntConsumer progress) throws IOException {
+        if (source.way != GameSource.Way.USB_PICKER) {
+            File in = new File(source.check.root, "eboot.bin");
+            return kept == null ? convert(in, out, progress) : convert(in, null, out, kept, progress);
+        }
+        String inside = source.check.inside;
+        try (InputStream in = new PickedTree(c, android.net.Uri.parse(new Prefs(c).gameTree()))
+                .open(inside.isEmpty() ? "eboot.bin" : inside + "/eboot.bin")) {
+            return kept == null ? convert(in, out, progress) : convert(null, in, out, kept, progress);
         }
     }
 

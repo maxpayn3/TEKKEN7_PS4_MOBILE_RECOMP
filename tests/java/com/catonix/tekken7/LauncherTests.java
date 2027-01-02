@@ -183,22 +183,31 @@ public final class LauncherTests {
         check("no false success", true, RunReport.describe("stage=STARTING\n", 5).startsWith("The core stopped before"));
         check("driver failure", true, RunReport.describe("stage=STARTING\nerror=DRIVER_LOAD_FAILED detail=x.so\n", 5).contains("driver didn't load"));
 
-        check("the game keeps its own settings", "", GameSettings.text(0, false));
+        check("the game keeps its own settings", "", GameSettings.text(0, 0));
         for (int level = 1; level < GameSettings.LEVELS.length; level++) {
-            String text = GameSettings.text(level, false);
+            String text = GameSettings.text(level, 0);
             check("settings " + level + " are for both sections", true, text.startsWith("[SystemSettings]\nr.MotionBlurQuality=")
                     && text.contains("\n\n[ConsoleVariables]\nr.MotionBlurQuality="));
             check("settings " + level + " have only plain lines", true,
                     text.lines().allMatch(l -> l.matches("|\\[[A-Za-z]+\\]|r(\\.[A-Za-z]+)+=\\d+")));
         }
-        check("the original picture is the default", "", GameSettings.text(GameSettings.DEFAULT_LEVEL, false));
-        String stage = GameSettings.text(0, true);
+        check("the original picture is the default", "", GameSettings.text(GameSettings.DEFAULT_LEVEL, 0));
+        String stage = GameSettings.text(0, 1);
         check("a light stage has its settings", true, stage.contains("r.StaticMeshLODDistanceScale=2\n") && stage.contains("r.SSR.Quality=0\n"));
+        String plain = GameSettings.text(0, 2);
+        check("a plain stage goes further", true, plain.contains("r.StaticMeshLODDistanceScale=4\n")
+                && !plain.contains("r.StaticMeshLODDistanceScale=2\n") && plain.contains("r.SSR.Quality=0\n")
+                && plain.contains("grass.DensityScale=0\n"));
+        check("a plain stage keeps the shadows on the fighters", true, plain.contains("r.Shadow.MaxResolution=1024\n")
+                && plain.contains("r.ShadowQuality=2\n") && !plain.contains("MaxCascades"));
+        check("and with fewer effects too", true, GameSettings.text(2, 2).contains("r.StaticMeshLODDistanceScale=4\n"));
+        check("the stages have short names", "High Low Potato", GameSettings.shortStage(0) + " " + GameSettings.shortStage(1)
+                + " " + GameSettings.shortStage(2));
         for (String fighter : new String[] {"Skeletal", "SSS", "Bloom", "AmbientOcclusion", "Emitter", "Particle", "Refraction",
                 "MotionBlur", "Tonemapper", "PostProcessAA", "Anisotropy", "Streaming", "DetailMode", "MaterialQuality"}) {
-            check("a light stage leaves " + fighter + " alone", false, stage.contains(fighter));
+            check("a light stage leaves " + fighter + " alone", false, stage.contains(fighter) || plain.contains(fighter));
         }
-        String both = GameSettings.text(2, true);
+        String both = GameSettings.text(2, 1);
         check("a lower level wins over the light stage", true, both.contains("r.ShadowQuality=1\n") && !both.contains("r.ShadowQuality=2\n"));
         check("every setting stands once in each section", 2, both.split("r\\.ShadowQuality=", -1).length - 1);
         check("settings are left out after a run without a picture", true,
@@ -269,6 +278,23 @@ public final class LauncherTests {
             new NativeConverter(start).convert(in, piped, n -> {});
         }
         check("a program from a stream gives the same", -1L, Files.mismatch(out.toPath(), piped.toPath()));
+        check("the app knows the converter's format", NativeConverter.FORMAT, NativeConverter.formatOf(out));
+        check("no format in another file", 0, NativeConverter.formatOf(eboot));
+        File kept = Files.createTempDirectory("kept").toFile();
+        check("nothing kept yet", null, NativeConverter.Kept.in(kept));
+        File code = new File(kept, "0123456789abcdef-800000000.native"), notes = new File(kept, "0123456789abcdef-800000000.notes");
+        Files.write(new File(kept, "0123456789abcde0-900000000.native").toPath(), new byte[9]);
+        Files.copy(out.toPath(), code.toPath());
+        NativeConverter.Kept of = NativeConverter.Kept.in(kept);
+        check("the game's code is the biggest", code, of.code);
+        check("its address", "800000000", of.base);
+        check("it is not behind without notes", false, of.isBehind());
+        Files.writeString(notes.toPath(), "10\n14\n");
+        check("the times could be set", true, code.setLastModified(1_700_000_000_000L) && notes.setLastModified(1_700_000_100_000L));
+        check("it is behind after a run", true, of.isBehind());
+        new NativeConverter(start).convert(eboot, null, code, of, n -> {});
+        check("and no longer after it learned", false, of.isBehind());
+        check("what it made can be read", NativeConverter.FORMAT, NativeConverter.formatOf(code));
         check("a file that is no program", "this is not a PS4 program", failure(new NativeConverter(start), pack, piped));
         check("a missing file", "the game's program can't be opened",
                 failure(new NativeConverter(start), new File(folder, "none"), piped));
